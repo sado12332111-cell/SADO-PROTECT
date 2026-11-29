@@ -187,6 +187,7 @@ const readStateFileSafe = (filePath) => {
 const loadInitialAppState = () => {
   ensureStorageDirectory();
   const baseState = {
+    detectedBaseUrl: "",
     guildId: sanitizeSnowflakeId(process.env.DEFAULT_GUILD_ID || ""),
     guildName: "",
     panelChannelId: sanitizeSnowflakeId(process.env.DEFAULT_PANEL_CHANNEL_ID || ""),
@@ -208,6 +209,7 @@ const loadInitialAppState = () => {
     const merged = {
       ...baseState,
       ...parsed,
+      detectedBaseUrl: sanitizeText(parsed.detectedBaseUrl, ""),
       guildId: sanitizeSnowflakeId(parsed.guildId || baseState.guildId),
       guildName: sanitizeText(parsed.guildName, ""),
       panelChannelId: sanitizeSnowflakeId(parsed.panelChannelId || baseState.panelChannelId),
@@ -662,7 +664,7 @@ const buildSessionCookieHeader = (userObj, baseUrl = "") => {
 
 const getPublicServiceBaseUrl = () => {
   const envUrl = sanitizeText(
-    process.env.RENDER_EXTERNAL_URL || process.env.PUBLIC_URL || "",
+    process.env.RENDER_EXTERNAL_URL || process.env.PUBLIC_URL || APP_STATE.detectedBaseUrl || "",
     ""
   ).replace(/\/$/, "");
   return envUrl || "https://sado-protect.onrender.com";
@@ -1158,25 +1160,36 @@ const buildProtectedVmLuaPayload = (sourceLuaText, safeKeyEsc, reportBaseUrl = "
   return [
     "do",
     `  local ${vEnvGuard} = function()`,
-    "    local _g = (getgenv and getgenv()) or _G",
-    "    local _ls = _g.loadstring or loadstring",
+    "    local _ls = loadstring or (getgenv and getgenv().loadstring)",
     "    if type(_ls) ~= 'function' then return nil end",
     "    if debug and debug.info then",
     "      local ok, what = pcall(debug.info, _ls, 's')",
-    "      if ok and what and what ~= '[C]' then",
+    "      if ok and type(what) == 'string' and what ~= '' and what ~= '[C]' then",
+    "        local low = string.lower(what)",
+    "        if string.find(low, 'writefile', 1, true) or string.find(low, 'hook', 1, true) or string.find(low, 'dump', 1, true) or string.find(low, 'spy', 1, true) then",
     safeReportUrl && safeUid
-      ? `        pcall(function() game:HttpGet("${safeReportUrl}/loader-report?uid=${safeUid}&gid=${safeGid}&reason=HOOK_DETECTED") end)`
-      : "        -- hook detected",
-    "        return nil",
+      ? `          pcall(function() game:HttpGet("${safeReportUrl}/loader-report?uid=${safeUid}&gid=${safeGid}&reason=HOOK_DETECTED") end)`
+      : "          -- hook detected",
+    "          return nil",
+    "        end",
     "      end",
     "    end",
-    "    if iscclosure and not iscclosure(_ls) then",
+    "    if getgenv then",
+    "      local genv = getgenv()",
+    "      if rawget(genv, 'loadstring') and rawget(genv, 'loadstring') ~= loadstring then",
+    "        local gls = rawget(genv, 'loadstring')",
+    "        if debug and debug.info then",
+    "          local ok2, src2 = pcall(debug.info, gls, 's')",
+    "          if ok2 and type(src2) == 'string' and src2 ~= '' and src2 ~= '[C]' then",
     safeReportUrl && safeUid
-      ? `      pcall(function() game:HttpGet("${safeReportUrl}/loader-report?uid=${safeUid}&gid=${safeGid}&reason=NON_C_CLOSURE") end)`
-      : "      -- non c closure",
-    "      return nil",
+      ? `            pcall(function() game:HttpGet("${safeReportUrl}/loader-report?uid=${safeUid}&gid=${safeGid}&reason=GENV_HOOK") end)`
+      : "            -- genv hook",
+    "            return nil",
+    "          end",
+    "        end",
+    "      end",
     "    end",
-    "    return _ls",
+    "    return loadstring or _ls",
     "  end",
     `  local ${vLoadFn} = ${vEnvGuard}()`,
     `  if not ${vLoadFn} then`,
@@ -1213,7 +1226,7 @@ const buildProtectedVmLuaPayload = (sourceLuaText, safeKeyEsc, reportBaseUrl = "
     `  ${vSrcBuf} = nil`,
     `  local ${vCompiled}, ${vCompileErr} = ${vLoadFn}(${vDecode}, "@SADO_PROTECT_VM")`,
     `  ${vDecode} = nil`,
-    "  collectgarbage('collect')",
+    "  if collectgarbage then pcall(collectgarbage, 'collect') end",
     `  if not ${vCompiled} then`,
     `    warn("[SADO PROTECT] VM Compile Error: " .. tostring(${vCompileErr}))`,
     "    return",
@@ -2514,7 +2527,17 @@ const startDiscordGatewayListener = () => {
 const getBaseUrlFromRequest = (req) => {
   const proto = sanitizeText(req.headers["x-forwarded-proto"], "https");
   const host = sanitizeText(req.headers["x-forwarded-host"] || req.headers.host, `localhost:${PORT}`);
-  return `${proto}://${host}`;
+  const computed = `${proto}://${host}`;
+  if (
+    host &&
+    !host.startsWith("localhost") &&
+    !host.startsWith("127.0.0.1") &&
+    APP_STATE.detectedBaseUrl !== computed
+  ) {
+    APP_STATE.detectedBaseUrl = computed;
+    saveAppStateToDisk();
+  }
+  return computed;
 };
 
 const buildDiscordLoginUrl = (redirectUri = "") => {
