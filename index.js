@@ -17,17 +17,17 @@ const DISCORD_INVITE_URL =
   `https://discord.com/oauth2/authorize?client_id=${DEFAULT_CLIENT_ID}&permissions=8&scope=bot%20applications.commands`;
 
 const DEFAULT_PANEL_DESIGN = {
-  title: "SADO PROTECT • Lisenziya & Script Paneli",
+  title: "SADO PROTECT • License & Script Panel",
   description:
-    "Aşağıdakı düymələrdən istifadə edərək lisenziya açarınızı aktivləşdirə, HWID sıfırlaya və ya scriptinizi əldə edə bilərsiniz.",
+    "Use the buttons below to redeem your license key, reset your HWID, or retrieve your protected script.",
   color: 6323199,
-  footerText: "SADO PROTECT • Premium Təhlükəsizlik Sistemi",
+  footerText: "SADO PROTECT • Premium Security System",
   imageUrl: "",
   buttons: [
-    { id: "btn_redeem_key", label: "Reedem Key", style: 1, emoji: "🔑" },
+    { id: "btn_redeem_key", label: "Redeem Key", style: 1, emoji: "🔑" },
     { id: "btn_get_script", label: "Get Script", style: 3, emoji: "📜" },
     { id: "btn_reset_hwid", label: "Reset HWID", style: 4, emoji: "⚙️" },
-    { id: "btn_stats", label: "Statistikam", style: 2, emoji: "📊" }
+    { id: "btn_stats", label: "My Stats", style: 2, emoji: "📊" }
   ]
 };
 
@@ -35,23 +35,23 @@ const PLAN_CONFIGS = {
   free: {
     id: "free",
     name: "Free",
-    priceLabel: "Pulsuz",
+    priceLabel: "Free",
     scriptLimit: 1,
     badge: "FREE"
   },
   premium_1: {
     id: "premium_1",
     name: "Pro (1$)",
-    priceLabel: "1$",
+    priceLabel: "$1",
     scriptLimit: 5,
-    badge: "PRO 1$"
+    badge: "PRO $1"
   },
   premium_2: {
     id: "premium_2",
     name: "Premium (2$)",
-    priceLabel: "2$",
+    priceLabel: "$2",
     scriptLimit: null,
-    badge: "PREMIUM 2$"
+    badge: "PREMIUM $2"
   }
 };
 
@@ -69,12 +69,21 @@ const sanitizeSnowflakeId = (value) => {
 
 const normalizePlanId = (planId) => {
   const key = String(planId || "").trim().toLowerCase();
-  if (key === "premium_1" || key === "1$" || key === "pro_1" || key === "premium1" || key === "pro" || key === "pro (1$)") {
+  if (
+    key === "premium_1" ||
+    key === "1$" ||
+    key === "$1" ||
+    key === "pro_1" ||
+    key === "premium1" ||
+    key === "pro" ||
+    key === "pro (1$)"
+  ) {
     return "premium_1";
   }
   if (
     key === "premium_2" ||
     key === "2$" ||
+    key === "$2" ||
     key === "pro_2" ||
     key === "premium2" ||
     key === "unlimited" ||
@@ -476,7 +485,7 @@ const isAdminOrOwnerUser = (guildId = "", userId = "") => {
 };
 
 const formatDurationStatusText = (recordObj = null) => {
-  if (!recordObj || typeof recordObj !== "object") return "Yoxdur";
+  if (!recordObj || typeof recordObj !== "object") return "None";
   const rawExpires = recordObj.expiresAt || recordObj.expireAt || recordObj.expires_at || "";
   const rawDays = Number(recordObj.durationDays || recordObj.days || 0);
 
@@ -484,19 +493,19 @@ const formatDurationStatusText = (recordObj = null) => {
     const expMs = Date.parse(String(rawExpires));
     if (Number.isFinite(expMs)) {
       const diffMs = expMs - Date.now();
-      if (diffMs <= 0) return "Müddəti bitib ❌";
+      if (diffMs <= 0) return "Expired ❌";
       const daysLeft = Math.ceil(diffMs / (1000 * 60 * 60 * 24));
-      if (daysLeft >= 36500) return "Ömürlük (Lifetime) ♾️";
-      return `${daysLeft} gün qalıb`;
+      if (daysLeft >= 36500) return "Lifetime ♾️";
+      return `${daysLeft} days left`;
     }
   }
 
   if (Number.isFinite(rawDays) && rawDays > 0) {
-    if (rawDays >= 36500) return "Ömürlük (Lifetime) ♾️";
-    return `${Math.ceil(rawDays)} günlük`;
+    if (rawDays >= 36500) return "Lifetime ♾️";
+    return `${Math.ceil(rawDays)} days`;
   }
 
-  return "Ömürlük (Lifetime) ♾️";
+  return "Lifetime ♾️";
 };
 
 const doesRecordMatchTargetScript = (recScriptId = "", targetScriptId = "") => {
@@ -663,7 +672,7 @@ const discordApiRequest = (endpointPath, method = "GET", bodyPayload = null, ove
   return new Promise((resolve, reject) => {
     const botToken = overrideToken || resolveDiscordBotToken();
     if (!botToken) {
-      reject(new Error("DISCORD_BOT_TOKEN təyin edilməyib."));
+      reject(new Error("DISCORD_BOT_TOKEN is not configured."));
       return;
     }
 
@@ -704,18 +713,18 @@ const discordApiRequest = (endpointPath, method = "GET", bodyPayload = null, ove
           const errMsg =
             parsed && typeof parsed === "object" && parsed.message
               ? `Discord API (${res.statusCode}): ${parsed.message}`
-              : `Discord API xətası (${res.statusCode})`;
+              : `Discord API error (${res.statusCode})`;
           reject(new Error(errMsg));
         }
       });
     });
 
     req.on("error", (err) => {
-      reject(new Error(`Discord şəbəkə xətası: ${err.message}`));
+      reject(new Error(`Discord network error: ${err.message}`));
     });
 
     req.setTimeout(12000, () => {
-      req.destroy(new Error("Discord API sorğusu vaxt aşımına uğradı."));
+      req.destroy(new Error("Discord API request timed out."));
     });
 
     if (payloadString) {
@@ -1067,14 +1076,14 @@ const getScriptContentForUser = (
 const fetchRemoteLuaText = (targetUrlStr, redirectDepth = 0) => {
   return new Promise((resolve, reject) => {
     if (redirectDepth > 4) {
-      reject(new Error("Həddindən artıq yönləndirmə."));
+      reject(new Error("Too many redirects."));
       return;
     }
     let parsed;
     try {
       parsed = new URL(targetUrlStr);
     } catch (_e) {
-      reject(new Error("Script URL düzgün deyil."));
+      reject(new Error("Invalid script URL."));
       return;
     }
     const clientMod = parsed.protocol === "http:" ? http : https;
@@ -1106,14 +1115,116 @@ const fetchRemoteLuaText = (targetUrlStr, redirectDepth = 0) => {
           if (res.statusCode >= 200 && res.statusCode < 300) {
             resolve(data);
           } else {
-            reject(new Error(`Uzaq server xətası (${res.statusCode})`));
+            reject(new Error(`Remote server error (${res.statusCode})`));
           }
         });
       }
     );
     req.on("error", reject);
-    req.setTimeout(10000, () => req.destroy(new Error("Uzaq script vaxt aşımına uğradı.")));
+    req.setTimeout(10000, () => req.destroy(new Error("Remote script request timed out.")));
   });
+};
+
+const buildProtectedVmLuaPayload = (sourceLuaText, safeKeyEsc, reportBaseUrl = "", uid = "", gid = "") => {
+  const v = () => `_S${crypto.randomBytes(4).toString("hex")}`;
+  const vXorKey = v();
+  const vByteStream = v();
+  const vBitXor = v();
+  const vDecode = v();
+  const vEnvGuard = v();
+  const vLoadFn = v();
+  const vSrcBuf = v();
+  const vCompiled = v();
+  const vCompileErr = v();
+  const vRunOk = v();
+  const vRunErr = v();
+
+  const xorKey = crypto.randomBytes(24).toString("hex");
+  const saltA = crypto.randomBytes(1)[0] || 19;
+  const saltB = (crypto.randomBytes(1)[0] % 13) + 3;
+  const rawBuf = Buffer.from(sourceLuaText, "utf8");
+  const encBytes = new Array(rawBuf.length);
+
+  for (let i = 0; i < rawBuf.length; i++) {
+    const kByte = xorKey.charCodeAt(i % xorKey.length);
+    const rolling = (i * saltB + saltA) & 255;
+    encBytes[i] = (rawBuf[i] ^ kByte ^ rolling) & 255;
+  }
+
+  const safeReportUrl = String(reportBaseUrl || "").replace(/"/g, '\\"');
+  const safeUid = String(uid || "").replace(/"/g, '\\"');
+  const safeGid = String(gid || "").replace(/"/g, '\\"');
+
+  return [
+    "do",
+    `  local ${vEnvGuard} = function()`,
+    "    local _g = (getgenv and getgenv()) or _G",
+    "    local _ls = _g.loadstring or loadstring",
+    "    if type(_ls) ~= 'function' then return nil end",
+    "    if debug and debug.info then",
+    "      local ok, what = pcall(debug.info, _ls, 's')",
+    "      if ok and what and what ~= '[C]' then",
+    safeReportUrl && safeUid
+      ? `        pcall(function() game:HttpGet("${safeReportUrl}/loader-report?uid=${safeUid}&gid=${safeGid}&reason=HOOK_DETECTED") end)`
+      : "        -- hook detected",
+    "        return nil",
+    "      end",
+    "    end",
+    "    if iscclosure and not iscclosure(_ls) then",
+    safeReportUrl && safeUid
+      ? `      pcall(function() game:HttpGet("${safeReportUrl}/loader-report?uid=${safeUid}&gid=${safeGid}&reason=NON_C_CLOSURE") end)`
+      : "      -- non c closure",
+    "      return nil",
+    "    end",
+    "    return _ls",
+    "  end",
+    `  local ${vLoadFn} = ${vEnvGuard}()`,
+    `  if not ${vLoadFn} then`,
+    "    local _lp = game:GetService('Players').LocalPlayer",
+    "    if _lp then pcall(function() _lp:Kick('[SADO PROTECT] Environment Tampering Detected') end) end",
+    "    return",
+    "  end",
+    `  local ${vXorKey} = "${xorKey}"`,
+    `  local ${vByteStream} = {${encBytes.join(",")}}`,
+    `  local function ${vBitXor}(a, b)`,
+    "    if bit32 and bit32.bxor then return bit32.bxor(a, b) end",
+    "    local r, p = 0, 1",
+    "    while a > 0 or b > 0 do",
+    "      local aa, bb = a % 2, b % 2",
+    "      if aa ~= bb then r = r + p end",
+    "      a = (a - aa) / 2",
+    "      b = (b - bb) / 2",
+    "      p = p * 2",
+    "    end",
+    "    return r",
+    "  end",
+    `  local ${vSrcBuf} = table.create and table.create(#${vByteStream}) or {}`,
+    `  for i = 1, #${vByteStream} do`,
+    `    local kb = string.byte(${vXorKey}, ((i - 1) % #${vXorKey}) + 1)`,
+    `    local rv = ((i - 1) * ${saltB} + ${saltA}) % 256`,
+    `    ${vSrcBuf}[i] = string.char(${vBitXor}(${vBitXor}(${vByteStream}[i], kb), rv))`,
+    `    ${vByteStream}[i] = 0`,
+    "  end",
+    `  ${vByteStream} = nil`,
+    `  script_key = "${safeKeyEsc}"`,
+    `  if getgenv then getgenv().script_key = "${safeKeyEsc}" end`,
+    `  local ${vDecode} = table.concat(${vSrcBuf})`,
+    `  for i = 1, #${vSrcBuf} do ${vSrcBuf}[i] = nil end`,
+    `  ${vSrcBuf} = nil`,
+    `  local ${vCompiled}, ${vCompileErr} = ${vLoadFn}(${vDecode}, "@SADO_PROTECT_VM")`,
+    `  ${vDecode} = nil`,
+    "  collectgarbage('collect')",
+    `  if not ${vCompiled} then`,
+    `    warn("[SADO PROTECT] VM Compile Error: " .. tostring(${vCompileErr}))`,
+    "    return",
+    "  end",
+    `  local ${vRunOk}, ${vRunErr} = pcall(${vCompiled})`,
+    `  ${vCompiled} = nil`,
+    `  if not ${vRunOk} then`,
+    `    warn("[SADO PROTECT] Runtime Error: " .. tostring(${vRunErr}))`,
+    "  end",
+    "end"
+  ].join("\n");
 };
 
 const generateUniqueLicenseKeyCode = () => {
@@ -1134,7 +1245,7 @@ const buildSafeCustomId = (baseId, scriptId = "") => {
 const sendPanelMessageToChannel = async (channelId, guildId = "", scriptId = "", ownerDiscordId = "") => {
   const targetChannelId = sanitizeSnowflakeId(channelId);
   if (!targetChannelId) {
-    throw new Error("Panel göndəriləcək kanal ID-si düzgün deyil.");
+    throw new Error("Invalid target channel ID.");
   }
 
   const design = getPanelDesignForGuild(guildId, ownerDiscordId);
@@ -1173,7 +1284,7 @@ const sendPanelMessageToChannel = async (channelId, guildId = "", scriptId = "",
       ? `${design.title} • ${selectedScript.name}`.slice(0, 256)
       : design.title.slice(0, 256),
     description: (selectedScript
-      ? `**Seçilmiş Script:** \`${selectedScript.name}\`\n\n${design.description}`
+      ? `**Selected Script:** \`${selectedScript.name}\`\n\n${design.description}`
       : design.description
     ).slice(0, 4000),
     color: design.color,
@@ -1267,7 +1378,7 @@ const handleDiscordInteraction = async (interaction) => {
         await respondToDiscordInteraction(interactionId, interactionToken, {
           type: 4,
           data: {
-            content: "❌ İstifadəçi ID-si (User ID) müəyyən edilə bilmədi.",
+            content: "❌ Could not determine your Discord User ID.",
             flags: 64
           }
         });
@@ -1278,7 +1389,7 @@ const handleDiscordInteraction = async (interaction) => {
         await respondToDiscordInteraction(interactionId, interactionToken, {
           type: 4,
           data: {
-            content: `❌ Bu Sunucu ID (\`${guildId}\`) fərqli hesaba/sahibə aiddir. Əməliyyat rədd edildi.`,
+            content: `❌ This Server ID (\`${guildId}\`) belongs to a different owner account. Action denied.`,
             flags: 64
           }
         });
@@ -1290,7 +1401,7 @@ const handleDiscordInteraction = async (interaction) => {
         await respondToDiscordInteraction(interactionId, interactionToken, {
           type: 4,
           data: {
-            content: "⛔ Siz Blacklist-dəsiniz. Sistemdən istifadə edə bilməzsiniz.",
+            content: "⛔ You are blacklisted and cannot use this system.",
             flags: 64
           }
         });
@@ -1312,7 +1423,7 @@ const handleDiscordInteraction = async (interaction) => {
           await respondToDiscordInteraction(interactionId, interactionToken, {
             type: 4,
             data: {
-              content: `❌ \`${chosenScriptRaw}\` adlı script sizin hesabınızda/sunucunuzda tapılmadı (ID kontrolu).`,
+              content: `❌ Script \`${chosenScriptRaw}\` was not found in your account/server (ID check).`,
               flags: 64
             }
           });
@@ -1324,7 +1435,7 @@ const handleDiscordInteraction = async (interaction) => {
           await respondToDiscordInteraction(interactionId, interactionToken, {
             type: 4,
             data: {
-              content: "❌ Kanal ID-si müəyyən edilə bilmədi.",
+              content: "❌ Could not determine target channel ID.",
               flags: 64
             }
           });
@@ -1334,7 +1445,7 @@ const handleDiscordInteraction = async (interaction) => {
         await respondToDiscordInteraction(interactionId, interactionToken, {
           type: 4,
           data: {
-            content: `⏳ Panel (<@${actorId}> / ID: \`${actorId}\`) <#${targetChannelId}> kanalına göndərilir...`,
+            content: `⏳ Sending panel (<@${actorId}> / ID: \`${actorId}\`) to <#${targetChannelId}>...`,
             flags: 64
           }
         });
@@ -1360,7 +1471,7 @@ const handleDiscordInteraction = async (interaction) => {
           await respondToDiscordInteraction(interactionId, interactionToken, {
             type: 4,
             data: {
-              content: "❌ Zəhmət olmasa aktivləşdiriləcək Key kodunu daxil edin.",
+              content: "❌ Please enter a valid license key.",
               flags: 64
             }
           });
@@ -1376,7 +1487,7 @@ const handleDiscordInteraction = async (interaction) => {
           await respondToDiscordInteraction(interactionId, interactionToken, {
             type: 4,
             data: {
-              content: "❌ Bu Key kodu etibarsızdır və ya ləğv edilib.",
+              content: "❌ This license key is invalid or has been revoked.",
               flags: 64
             }
           });
@@ -1387,7 +1498,7 @@ const handleDiscordInteraction = async (interaction) => {
           await respondToDiscordInteraction(interactionId, interactionToken, {
             type: 4,
             data: {
-              content: `❌ Bu Key artıq başqa Discord ID-sinə (\`${foundKey.claimedBy}\`) bağlanıb.`,
+              content: `❌ This key is already bound to another Discord ID (\`${foundKey.claimedBy}\`).`,
               flags: 64
             }
           });
@@ -1431,7 +1542,7 @@ const handleDiscordInteraction = async (interaction) => {
           type: 4,
           data: {
             content:
-              `✅ **Key aktivləşdirildi!**\n` +
+              `✅ **License Key Activated!**\n` +
               `• **Discord ID:** \`${actorId}\`\n` +
               `• **Key:** \`${foundKey.code}\`\n` +
               `• **Script:** \`${targetScriptObj ? targetScriptObj.name : keyTargetScriptId || "-"}\``,
@@ -1446,7 +1557,7 @@ const handleDiscordInteraction = async (interaction) => {
           await respondToDiscordInteraction(interactionId, interactionToken, {
             type: 4,
             data: {
-              content: `❌ Whitelist əlavə etmək üçün icazəniz yoxdur (ID: \`${actorId}\`).`,
+              content: `❌ You do not have permission to manage whitelist (ID: \`${actorId}\`).`,
               flags: 64
             }
           });
@@ -1467,7 +1578,7 @@ const handleDiscordInteraction = async (interaction) => {
           await respondToDiscordInteraction(interactionId, interactionToken, {
             type: 4,
             data: {
-              content: `❌ Seçilmiş script (\`${chosenScriptRaw || "-"}\`) sizin hesabınızda/sunucunuzda tapılmadı (ID kontrolu).`,
+              content: `❌ Script (\`${chosenScriptRaw || "-"}\`) was not found in your account/server (ID check).`,
               flags: 64
             }
           });
@@ -1481,7 +1592,7 @@ const handleDiscordInteraction = async (interaction) => {
           await respondToDiscordInteraction(interactionId, interactionToken, {
             type: 4,
             data: {
-              content: "❌ Zəhmət olmasa ən azı bir `user` və ya `role` seçin.",
+              content: "❌ Please select at least one `user` or `role`.",
               flags: 64
             }
           });
@@ -1511,7 +1622,7 @@ const handleDiscordInteraction = async (interaction) => {
           await respondToDiscordInteraction(interactionId, interactionToken, {
             type: 4,
             data: {
-              content: "❌ Seçilmiş istifadəçi və ya rolda üzv ID-si tapılmadı.",
+              content: "❌ No valid user IDs found for the selected user/role.",
               flags: 64
             }
           });
@@ -1589,7 +1700,7 @@ const handleDiscordInteraction = async (interaction) => {
         await respondToDiscordInteraction(interactionId, interactionToken, {
           type: 4,
           data: {
-            content: `✅ **Whitelist əlavə edildi!**\n• **Script:** \`${matchedScript.name}\`\n• **Əlavə olunan ID sayı:** \`${addedEntries.length}\`\n${summaryLines}`,
+            content: `✅ **Added to Whitelist!**\n• **Script:** \`${matchedScript.name}\`\n• **Added Users:** \`${addedEntries.length}\`\n${summaryLines}`,
             flags: 64
           }
         });
@@ -1601,7 +1712,7 @@ const handleDiscordInteraction = async (interaction) => {
           await respondToDiscordInteraction(interactionId, interactionToken, {
             type: 4,
             data: {
-              content: `❌ Whitelist-dən çıxarmaq üçün icazəniz yoxdur (ID: \`${actorId}\`).`,
+              content: `❌ You do not have permission to remove whitelist entries (ID: \`${actorId}\`).`,
               flags: 64
             }
           });
@@ -1622,7 +1733,7 @@ const handleDiscordInteraction = async (interaction) => {
           await respondToDiscordInteraction(interactionId, interactionToken, {
             type: 4,
             data: {
-              content: `❌ Seçilmiş script (\`${chosenScriptRaw}\`) sizin hesabınızda/sunucunuzda tapılmadı (ID kontrolu).`,
+              content: `❌ Script (\`${chosenScriptRaw}\`) was not found in your account/server (ID check).`,
               flags: 64
             }
           });
@@ -1636,7 +1747,7 @@ const handleDiscordInteraction = async (interaction) => {
           await respondToDiscordInteraction(interactionId, interactionToken, {
             type: 4,
             data: {
-              content: "❌ Zəhmət olmasa silinəcək `user` və ya `role` seçin.",
+              content: "❌ Please select a `user` or `role` to remove.",
               flags: 64
             }
           });
@@ -1688,7 +1799,7 @@ const handleDiscordInteraction = async (interaction) => {
         await respondToDiscordInteraction(interactionId, interactionToken, {
           type: 4,
           data: {
-            content: `🗑️ **Unwhitelist tamamlandı!**\n• **Silinən ID sayı:** \`${removedCount}\`\n• **Script:** \`${matchedScript ? matchedScript.name : "Bütün scriptlər"}\``,
+            content: `🗑️ **Unwhitelist Complete!**\n• **Removed Count:** \`${removedCount}\`\n• **Script:** \`${matchedScript ? matchedScript.name : "All scripts"}\``,
             flags: 64
           }
         });
@@ -1705,7 +1816,7 @@ const handleDiscordInteraction = async (interaction) => {
           await respondToDiscordInteraction(interactionId, interactionToken, {
             type: 4,
             data: {
-              content: `❌ HWID sıfırlamaq üçün aktiv Key və ya Whitelist qeydiniz tapılmadı (ID: \`${actorId}\`).`,
+              content: `❌ No active key or whitelist record found to reset HWID (ID: \`${actorId}\`).`,
               flags: 64
             }
           });
@@ -1730,7 +1841,7 @@ const handleDiscordInteraction = async (interaction) => {
         await respondToDiscordInteraction(interactionId, interactionToken, {
           type: 4,
           data: {
-            content: `⚙️ **HWID sıfırlandı!**\n• **Discord ID:** \`${actorId}\`\nScripti növbəti dəfə işlədəndə yeni cihazınıza kilidlənəcək.`,
+            content: `⚙️ **HWID Reset Successful!**\n• **Discord ID:** \`${actorId}\`\nYour next execution will bind to your new device.`,
             flags: 64
           }
         });
@@ -1740,7 +1851,7 @@ const handleDiscordInteraction = async (interaction) => {
       await respondToDiscordInteraction(interactionId, interactionToken, {
         type: 4,
         data: {
-          content: "ℹ️ Naməlum əmr.",
+          content: "ℹ️ Unknown command.",
           flags: 64
         }
       });
@@ -1755,7 +1866,7 @@ const handleDiscordInteraction = async (interaction) => {
         await respondToDiscordInteraction(interactionId, interactionToken, {
           type: 4,
           data: {
-            content: "❌ İstifadəçi ID-si müəyyən edilə bilmədi.",
+            content: "❌ Could not determine your User ID.",
             flags: 64
           }
         });
@@ -1767,7 +1878,7 @@ const handleDiscordInteraction = async (interaction) => {
         await respondToDiscordInteraction(interactionId, interactionToken, {
           type: 4,
           data: {
-            content: "⛔ Siz Blacklist-dəsiniz.",
+            content: "⛔ You are blacklisted.",
             flags: 64
           }
         });
@@ -1782,7 +1893,7 @@ const handleDiscordInteraction = async (interaction) => {
           type: 9,
           data: {
             custom_id: modalCustomId,
-            title: "Lisenziya Keyini Aktivləşdir",
+            title: "Redeem License Key",
             components: [
               {
                 type: 1,
@@ -1790,7 +1901,7 @@ const handleDiscordInteraction = async (interaction) => {
                   {
                     type: 4,
                     custom_id: "input_license_key",
-                    label: "Key Kodunuz",
+                    label: "Your License Key",
                     style: 1,
                     min_length: 4,
                     max_length: 80,
@@ -1819,8 +1930,8 @@ const handleDiscordInteraction = async (interaction) => {
             ? scopedScripts.find((s) => s.id === boundScriptId)
             : null;
           const missingMsg = boundScriptObj
-            ? `❌ Sizin **${boundScriptObj.name}** scripti üçün Whitelist / aktiv Key icazəniz yoxdur!\n• Bu scriptə giriş əldə etmək üçün bu scriptə aid Key daxil edin və ya admin tərəfindən bu scriptə Whitelist əlavə olunmağınızı gözləyin.`
-            : "❌ Əvvəlcə aktiv Key daxil edin! **Reedem Key** düyməsinə basıb açarınızı yazın, sonra **Get Script** ilə qısa scriptinizi əldə edin.";
+            ? `❌ You do not have Whitelist or an active Key for **${boundScriptObj.name}**!\n• Redeem a valid key for this script or ask an admin to whitelist you for it.`
+            : "❌ Please redeem an active key first! Click **Redeem Key**, enter your license key, then click **Get Script**.";
           await respondToDiscordInteraction(interactionId, interactionToken, {
             type: 4,
             data: {
@@ -1854,7 +1965,7 @@ const handleDiscordInteraction = async (interaction) => {
             content:
               `📜 **${built.scriptName}** (ID: \`${actorId}\`)\n` +
               `\`\`\`lua\n${built.code}\n\`\`\`\n` +
-              `Aşağıdakı **Scripti Kopyala** düyməsinə basaraq kopyalanacaq scripti əldə edin.`,
+              `Click **Copy Script** below to get the raw copyable loader.`,
             components: [
               {
                 type: 1,
@@ -1862,7 +1973,7 @@ const handleDiscordInteraction = async (interaction) => {
                   {
                     type: 2,
                     custom_id: copyCustomId,
-                    label: "Scripti Kopyala",
+                    label: "Copy Script",
                     style: 1,
                     emoji: { name: "📋" }
                   }
@@ -1886,7 +1997,7 @@ const handleDiscordInteraction = async (interaction) => {
           await respondToDiscordInteraction(interactionId, interactionToken, {
             type: 4,
             data: {
-              content: "❌ Bu script üçün aktiv Key və ya Whitelist tapılmadı.",
+              content: "❌ No active key or whitelist found for this script.",
               flags: 64
             }
           });
@@ -1937,7 +2048,7 @@ const handleDiscordInteraction = async (interaction) => {
           await respondToDiscordInteraction(interactionId, interactionToken, {
             type: 4,
             data: {
-              content: "❌ HWID sıfırlamaq üçün bu scriptdə aktiv Key və ya Whitelist qeydiniz tapılmadı.",
+              content: "❌ No active key or whitelist found for this script to reset HWID.",
               flags: 64
             }
           });
@@ -1962,7 +2073,7 @@ const handleDiscordInteraction = async (interaction) => {
         await respondToDiscordInteraction(interactionId, interactionToken, {
           type: 4,
           data: {
-            content: `⚙️ **HWID sıfırlandı!** (ID: \`${actorId}\`)`,
+            content: `⚙️ **HWID has been reset!** (ID: \`${actorId}\`)`,
             flags: 64
           }
         });
@@ -1986,13 +2097,13 @@ const handleDiscordInteraction = async (interaction) => {
           type: 4,
           data: {
             content:
-              `📊 **Statistikanız**\n` +
+              `📊 **Your Statistics**\n` +
               `• **Discord ID:** \`${actorId}\`\n` +
-              `• **Status:** ${accessInfo.hasAccess ? "Aktiv ✅" : "Passiv ❌"}\n` +
-              `• **Key:** \`${accessInfo.activeKeyCode || "Yoxdur"}\`\n` +
-              `• **Müddət:** ${accessInfo.durationLabel}\n` +
-              `• **HWID:** \`${boundHwid ? `${boundHwid.slice(0, 14)}...` : "Bağlanmayıb"}\`\n` +
-              `• **Reset sayı:** \`${accessInfo.resetCount}\``,
+              `• **Status:** ${accessInfo.hasAccess ? "Active ✅" : "Inactive ❌"}\n` +
+              `• **Key:** \`${accessInfo.activeKeyCode || "None"}\`\n` +
+              `• **Duration:** ${accessInfo.durationLabel}\n` +
+              `• **HWID:** \`${boundHwid ? `${boundHwid.slice(0, 14)}...` : "Unbound"}\`\n` +
+              `• **Reset Count:** \`${accessInfo.resetCount}\``,
             flags: 64
           }
         });
@@ -2027,7 +2138,7 @@ const handleDiscordInteraction = async (interaction) => {
           await respondToDiscordInteraction(interactionId, interactionToken, {
             type: 4,
             data: {
-              content: "❌ Daxil etdiyiniz Key etibarsızdır və ya ləğv edilib.",
+              content: "❌ The entered key is invalid or has been revoked.",
               flags: 64
             }
           });
@@ -2042,7 +2153,7 @@ const handleDiscordInteraction = async (interaction) => {
           await respondToDiscordInteraction(interactionId, interactionToken, {
             type: 4,
             data: {
-              content: "❌ Bu Key başqa scriptə aiddir. Bu panelin scriptinə aid Key daxil edin.",
+              content: "❌ This key belongs to a different script. Please enter a key for this panel's script.",
               flags: 64
             }
           });
@@ -2053,7 +2164,7 @@ const handleDiscordInteraction = async (interaction) => {
           await respondToDiscordInteraction(interactionId, interactionToken, {
             type: 4,
             data: {
-              content: `❌ Bu Key artıq başqa Discord ID-sinə (\`${foundKey.claimedBy}\`) bağlanıb.`,
+              content: `❌ This key is already bound to another Discord ID (\`${foundKey.claimedBy}\`).`,
               flags: 64
             }
           });
@@ -2099,11 +2210,11 @@ const handleDiscordInteraction = async (interaction) => {
           type: 4,
           data: {
             content:
-              `✅ **Key uğurla aktivləşdirildi!**\n` +
+              `✅ **Key Successfully Activated!**\n` +
               `• **Discord ID:** \`${actorId}\`\n` +
               `• **Key:** \`${foundKey.code}\`\n` +
               `• **Script:** \`${targetScriptObj ? targetScriptObj.name : resolvedTargetScriptId || "-"}\`\n` +
-              `İndi **Get Script** düyməsinə basıb scriptinizi götürə bilərsiniz.`,
+              `You can now click **Get Script** to retrieve your protected script.`,
             flags: 64
           }
         });
@@ -2115,7 +2226,7 @@ const handleDiscordInteraction = async (interaction) => {
       await respondToDiscordInteraction(interactionId, interactionToken, {
         type: 4,
         data: {
-          content: `❌ Xəta baş verdi: ${err.message}`,
+          content: `❌ Error: ${err.message}`,
           flags: 64
         }
       });
@@ -2126,7 +2237,7 @@ const handleDiscordInteraction = async (interaction) => {
 const buildSlashCommandsPayload = (_guildId = "", _ownerDiscordId = "") => {
   const scriptOption = (required) => ({
     name: "script",
-    description: "Scripti seçin (saytdakı scriptlər)",
+    description: "Select a script from your dashboard",
     type: 3,
     required,
     autocomplete: true
@@ -2134,13 +2245,13 @@ const buildSlashCommandsPayload = (_guildId = "", _ownerDiscordId = "") => {
 
   const whitelistOptions = [
     scriptOption(true),
-    { name: "user", description: "İstifadəçi seçin (istəyə bağlı)", type: 6, required: false },
-    { name: "role", description: "Rol seçin (istəyə bağlı)", type: 8, required: false }
+    { name: "user", description: "Select user (optional)", type: 6, required: false },
+    { name: "role", description: "Select role (optional)", type: 8, required: false }
   ];
 
   const unwhitelistOptions = [
-    { name: "user", description: "Silinəcək istifadəçi (istəyə bağlı)", type: 6, required: false },
-    { name: "role", description: "Silinəcək rol (istəyə bağlı)", type: 8, required: false },
+    { name: "user", description: "User to remove (optional)", type: 6, required: false },
+    { name: "role", description: "Role to remove (optional)", type: 8, required: false },
     scriptOption(false)
   ];
 
@@ -2149,18 +2260,18 @@ const buildSlashCommandsPayload = (_guildId = "", _ownerDiscordId = "") => {
   return [
     {
       name: "panel",
-      description: "Lisenziya və script panelini kanala göndər",
+      description: "Send the license and script panel to the current channel",
       type: 1,
       options: panelOptions
     },
     {
       name: "key",
-      description: "Lisenziya açarını aktivləşdir",
+      description: "Redeem and activate a license key",
       type: 1,
       options: [
         {
           name: "key",
-          description: "Aktivləşdiriləcək açar kodu",
+          description: "License key code to activate",
           type: 3,
           required: true
         }
@@ -2168,19 +2279,19 @@ const buildSlashCommandsPayload = (_guildId = "", _ownerDiscordId = "") => {
     },
     {
       name: "whitelist",
-      description: "İstifadəçini və ya roldakı üzvləri seçilmiş scriptə Whitelist-ə əlavə et",
+      description: "Whitelist a user or role members for a specific script",
       type: 1,
       options: whitelistOptions
     },
     {
       name: "unwhitelist",
-      description: "İstifadəçini və ya roldakı üzvləri Whitelist-dən çıxar",
+      description: "Remove a user or role members from whitelist",
       type: 1,
       options: unwhitelistOptions
     },
     {
       name: "resethwid",
-      description: "Öz HWID məlumatınızı sıfırlayın",
+      description: "Reset your bound HWID",
       type: 1,
       options: []
     }
@@ -2197,7 +2308,7 @@ const syncSlashCommandsWithDiscord = async (guildId = "", ownerDiscordId = "") =
   try {
     await discordApiRequest(`/applications/${BOT_RUNTIME.botUserId}/commands`, "PUT", commands);
   } catch (err) {
-    console.error("Slash sync xətası:", err.message);
+    console.error("Slash sync error:", err.message);
     BOT_RUNTIME.lastError = err.message;
     return;
   }
@@ -2483,7 +2594,7 @@ const buildPublicSnapshotPayload = async (
       guild: {
         guildId: "",
         guildName: "",
-        displayName: "Hesaba Daxil Olunmayıb",
+        displayName: "Not Signed In",
         ownerDiscordId: "",
         panelChannelId: ""
       },
@@ -2498,7 +2609,7 @@ const buildPublicSnapshotPayload = async (
       plan: {
         id: "free",
         name: "Free",
-        priceLabel: "Pulsuz",
+        priceLabel: "Free",
         scriptLimit: 1,
         scriptCount: 0,
         activeApiKeyCode: ""
@@ -2536,7 +2647,8 @@ const buildPublicSnapshotPayload = async (
     "";
   if (
     resolvedGuildName &&
-    (/^Sunucu\s*\(/i.test(resolvedGuildName) ||
+    (/^Server\s*\(/i.test(resolvedGuildName) ||
+      /^Sunucu\s*\(/i.test(resolvedGuildName) ||
       /^Sunucu\s*#/i.test(resolvedGuildName) ||
       /^Sunucu$/i.test(resolvedGuildName) ||
       /^Discord Sunucusu/i.test(resolvedGuildName))
@@ -2578,7 +2690,7 @@ const buildPublicSnapshotPayload = async (
     guild: {
       guildId: cleanGuildId,
       guildName: resolvedGuildName,
-      displayName: resolvedGuildName || "Bağlı Sunucu Yoxdur",
+      displayName: resolvedGuildName || "No Server Linked",
       ownerDiscordId: sessionUid,
       panelChannelId: resolvedChannelId
     },
@@ -2625,7 +2737,7 @@ const readJsonBody = (req) => {
     req.on("data", (chunk) => {
       raw += chunk;
       if (raw.length > 2 * 1024 * 1024) {
-        reject(new Error("Sorğu ölçüsü çox böyükdür."));
+        reject(new Error("Request payload too large."));
       }
     });
     req.on("end", () => {
@@ -2636,7 +2748,7 @@ const readJsonBody = (req) => {
       try {
         resolve(JSON.parse(raw));
       } catch (_err) {
-        reject(new Error("JSON formatı düzgün deyil."));
+        reject(new Error("Invalid JSON format."));
       }
     });
     req.on("error", reject);
@@ -2645,7 +2757,7 @@ const readJsonBody = (req) => {
 
 const renderDashboardHtml = () => {
   return `<!DOCTYPE html>
-<html lang="az">
+<html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -2925,7 +3037,7 @@ const renderDashboardHtml = () => {
           <div class="brand-sub">License & Script Guard</div>
         </div>
       </div>
-      <button id="cornerProfileBtn" type="button" class="corner-profile-btn" title="Discord Profili" aria-label="Discord Profili">
+      <button id="cornerProfileBtn" type="button" class="corner-profile-btn" title="Discord Profile" aria-label="Discord Profile">
         👤
       </button>
     </div>
@@ -2939,21 +3051,21 @@ const renderDashboardHtml = () => {
             <div id="popoverUserId" style="font-size:11px;color:#94a3b8;"></div>
           </div>
         </div>
-        <button id="disconnectDiscordBtn" type="button" class="btn btn-ghost btn-sm" style="width:100%;">Hesabı Ayır</button>
+        <button id="disconnectDiscordBtn" type="button" class="btn btn-ghost btn-sm" style="width:100%;">Disconnect Account</button>
       </div>
       <div id="accountPopoverGuest">
         <div style="font-size:13px;font-weight:700;color:#f8fafc;margin-bottom:4px;">Discord to continue</div>
-        <div style="font-size:12px;color:#94a3b8;margin-bottom:10px;">Discord hesabınızı bağlayıb profilinizi görün.</div>
-        <a id="discordLoginContinueBtn" href="/auth/discord" class="btn btn-primary btn-sm" style="width:100%;">Discord to continue</a>
+        <div style="font-size:12px;color:#94a3b8;margin-bottom:10px;">Sign in with Discord to manage your scripts and keys.</div>
+        <a id="discordLoginContinueBtn" href="/auth/discord" class="btn btn-primary btn-sm" style="width:100%;">Continue with Discord</a>
       </div>
     </div>
 
     <nav class="nav-list">
-      <button class="nav-btn active" data-tab="overview">📊 İdarəetmə</button>
-      <button class="nav-btn" data-tab="plans">💎 Planlar & API</button>
-      <button class="nav-btn" data-tab="scripts">📜 Scriptlər</button>
-      <button class="nav-btn" data-tab="keys">🔑 Keylər</button>
-      <button class="nav-btn" data-tab="design">🎨 Panel Dizaynı</button>
+      <button class="nav-btn active" data-tab="overview">📊 Dashboard</button>
+      <button class="nav-btn" data-tab="plans">💎 Plans & API</button>
+      <button class="nav-btn" data-tab="scripts">📜 Scripts</button>
+      <button class="nav-btn" data-tab="keys">🔑 Keys</button>
+      <button class="nav-btn" data-tab="design">🎨 Panel Design</button>
       <button class="nav-btn" data-tab="access">🛡️ Whitelist / Blacklist</button>
     </nav>
   </aside>
@@ -2961,35 +3073,35 @@ const renderDashboardHtml = () => {
   <div class="main-area">
     <header class="topbar">
       <div class="topbar-left">
-        <span id="botStatusPill" class="pill pill-ok">● Bot: Aktivdir</span>
-        <span class="pill">🏰 Sunucu: <strong id="headerGuildName">Bağlı Sunucu Yoxdur</strong></span>
+        <span id="botStatusPill" class="pill pill-ok">● Bot: Online</span>
+        <span class="pill">🏰 Server: <strong id="headerGuildName">No Server Linked</strong></span>
         <span class="pill">💎 Plan: <strong id="headerPlanName">Free</strong></span>
       </div>
       <div class="topbar-right">
         <a id="topJoinDiscordLink" class="btn btn-primary btn-sm" href="https://discord.com/oauth2/authorize?client_id=1562080654282199121&permissions=8&scope=bot%20applications.commands" target="_blank" rel="noopener noreferrer">
-          ➕ Join Discord
+          ➕ Invite Bot
         </a>
-        <button id="refreshSnapshotBtn" class="btn btn-ghost btn-sm">🔄 Yenilə</button>
+        <button id="refreshSnapshotBtn" class="btn btn-ghost btn-sm">🔄 Refresh</button>
       </div>
     </header>
 
     <main class="content">
       <div id="loginRequiredBanner" class="card" style="display:none;border-color:rgba(245,158,11,0.5);background:rgba(245,158,11,0.1);flex-direction:row;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;">
         <div>
-          <div style="font-weight:700;font-size:14px;color:#fbbf24;">🔒 Əvvəlcə Discord hesabınıza daxil olun!</div>
-          <div style="font-size:12.5px;color:#e2e8f0;margin-top:3px;">Hesaba daxil olmadan script, key, plan və ya whitelist məlumatları görünmür və yaradıla bilməz (ID kontrolu aktivdir).</div>
+          <div style="font-weight:700;font-size:14px;color:#fbbf24;">🔒 Please log in with Discord first!</div>
+          <div style="font-size:12.5px;color:#e2e8f0;margin-top:3px;">Scripts, keys, plans, and whitelist records are hidden and locked until you sign in with Discord (ID verification active).</div>
         </div>
-        <a href="/auth/discord" class="btn btn-primary btn-sm">Discord ilə Daxil Ol</a>
+        <a href="/auth/discord" class="btn btn-primary btn-sm">Log in with Discord</a>
       </div>
 
       <section id="tab-overview" class="tab-pane active">
         <div class="stats-grid">
           <div class="card">
-            <div class="stat-label">Scriptlər</div>
+            <div class="stat-label">Scripts</div>
             <div class="stat-value" id="statScriptsCount">0</div>
           </div>
           <div class="card">
-            <div class="stat-label">Lisenziya Keyləri</div>
+            <div class="stat-label">License Keys</div>
             <div class="stat-value" id="statKeysCount">0</div>
           </div>
           <div class="card">
@@ -3004,27 +3116,27 @@ const renderDashboardHtml = () => {
 
         <div class="grid-2">
           <div class="card">
-            <div class="card-title">🏰 Sunucu & Kanal Bağlantısı</div>
+            <div class="card-title">🏰 Server & Channel Configuration</div>
             <div class="field-group">
-              <label for="guildIdInput">Sunucu ID (Guild ID)</label>
-              <input id="guildIdInput" type="text" placeholder="Məsələn: 123456789012345678" />
+              <label for="guildIdInput">Server ID (Guild ID)</label>
+              <input id="guildIdInput" type="text" placeholder="e.g. 123456789012345678" />
             </div>
             <div class="field-group">
-              <label for="panelChannelInput">Panel Kanal ID</label>
-              <input id="panelChannelInput" type="text" placeholder="Məsələn: 123456789012345679" />
+              <label for="panelChannelInput">Panel Channel ID</label>
+              <input id="panelChannelInput" type="text" placeholder="e.g. 123456789012345679" />
             </div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
-              <button id="saveGuildSettingsBtn" class="btn btn-primary">Yadda Saxla</button>
-              <button id="sendPanelQuickBtn" class="btn btn-success">📤 Paneli Kanala Göndər</button>
+              <button id="saveGuildSettingsBtn" class="btn btn-primary">Save Settings</button>
+              <button id="sendPanelQuickBtn" class="btn btn-success">📤 Send Panel to Channel</button>
             </div>
           </div>
 
           <div class="card">
-            <div class="card-title">📋 Son Əməliyyatlar</div>
+            <div class="card-title">📋 Recent Activity Logs</div>
             <div style="max-height:220px;overflow:auto;">
               <table>
                 <thead>
-                  <tr><th>Əməliyyat</th><th>Detal</th><th>Vaxt</th></tr>
+                  <tr><th>Action</th><th>Details</th><th>Time</th></tr>
                 </thead>
                 <tbody id="auditLogsBody"></tbody>
               </table>
@@ -3036,66 +3148,66 @@ const renderDashboardHtml = () => {
       <section id="tab-plans" class="tab-pane">
         <div class="grid-3">
           <div class="card">
-            <div class="stat-label">Free (Pulsuz)</div>
+            <div class="stat-label">Free</div>
             <div class="stat-value">1 Script</div>
-            <div class="stat-label">Başlanğıc plan</div>
+            <div class="stat-label">Starter plan</div>
           </div>
           <div class="card">
             <div class="stat-label">Pro (1$)</div>
-            <div class="stat-value">5 Script</div>
-            <div class="stat-label">API açarla aktivləşir</div>
+            <div class="stat-value">5 Scripts</div>
+            <div class="stat-label">Activated via API key</div>
           </div>
           <div class="card">
             <div class="stat-label">Premium (2$)</div>
-            <div class="stat-value">Sonsuz Script</div>
-            <div class="stat-label">API açarla aktivləşir</div>
+            <div class="stat-value">Unlimited Scripts</div>
+            <div class="stat-label">Activated via API key</div>
           </div>
         </div>
 
         <div class="card">
-          <div class="card-title">🔑 API Açar İlə Planı Aktivləşdir</div>
+          <div class="card-title">🔑 Activate Plan via API Key</div>
           <div class="field-group">
-            <label for="userApiKeyInput">API Açarınız</label>
+            <label for="userApiKeyInput">Your API Key</label>
             <input id="userApiKeyInput" type="text" placeholder="SADO-API-XXXX-XXXX-XXXX" />
           </div>
           <div class="field-group">
-            <label for="apiUserDiscordNameInput">Discord Adınız / İstifadəçi (istəyə bağlı)</label>
-            <input id="apiUserDiscordNameInput" type="text" placeholder="Məsələn: sado / ID" />
+            <label for="apiUserDiscordNameInput">Discord Username / ID (optional)</label>
+            <input id="apiUserDiscordNameInput" type="text" placeholder="e.g. sado / ID" />
           </div>
           <div>
-            <button id="activateUserApiKeyBtn" class="btn btn-primary">Planı Bağla</button>
+            <button id="activateUserApiKeyBtn" class="btn btn-primary">Activate Plan</button>
           </div>
         </div>
 
         <div id="adminApiKeySection" class="card" style="display:none;">
-          <div class="card-title">👑 Yönetici API Açar Yaradıcısı</div>
+          <div class="card-title">👑 Admin API Key Generator</div>
           <div class="grid-2">
             <div class="field-group">
-              <label for="adminApiPlanSelect">Plan Seçimi</label>
+              <label for="adminApiPlanSelect">Select Plan</label>
               <select id="adminApiPlanSelect">
                 <option value="free">Free (1 Script)</option>
-                <option value="premium_1" selected>Pro 1$ (5 Script)</option>
-                <option value="premium_2">Premium 2$ (Sonsuz Script)</option>
+                <option value="premium_1" selected>Pro (1$) (5 Scripts)</option>
+                <option value="premium_2">Premium (2$) (Unlimited Scripts)</option>
               </select>
             </div>
             <div class="field-group">
-              <label for="adminApiLabelInput">Qeyd / Etiket</label>
-              <input id="adminApiLabelInput" type="text" placeholder="Məsələn: Müştəri 1" />
+              <label for="adminApiLabelInput">Label / Note</label>
+              <input id="adminApiLabelInput" type="text" placeholder="e.g. Customer 1" />
             </div>
           </div>
           <div>
-            <button id="createAdminApiKeyBtn" class="btn btn-success">➕ Yeni API Açar Yarat</button>
+            <button id="createAdminApiKeyBtn" class="btn btn-success">➕ Generate New API Key</button>
           </div>
           <div style="overflow:auto;">
             <table>
               <thead>
                 <tr>
-                  <th>API Açar</th>
+                  <th>API Key</th>
                   <th>Plan</th>
-                  <th>Etiket</th>
-                  <th>Kim İşlədib</th>
+                  <th>Label</th>
+                  <th>Redeemed By</th>
                   <th>Status</th>
-                  <th>Əməliyyat</th>
+                  <th>Action</th>
                 </tr>
               </thead>
               <tbody id="adminApiKeysBody"></tbody>
@@ -3106,59 +3218,59 @@ const renderDashboardHtml = () => {
 
       <section id="tab-scripts" class="tab-pane">
         <div class="card">
-          <div class="card-title">📜 Yeni Script Əlavə Et</div>
+          <div class="card-title">📜 Add New Protected Script</div>
           <div class="grid-2">
             <div class="field-group">
-              <label for="scriptNameInput">Script Adı</label>
-              <input id="scriptNameInput" type="text" placeholder="Məsələn: SADO HUB" />
+              <label for="scriptNameInput">Script Name</label>
+              <input id="scriptNameInput" type="text" placeholder="e.g. SADO HUB" />
             </div>
             <div class="field-group">
-              <label for="scriptModeSelect">Mənbə Növü</label>
+              <label for="scriptModeSelect">Source Type</label>
               <select id="scriptModeSelect">
-                <option value="code">Lua Kodu</option>
+                <option value="code">Lua Code</option>
                 <option value="url">Raw URL</option>
-                <option value="file">Dosya Yüklə (.lua / .txt)</option>
+                <option value="file">Upload File (.lua / .txt)</option>
               </select>
             </div>
           </div>
           <div id="scriptFileRow" class="field-group" style="display:none;">
-            <label for="scriptFileInput">Dosya Seç</label>
+            <label for="scriptFileInput">Select File</label>
             <input id="scriptFileInput" type="file" accept=".lua,.txt,.js,.json,text/*" />
           </div>
           <div class="field-group">
-            <label for="scriptUrlInput">Raw URL (URL seçildikdə)</label>
+            <label for="scriptUrlInput">Raw URL (if URL selected)</label>
             <input id="scriptUrlInput" type="text" placeholder="https://..." />
           </div>
           <div class="field-group">
-            <label for="scriptCodeInput">Lua Script Kodu / Dosya Məzmunu</label>
-            <textarea id="scriptCodeInput" placeholder="-- Lua script kodunu bura yazın və ya dosya seçin"></textarea>
+            <label for="scriptCodeInput">Lua Script Source / File Content</label>
+            <textarea id="scriptCodeInput" placeholder="-- Paste your Lua script here or upload a file"></textarea>
           </div>
           <div>
-            <button id="createScriptBtn" class="btn btn-primary">Script Yarat</button>
+            <button id="createScriptBtn" class="btn btn-primary">Create Script</button>
           </div>
         </div>
 
         <div class="card">
-          <div class="card-title">Mövcud Scriptlər</div>
+          <div class="card-title">Existing Scripts</div>
           <div id="editScriptModalBox" style="display:none;padding:12px;border:1px solid rgba(99,102,241,0.4);border-radius:12px;background:rgba(22,32,51,0.85);flex-direction:column;gap:10px;">
-            <div style="font-size:13px;font-weight:700;">✏️ Scripti Yenilə (Update)</div>
+            <div style="font-size:13px;font-weight:700;">✏️ Update Script</div>
             <input id="editScriptIdInput" type="hidden" />
             <div class="grid-2">
               <div class="field-group">
-                <label for="editScriptNameInput">Script Adı</label>
+                <label for="editScriptNameInput">Script Name</label>
                 <input id="editScriptNameInput" type="text" />
               </div>
               <div class="field-group">
-                <label for="editScriptModeSelect">Mənbə Növü</label>
+                <label for="editScriptModeSelect">Source Type</label>
                 <select id="editScriptModeSelect">
-                  <option value="code">Lua Kodu</option>
+                  <option value="code">Lua Code</option>
                   <option value="url">Raw URL</option>
-                  <option value="file">Dosya (.lua / .txt)</option>
+                  <option value="file">File (.lua / .txt)</option>
                 </select>
               </div>
             </div>
             <div class="field-group">
-              <label for="editScriptFileInput">Dosyadan Yüklə (.lua / .txt)</label>
+              <label for="editScriptFileInput">Load from File (.lua / .txt)</label>
               <input id="editScriptFileInput" type="file" accept=".lua,.txt,.js,.json,text/*" />
             </div>
             <div class="field-group">
@@ -3166,18 +3278,18 @@ const renderDashboardHtml = () => {
               <input id="editScriptUrlInput" type="text" placeholder="https://..." />
             </div>
             <div class="field-group">
-              <label for="editScriptCodeInput">Lua Script Kodu</label>
+              <label for="editScriptCodeInput">Lua Script Source</label>
               <textarea id="editScriptCodeInput"></textarea>
             </div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
-              <button id="saveUpdatedScriptBtn" type="button" class="btn btn-success btn-sm">💾 Update Et</button>
-              <button id="cancelEditScriptBtn" type="button" class="btn btn-ghost btn-sm">Ləğv Et</button>
+              <button id="saveUpdatedScriptBtn" type="button" class="btn btn-success btn-sm">💾 Save Update</button>
+              <button id="cancelEditScriptBtn" type="button" class="btn btn-ghost btn-sm">Cancel</button>
             </div>
           </div>
           <div style="overflow:auto;">
             <table>
               <thead>
-                <tr><th>Ad</th><th>Növ</th><th>Əməliyyat</th></tr>
+                <tr><th>Name</th><th>Type</th><th>Actions</th></tr>
               </thead>
               <tbody id="scriptsTableBody"></tbody>
             </table>
@@ -3187,28 +3299,28 @@ const renderDashboardHtml = () => {
 
       <section id="tab-keys" class="tab-pane">
         <div class="card">
-          <div class="card-title">🔑 Yeni Lisenziya Keyi Yarat</div>
+          <div class="card-title">🔑 Generate New License Key</div>
           <div class="grid-2">
             <div class="field-group">
-              <label for="keyCustomCodeInput">Xüsusi Key (boş buraxılsa avtomatik yaranır)</label>
+              <label for="keyCustomCodeInput">Custom Key (leave empty to auto-generate)</label>
               <input id="keyCustomCodeInput" type="text" placeholder="SADO-XXXX-XXXX-XXXX" />
             </div>
             <div class="field-group">
-              <label for="keyScriptSelect">Bağlı Script</label>
+              <label for="keyScriptSelect">Assigned Script</label>
               <select id="keyScriptSelect"></select>
             </div>
           </div>
           <div>
-            <button id="createLicenseKeyBtn" class="btn btn-success">Key Yarat</button>
+            <button id="createLicenseKeyBtn" class="btn btn-success">Generate Key</button>
           </div>
         </div>
 
         <div class="card">
-          <div class="card-title">Keylər Siyahısı</div>
+          <div class="card-title">License Keys</div>
           <div style="overflow:auto;">
             <table>
               <thead>
-                <tr><th>Key</th><th>Script</th><th>İstifadəçi</th><th>Əməliyyat</th></tr>
+                <tr><th>Key</th><th>Script</th><th>Claimed By</th><th>Action</th></tr>
               </thead>
               <tbody id="keysTableBody"></tbody>
             </table>
@@ -3219,28 +3331,28 @@ const renderDashboardHtml = () => {
       <section id="tab-design" class="tab-pane">
         <div class="grid-2">
           <div class="card">
-            <div class="card-title">🎨 Panel Dizaynı & Düymə Sıralaması</div>
+            <div class="card-title">🎨 Panel Design & Button Order</div>
             <div class="field-group">
-              <label for="designTitleInput">Başlıq</label>
+              <label for="designTitleInput">Embed Title</label>
               <input id="designTitleInput" type="text" />
             </div>
             <div class="field-group">
-              <label for="designDescInput">Təsvir</label>
+              <label for="designDescInput">Description</label>
               <textarea id="designDescInput"></textarea>
             </div>
             <div class="field-group">
-              <label for="designFooterInput">Alt Mətn (Footer)</label>
+              <label for="designFooterInput">Footer Text</label>
               <input id="designFooterInput" type="text" />
             </div>
             <div id="designButtonsEditor" style="display:flex;flex-direction:column;gap:8px;"></div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
-              <button id="savePanelDesignBtn" class="btn btn-primary">Dizaynı Yadda Saxla</button>
-              <button id="sendDesignedPanelBtn" class="btn btn-success">📤 Paneli Göndər</button>
+              <button id="savePanelDesignBtn" class="btn btn-primary">Save Design</button>
+              <button id="sendDesignedPanelBtn" class="btn btn-success">📤 Send Panel</button>
             </div>
           </div>
 
           <div class="card">
-            <div class="card-title">👁️ Canlı Önizləmə</div>
+            <div class="card-title">👁️ Live Preview</div>
             <div id="panelLivePreview" class="preview-box"></div>
           </div>
         </div>
@@ -3249,38 +3361,38 @@ const renderDashboardHtml = () => {
       <section id="tab-access" class="tab-pane">
         <div class="grid-2">
           <div class="card">
-            <div class="card-title">🛡️ Whitelist Əlavə Et</div>
+            <div class="card-title">🛡️ Add to Whitelist</div>
             <div class="field-group">
-              <label for="wlDiscordIdInput">Discord İstifadəçi ID</label>
+              <label for="wlDiscordIdInput">Discord User ID</label>
               <input id="wlDiscordIdInput" type="text" placeholder="123456789012345678" />
             </div>
             <div class="field-group">
-              <label for="wlScriptSelect">Script Seçimi</label>
+              <label for="wlScriptSelect">Select Script</label>
               <select id="wlScriptSelect"></select>
             </div>
             <div>
-              <button id="addWhitelistBtn" class="btn btn-success">Whitelist-ə Əlavə Et</button>
+              <button id="addWhitelistBtn" class="btn btn-success">Add to Whitelist</button>
             </div>
             <div style="overflow:auto;">
               <table>
-                <thead><tr><th>Discord ID</th><th>Script</th><th>Əməliyyat</th></tr></thead>
+                <thead><tr><th>Discord ID</th><th>Script</th><th>Action</th></tr></thead>
                 <tbody id="whitelistTableBody"></tbody>
               </table>
             </div>
           </div>
 
           <div class="card">
-            <div class="card-title">⛔ Blacklist Əlavə Et</div>
+            <div class="card-title">⛔ Add to Blacklist</div>
             <div class="field-group">
-              <label for="blDiscordIdInput">Discord İstifadəçi ID</label>
+              <label for="blDiscordIdInput">Discord User ID</label>
               <input id="blDiscordIdInput" type="text" placeholder="123456789012345678" />
             </div>
             <div>
-              <button id="addBlacklistBtn" class="btn btn-danger">Blacklist-ə Əlavə Et</button>
+              <button id="addBlacklistBtn" class="btn btn-danger">Add to Blacklist</button>
             </div>
             <div style="overflow:auto;">
               <table>
-                <thead><tr><th>Discord ID</th><th>Əməliyyat</th></tr></thead>
+                <thead><tr><th>Discord ID</th><th>Action</th></tr></thead>
                 <tbody id="blacklistTableBody"></tbody>
               </table>
             </div>
@@ -3332,16 +3444,16 @@ const renderDashboardHtml = () => {
       const res = await fetch(endpoint, opts);
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        throw new Error(data.error || "Sorğu xətası (" + res.status + ")");
+        throw new Error(data.error || "Request failed (" + res.status + ")");
       }
       return data;
     };
 
     const styleLabelMap = {
-      1: "Primary (Mavi)",
-      2: "Secondary (Boz)",
-      3: "Success (Yaşıl)",
-      4: "Danger (Qırmızı)"
+      1: "Primary (Blue)",
+      2: "Secondary (Gray)",
+      3: "Success (Green)",
+      4: "Danger (Red)"
     };
 
     const renderDesignEditor = () => {
@@ -3371,7 +3483,7 @@ const renderDashboardHtml = () => {
           idx +
           "' data-field='label' value='" +
           escapeHtmlClient(btn.label) +
-          "' placeholder='Buton adı' style='flex:1;min-width:120px;' />" +
+          "' placeholder='Button label' style='flex:1;min-width:120px;' />" +
           "<select data-btn-idx='" +
           idx +
           "' data-field='style' style='width:155px;'>" +
@@ -3517,7 +3629,7 @@ const renderDashboardHtml = () => {
       const botPill = document.getElementById("botStatusPill");
       if (botPill) {
         botPill.className = "pill pill-ok";
-        botPill.textContent = "● Bot: Aktivdir";
+        botPill.textContent = "● Bot: Online";
       }
 
       if (document.getElementById("headerGuildName")) {
@@ -3528,8 +3640,8 @@ const renderDashboardHtml = () => {
           !/^Sunucu$/i.test(guild.guildName)
             ? guild.guildName
             : guild.guildId
-              ? "Sunucu (" + String(guild.guildId).slice(-4) + ")"
-              : "Bağlı Sunucu Yoxdur";
+              ? "Server (" + String(guild.guildId).slice(-4) + ")"
+              : "No Server Linked";
         document.getElementById("headerGuildName").textContent = gText;
       }
       if (document.getElementById("headerPlanName")) {
@@ -3608,13 +3720,13 @@ const renderDashboardHtml = () => {
 
       const scriptOptionsHtml = scripts.length > 0
         ? scripts.map((s) => "<option value='" + escapeHtmlClient(s.id) + "'>" + escapeHtmlClient(s.name) + "</option>").join("")
-        : "<option value=''>Əvvəlcə Script yaradın</option>";
+        : "<option value=''>Create a script first</option>";
       document.getElementById("keyScriptSelect").innerHTML = scriptOptionsHtml;
       document.getElementById("wlScriptSelect").innerHTML = scriptOptionsHtml;
 
       document.getElementById("scriptsTableBody").innerHTML = scripts
         .map(function (s) {
-          const modeLabel = s.mode === "url" ? "URL" : s.mode === "file" ? "Dosya" : "Kod";
+          const modeLabel = s.mode === "url" ? "URL" : s.mode === "file" ? "File" : "Code";
           return (
             "<tr>" +
             "<td>" +
@@ -3629,7 +3741,7 @@ const renderDashboardHtml = () => {
             "'>Update</button>" +
             "<button type='button' class='btn btn-danger btn-sm' data-del-script='" +
             escapeHtmlClient(s.id) +
-            "'>Sil</button>" +
+            "'>Delete</button>" +
             "</td>" +
             "</tr>"
           );
@@ -3661,7 +3773,7 @@ const renderDashboardHtml = () => {
         btn.addEventListener("click", async () => {
           try {
             await apiRequest("/api/scripts/" + encodeURIComponent(btn.getAttribute("data-del-script")), "DELETE");
-            showToast("Script silindi");
+            showToast("Script deleted");
             await refreshDashboardSnapshot();
           } catch (err) {
             showToast(err.message);
@@ -3682,11 +3794,11 @@ const renderDashboardHtml = () => {
             escapeHtmlClient(scName) +
             "</td>" +
             "<td>" +
-            escapeHtmlClient(k.claimedByTag || "Gözləyir") +
+            escapeHtmlClient(k.claimedByTag || "Unclaimed") +
             "</td>" +
             "<td><button class='btn btn-danger btn-sm' data-del-key='" +
             escapeHtmlClient(k.id) +
-            "'>Sil</button></td>" +
+            "'>Delete</button></td>" +
             "</tr>"
           );
         })
@@ -3696,7 +3808,7 @@ const renderDashboardHtml = () => {
         btn.addEventListener("click", async () => {
           try {
             await apiRequest("/api/keys/" + encodeURIComponent(btn.getAttribute("data-del-key")), "DELETE");
-            showToast("Key silindi");
+            showToast("Key deleted");
             await refreshDashboardSnapshot();
           } catch (err) {
             showToast(err.message);
@@ -3720,7 +3832,7 @@ const renderDashboardHtml = () => {
             escapeHtmlClient(w.discordId) +
             "' data-del-wl-script='" +
             escapeHtmlClient(w.scriptId || "") +
-            "'>Sil</button></td>" +
+            "'>Remove</button></td>" +
             "</tr>"
           );
         })
@@ -3733,7 +3845,7 @@ const renderDashboardHtml = () => {
             const sidVal = btn.getAttribute("data-del-wl-script") || "";
             const q = sidVal ? "?scriptId=" + encodeURIComponent(sidVal) : "";
             await apiRequest("/api/whitelist/" + uidVal + q, "DELETE");
-            showToast("Whitelist-dən silindi");
+            showToast("Removed from whitelist");
             await refreshDashboardSnapshot();
           } catch (err) {
             showToast(err.message);
@@ -3750,7 +3862,7 @@ const renderDashboardHtml = () => {
             "</td>" +
             "<td><button class='btn btn-danger btn-sm' data-del-bl='" +
             escapeHtmlClient(b.discordId) +
-            "'>Sil</button></td>" +
+            "'>Remove</button></td>" +
             "</tr>"
           );
         })
@@ -3760,7 +3872,7 @@ const renderDashboardHtml = () => {
         btn.addEventListener("click", async () => {
           try {
             await apiRequest("/api/blacklist/" + encodeURIComponent(btn.getAttribute("data-del-bl")), "DELETE");
-            showToast("Blacklist-dən silindi");
+            showToast("Removed from blacklist");
             await refreshDashboardSnapshot();
           } catch (err) {
             showToast(err.message);
@@ -3796,7 +3908,7 @@ const renderDashboardHtml = () => {
           .map(function (ak) {
             const whoUsed = ak.usedByUser
               ? ak.usedByUser.displayName || ak.usedByUser.username || ak.usedByUser.userId || ""
-              : "Hələ işlədilməyib";
+              : "Unused";
             return (
               "<tr>" +
               "<td><code>" +
@@ -3812,11 +3924,11 @@ const renderDashboardHtml = () => {
               escapeHtmlClient(whoUsed) +
               "</td>" +
               "<td>" +
-              (ak.revoked ? "Ləğv edilib" : "Aktiv") +
+              (ak.revoked ? "Revoked" : "Active") +
               "</td>" +
               "<td><button class='btn btn-danger btn-sm' data-revoke-api='" +
               escapeHtmlClient(ak.id) +
-              "'>Sil</button></td>" +
+              "'>Delete</button></td>" +
               "</tr>"
             );
           })
@@ -3829,7 +3941,7 @@ const renderDashboardHtml = () => {
                 "/api/admin/api-keys/" + encodeURIComponent(btn.getAttribute("data-revoke-api")),
                 "DELETE"
               );
-              showToast("API açar silindi");
+              showToast("API key deleted");
               await refreshDashboardSnapshot();
             } catch (err) {
               showToast(err.message);
@@ -3839,17 +3951,17 @@ const renderDashboardHtml = () => {
       }
 
       const defaultDesignFallback = {
-        title: "SADO PROTECT • Lisenziya & Script Paneli",
+        title: "SADO PROTECT • License & Script Panel",
         description:
-          "Aşağıdakı düymələrdən istifadə edərək lisenziya açarınızı aktivləşdirə, HWID sıfırlaya və ya scriptinizi əldə edə bilərsiniz.",
+          "Use the buttons below to redeem your license key, reset your HWID, or retrieve your protected script.",
         color: 6323199,
-        footerText: "SADO PROTECT • Premium Təhlükəsizlik Sistemi",
+        footerText: "SADO PROTECT • Premium Security System",
         imageUrl: "",
         buttons: [
-          { id: "btn_redeem_key", label: "Reedem Key", style: 1, emoji: "🔑" },
+          { id: "btn_redeem_key", label: "Redeem Key", style: 1, emoji: "🔑" },
           { id: "btn_get_script", label: "Get Script", style: 3, emoji: "📜" },
           { id: "btn_reset_hwid", label: "Reset HWID", style: 4, emoji: "⚙️" },
-          { id: "btn_stats", label: "Statistikam", style: 2, emoji: "📊" }
+          { id: "btn_stats", label: "My Stats", style: 2, emoji: "📊" }
         ]
       };
 
@@ -3913,7 +4025,7 @@ const renderDashboardHtml = () => {
             await apiRequest("/api/auth/discord/logout", "POST", {});
             clientState.deviceGuildId = "";
             localStorage.removeItem(CLIENT_GUILD_STORAGE_KEY);
-            showToast("Discord hesabı ayrıldı");
+            showToast("Discord account disconnected");
             await refreshDashboardSnapshot();
           } catch (err) {
             showToast(err.message);
@@ -3938,7 +4050,7 @@ const renderDashboardHtml = () => {
             if (saveRes && saveRes.guildName && document.getElementById("headerGuildName")) {
               document.getElementById("headerGuildName").textContent = saveRes.guildName;
             }
-            showToast("Sunucu və kanal yadda saxlandı");
+            showToast("Server and channel settings saved");
             await refreshDashboardSnapshot();
           } catch (err) {
             showToast(err.message);
@@ -3951,7 +4063,7 @@ const renderDashboardHtml = () => {
           const guildId = document.getElementById("guildIdInput").value.trim();
           const channelId = document.getElementById("panelChannelInput").value.trim();
           await apiRequest("/api/panel/send", "POST", { guildId, channelId });
-          showToast("Panel kanala göndərildi");
+          showToast("Panel sent to channel");
           await refreshDashboardSnapshot();
         } catch (err) {
           showToast(err.message);
@@ -3982,7 +4094,7 @@ const renderDashboardHtml = () => {
           if (nameInp && !nameInp.value.trim()) {
             nameInp.value = file.name.replace(/\\.[^/.]+$/, "");
           }
-          showToast("Dosya yükləndi: " + file.name);
+          showToast("File loaded: " + file.name);
         };
       }
 
@@ -4003,7 +4115,7 @@ const renderDashboardHtml = () => {
             document.getElementById("scriptUrlInput").value = "";
             document.getElementById("scriptCodeInput").value = "";
             if (scriptFileInput) scriptFileInput.value = "";
-            showToast("Script yaradıldı");
+            showToast("Script created");
             await refreshDashboardSnapshot();
           } catch (err) {
             showToast(err.message);
@@ -4023,7 +4135,7 @@ const renderDashboardHtml = () => {
           if (editNameInp && !editNameInp.value.trim()) {
             editNameInp.value = file.name.replace(/\\.[^/.]+$/, "");
           }
-          showToast("Dosya yükləndi: " + file.name);
+          showToast("File loaded: " + file.name);
         };
       }
 
@@ -4056,7 +4168,7 @@ const renderDashboardHtml = () => {
             });
             const box = document.getElementById("editScriptModalBox");
             if (box) box.style.display = "none";
-            showToast("Script yeniləndi (Update)");
+            showToast("Script updated");
             await refreshDashboardSnapshot();
           } catch (err) {
             showToast(err.message);
@@ -4072,7 +4184,7 @@ const renderDashboardHtml = () => {
             const scriptId = document.getElementById("keyScriptSelect").value;
             await apiRequest("/api/keys", "POST", { code, scriptId });
             document.getElementById("keyCustomCodeInput").value = "";
-            showToast("Lisenziya keyi yaradıldı");
+            showToast("License key generated");
             await refreshDashboardSnapshot();
           } catch (err) {
             showToast(err.message);
@@ -4089,7 +4201,7 @@ const renderDashboardHtml = () => {
             clientState.draftDesign.description = document.getElementById("designDescInput").value.trim();
             clientState.draftDesign.footerText = document.getElementById("designFooterInput").value.trim();
             await apiRequest("/api/panel-design", "POST", { panelDesign: clientState.draftDesign });
-            showToast("Panel dizaynı yadda saxlandı");
+            showToast("Panel design saved");
             await refreshDashboardSnapshot();
           } catch (err) {
             showToast(err.message);
@@ -4105,7 +4217,7 @@ const renderDashboardHtml = () => {
             const scriptId = document.getElementById("wlScriptSelect").value;
             await apiRequest("/api/whitelist", "POST", { discordId, scriptId });
             document.getElementById("wlDiscordIdInput").value = "";
-            showToast("Whitelist-ə əlavə edildi");
+            showToast("Added to whitelist");
             await refreshDashboardSnapshot();
           } catch (err) {
             showToast(err.message);
@@ -4120,7 +4232,7 @@ const renderDashboardHtml = () => {
             const discordId = document.getElementById("blDiscordIdInput").value.trim();
             await apiRequest("/api/blacklist", "POST", { discordId });
             document.getElementById("blDiscordIdInput").value = "";
-            showToast("Blacklist-ə əlavə edildi");
+            showToast("Added to blacklist");
             await refreshDashboardSnapshot();
           } catch (err) {
             showToast(err.message);
@@ -4136,7 +4248,7 @@ const renderDashboardHtml = () => {
             const discordUserInput = document.getElementById("apiUserDiscordNameInput").value.trim();
             await apiRequest("/api/plan/activate-api", "POST", { apiKey, discordUserInput });
             document.getElementById("userApiKeyInput").value = "";
-            showToast("Plan API açarla bağlandı");
+            showToast("Plan activated via API key");
             await refreshDashboardSnapshot();
           } catch (err) {
             showToast(err.message);
@@ -4152,7 +4264,7 @@ const renderDashboardHtml = () => {
             const label = document.getElementById("adminApiLabelInput").value.trim();
             await apiRequest("/api/admin/api-keys", "POST", { planId, label });
             document.getElementById("adminApiLabelInput").value = "";
-            showToast("Yeni API açar yaradıldı");
+            showToast("New API key generated");
             await refreshDashboardSnapshot();
           } catch (err) {
             showToast(err.message);
@@ -4235,7 +4347,7 @@ const createHttpServer = () => {
         };
 
         const sendLuaKick = (kickReason) => {
-          const safeKick = String(kickReason || "HWID basqa cihaza baglidir!")
+          const safeKick = String(kickReason || "HWID is bound to another device!")
             .replace(/\\/g, "\\\\")
             .replace(/"/g, '\\"');
           const luaKickCode = [
@@ -4350,7 +4462,7 @@ const createHttpServer = () => {
         );
 
         if (!matchedKey && !wlEntry) {
-          sendLuaError("Bu script ucun Whitelist ve ya aktiv Acar tapilmadi!");
+          sendLuaError("No whitelist or active key found for this script!");
           return;
         }
 
@@ -4366,17 +4478,17 @@ const createHttpServer = () => {
 
         const blList = getBlacklistForGuild(matchedGuildId, matchedOwnerId);
         if (effectiveUid && blList.some((b) => String(b.discordId) === effectiveUid)) {
-          sendLuaError("Siz Blacklist-desiniz!");
+          sendLuaError("You are blacklisted!");
           return;
         }
 
         if (matchedKey && matchedKey.claimedBy && effectiveUid && String(matchedKey.claimedBy) !== effectiveUid) {
-          sendLuaKick("Bu Key basqa Discord ID-sine baglidir!");
+          sendLuaKick("This key is bound to another Discord ID!");
           return;
         }
 
         if (wlEntry && wlEntry.discordId && effectiveUid && String(wlEntry.discordId) !== effectiveUid) {
-          sendLuaKick("Bu Whitelist basqa Discord ID-sine aiddir!");
+          sendLuaKick("This whitelist entry belongs to another Discord ID!");
           return;
         }
 
@@ -4426,7 +4538,7 @@ const createHttpServer = () => {
             matchedGuildId,
             matchedOwnerId
           );
-          sendLuaKick("HWID basqa cihaza kilidlenib! Yeniden baglamaq ucun Reset HWID edin.");
+          sendLuaKick("HWID is locked to another device! Please Reset HWID to re-bind.");
           return;
         }
 
@@ -4442,7 +4554,7 @@ const createHttpServer = () => {
           null;
 
         if (!targetScript) {
-          sendLuaError("Bu key ucun hec bir script tapilmadi!");
+          sendLuaError("No script found for this key!");
           return;
         }
 
@@ -4452,7 +4564,7 @@ const createHttpServer = () => {
           try {
             bodyText = await fetchRemoteLuaText(targetScript.url);
           } catch (remoteErr) {
-            sendLuaError(remoteErr.message || "Uzaq script yuklenmedi!");
+            sendLuaError(remoteErr.message || "Failed to fetch remote script!");
             return;
           }
         } else {
@@ -4462,45 +4574,13 @@ const createHttpServer = () => {
               : `print("${sanitizeText(targetScript.name, "SADO Script").replace(/"/g, '\\"')} Loaded")`;
         }
 
-        const xorKey = crypto.randomBytes(12).toString("hex");
-        const rawBuf = Buffer.from(bodyText, "utf8");
-        const encBytes = new Array(rawBuf.length);
-        for (let i = 0; i < rawBuf.length; i++) {
-          const kVal = xorKey.charCodeAt(i % xorKey.length);
-          encBytes[i] = (rawBuf[i] ^ kVal ^ ((i * 7 + 11) & 255)) & 255;
-        }
-
-        const protectedPayload = [
-          `local _k = "${xorKey}"`,
-          `local _d = {${encBytes.join(",")}}`,
-          "local function _bxor(a, b)",
-          "  if bit32 and bit32.bxor then return bit32.bxor(a, b) end",
-          "  local r, p = 0, 1",
-          "  while a > 0 or b > 0 do",
-          "    local aa, bb = a % 2, b % 2",
-          "    if aa ~= bb then r = r + p end",
-          "    a = (a - aa) / 2",
-          "    b = (b - bb) / 2",
-          "    p = p * 2",
-          "  end",
-          "  return r",
-          "end",
-          "local _t = {}",
-          "for i = 1, #_d do",
-          "  local kb = string.byte(_k, ((i - 1) % #_k) + 1)",
-          "  local rv = ((i - 1) * 7 + 11) % 256",
-          "  _t[i] = string.char(_bxor(_bxor(_d[i], kb), rv))",
-          "end",
-          `script_key = "${safeKeyEsc}"`,
-          `if getgenv then getgenv().script_key = "${safeKeyEsc}" end`,
-          "local _src = table.concat(_t)",
-          "_d = nil; _t = nil",
-          "local _f, _err = loadstring(_src)",
-          "_src = nil",
-          "if not _f then warn('[SADO PROTECT] Compile: ' .. tostring(_err)) return end",
-          "local _ok, _rerr = pcall(_f)",
-          "if not _ok then warn('[SADO PROTECT] Run: ' .. tostring(_rerr)) end"
-        ].join("\n");
+        const protectedPayload = buildProtectedVmLuaPayload(
+          bodyText,
+          safeKeyEsc,
+          baseUrl,
+          effectiveUid,
+          matchedGuildId
+        );
 
         res.writeHead(200, {
           "Content-Type": "text/plain; charset=utf-8",
@@ -4595,7 +4675,7 @@ const createHttpServer = () => {
       if (method === "POST" && pathname === "/api/guild/settings") {
         if (!sessionUid) {
           sendJsonResponse(res, 401, {
-            error: "Əvvəlcə Discord hesabınıza daxil olun!"
+            error: "Please log in with Discord first!"
           });
           return;
         }
@@ -4606,7 +4686,7 @@ const createHttpServer = () => {
 
         if (rawGuildInput && !guildId) {
           sendJsonResponse(res, 400, {
-            error: "Sunucu ID (Guild ID) düzgün deyil! Yalnız 15-22 rəqəmli Discord Sunucu ID daxil edin."
+            error: "Invalid Server ID (Guild ID)! Enter a valid 15-22 digit Discord Server ID."
           });
           return;
         }
@@ -4615,7 +4695,7 @@ const createHttpServer = () => {
           const existingOwner = resolveOwnerDiscordIdForGuild(guildId);
           if (existingOwner && existingOwner !== sessionUid) {
             sendJsonResponse(res, 403, {
-              error: `Bu Sunucu ID (\`${guildId}\`) artıq başqa Discord hesabına (\`${existingOwner}\`) bağlıdır.`
+              error: `This Server ID (\`${guildId}\`) is already linked to another Discord account (\`${existingOwner}\`).`
             });
             return;
           }
@@ -4636,7 +4716,7 @@ const createHttpServer = () => {
               resolvedName = info.name;
               tenant.guildName = resolvedName;
             } else {
-              resolvedName = `Sunucu (${guildId.slice(-4)})`;
+              resolvedName = `Server (${guildId.slice(-4)})`;
               tenant.guildName = resolvedName;
             }
           }
@@ -4663,7 +4743,7 @@ const createHttpServer = () => {
       if (method === "POST" && pathname === "/api/panel/send") {
         if (!sessionUid) {
           sendJsonResponse(res, 401, {
-            error: "Əvvəlcə Discord hesabınıza daxil olun!"
+            error: "Please log in with Discord first!"
           });
           return;
         }
@@ -4673,7 +4753,7 @@ const createHttpServer = () => {
 
         if (rawGuildInput && !targetGuildId) {
           sendJsonResponse(res, 403, {
-            error: "Daxil edilən Sunucu ID düzgün deyil və ya sizin hesabınıza aid deyil."
+            error: "The entered Server ID is invalid or does not belong to your account."
           });
           return;
         }
@@ -4687,7 +4767,7 @@ const createHttpServer = () => {
         );
         if (!channelId) {
           sendJsonResponse(res, 400, {
-            error: "Panel Kanal ID daxil edin və ya əvvəlcə sunucu/kanal parametrlərini yadda saxlayın."
+            error: "Enter a Panel Channel ID or save your server/channel settings first."
           });
           return;
         }
@@ -4700,7 +4780,7 @@ const createHttpServer = () => {
       if (method === "POST" && pathname === "/api/scripts") {
         if (!sessionUid) {
           sendJsonResponse(res, 401, {
-            error: "Əvvəlcə Discord hesabınıza daxil olun! Hesaba daxil olmadan script yaratmaq olmaz."
+            error: "Please log in with Discord first! You cannot create scripts without logging in."
           });
           return;
         }
@@ -4711,14 +4791,14 @@ const createHttpServer = () => {
 
         if (planMeta.scriptLimit !== null && scripts.length >= planMeta.scriptLimit) {
           sendJsonResponse(res, 400, {
-            error: `${planMeta.name} planı maksimum ${planMeta.scriptLimit} scriptə icazə verir.`
+            error: `${planMeta.name} plan allows a maximum of ${planMeta.scriptLimit} script(s).`
           });
           return;
         }
 
         const name = sanitizeText(body.name, "");
         if (!name) {
-          sendJsonResponse(res, 400, { error: "Script adı daxil edin." });
+          sendJsonResponse(res, 400, { error: "Please enter a script name." });
           return;
         }
         const mode = body.mode === "url" ? "url" : body.mode === "file" ? "file" : "code";
@@ -4766,7 +4846,7 @@ const createHttpServer = () => {
       if (method === "PUT" && pathname.startsWith("/api/scripts/")) {
         if (!sessionUid) {
           sendJsonResponse(res, 401, {
-            error: "Əvvəlcə Discord hesabınıza daxil olun!"
+            error: "Please log in with Discord first!"
           });
           return;
         }
@@ -4776,13 +4856,13 @@ const createHttpServer = () => {
         const scripts = getScriptsForGuild(targetGuildId, sessionUid);
         const idx = scripts.findIndex((s) => s.id === scriptId);
         if (idx === -1) {
-          sendJsonResponse(res, 404, { error: "Script tapılmadı." });
+          sendJsonResponse(res, 404, { error: "Script not found." });
           return;
         }
         const current = scripts[idx];
         const nextName = sanitizeText(body.name, current.name);
         if (!nextName) {
-          sendJsonResponse(res, 400, { error: "Script adı boş ola bilməz." });
+          sendJsonResponse(res, 400, { error: "Script name cannot be empty." });
           return;
         }
         const nextMode =
@@ -4824,7 +4904,7 @@ const createHttpServer = () => {
       if (method === "DELETE" && pathname.startsWith("/api/scripts/")) {
         if (!sessionUid) {
           sendJsonResponse(res, 401, {
-            error: "Əvvəlcə Discord hesabınıza daxil olun!"
+            error: "Please log in with Discord first!"
           });
           return;
         }
@@ -4848,7 +4928,7 @@ const createHttpServer = () => {
       if (method === "POST" && pathname === "/api/keys") {
         if (!sessionUid) {
           sendJsonResponse(res, 401, {
-            error: "Əvvəlcə Discord hesabınıza daxil olun! Hesaba daxil olmadan key yaratmaq olmaz."
+            error: "Please log in with Discord first! You cannot generate keys without logging in."
           });
           return;
         }
@@ -4859,7 +4939,7 @@ const createHttpServer = () => {
         const chosenScriptId =
           sanitizeText(body.scriptId, "") || (scripts[0] ? sanitizeText(scripts[0].id, "") : "");
         if (!chosenScriptId) {
-          sendJsonResponse(res, 400, { error: "Əvvəlcə script yaradın və ya seçin." });
+          sendJsonResponse(res, 400, { error: "Please create or select a script first." });
           return;
         }
 
@@ -4894,7 +4974,7 @@ const createHttpServer = () => {
       if (method === "DELETE" && pathname.startsWith("/api/keys/")) {
         if (!sessionUid) {
           sendJsonResponse(res, 401, {
-            error: "Əvvəlcə Discord hesabınıza daxil olun!"
+            error: "Please log in with Discord first!"
           });
           return;
         }
@@ -4930,7 +5010,7 @@ const createHttpServer = () => {
       if (method === "POST" && pathname === "/api/panel-design") {
         if (!sessionUid) {
           sendJsonResponse(res, 401, {
-            error: "Əvvəlcə Discord hesabınıza daxil olun!"
+            error: "Please log in with Discord first!"
           });
           return;
         }
@@ -4950,7 +5030,7 @@ const createHttpServer = () => {
       if (method === "POST" && pathname === "/api/whitelist") {
         if (!sessionUid) {
           sendJsonResponse(res, 401, {
-            error: "Əvvəlcə Discord hesabınıza daxil olun!"
+            error: "Please log in with Discord first!"
           });
           return;
         }
@@ -4958,14 +5038,14 @@ const createHttpServer = () => {
         const targetGuildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
         const discordId = sanitizeSnowflakeId(body.discordId || "");
         if (!discordId) {
-          sendJsonResponse(res, 400, { error: "Düzgün Discord ID daxil edin." });
+          sendJsonResponse(res, 400, { error: "Please enter a valid Discord ID." });
           return;
         }
         const scripts = getScriptsForGuild(targetGuildId, sessionUid);
         const chosenScriptId =
           sanitizeText(body.scriptId, "") || (scripts[0] ? sanitizeText(scripts[0].id, "") : "");
         if (!chosenScriptId) {
-          sendJsonResponse(res, 400, { error: "Əvvəlcə script yaradın və ya seçin." });
+          sendJsonResponse(res, 400, { error: "Please create or select a script first." });
           return;
         }
 
@@ -5025,7 +5105,7 @@ const createHttpServer = () => {
       if (method === "DELETE" && pathname.startsWith("/api/whitelist/")) {
         if (!sessionUid) {
           sendJsonResponse(res, 401, {
-            error: "Əvvəlcə Discord hesabınıza daxil olun!"
+            error: "Please log in with Discord first!"
           });
           return;
         }
@@ -5052,7 +5132,7 @@ const createHttpServer = () => {
       if (method === "POST" && pathname === "/api/blacklist") {
         if (!sessionUid) {
           sendJsonResponse(res, 401, {
-            error: "Əvvəlcə Discord hesabınıza daxil olun!"
+            error: "Please log in with Discord first!"
           });
           return;
         }
@@ -5060,7 +5140,7 @@ const createHttpServer = () => {
         const targetGuildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
         const discordId = sanitizeSnowflakeId(body.discordId || "");
         if (!discordId) {
-          sendJsonResponse(res, 400, { error: "Düzgün Discord ID daxil edin." });
+          sendJsonResponse(res, 400, { error: "Please enter a valid Discord ID." });
           return;
         }
         const bl = getBlacklistForGuild(targetGuildId, sessionUid);
@@ -5077,7 +5157,7 @@ const createHttpServer = () => {
       if (method === "DELETE" && pathname.startsWith("/api/blacklist/")) {
         if (!sessionUid) {
           sendJsonResponse(res, 401, {
-            error: "Əvvəlcə Discord hesabınıza daxil olun!"
+            error: "Please log in with Discord first!"
           });
           return;
         }
@@ -5164,7 +5244,7 @@ const createHttpServer = () => {
       if (method === "POST" && pathname === "/api/plan/activate-api") {
         if (!sessionUid) {
           sendJsonResponse(res, 401, {
-            error: "Əvvəlcə Discord hesabınıza daxil olun! Hesaba daxil olmadan plan aktivləşdirmək olmaz."
+            error: "Please log in with Discord first! You cannot activate a plan without logging in."
           });
           return;
         }
@@ -5176,7 +5256,7 @@ const createHttpServer = () => {
         );
 
         if (!foundApi) {
-          sendJsonResponse(res, 400, { error: "API açar tapılmadı və ya etibarsızdır." });
+          sendJsonResponse(res, 400, { error: "API key not found or invalid." });
           return;
         }
 
@@ -5206,9 +5286,9 @@ const createHttpServer = () => {
         return;
       }
 
-      sendJsonResponse(res, 404, { error: "Tapılmadı" });
+      sendJsonResponse(res, 404, { error: "Not found" });
     } catch (err) {
-      sendJsonResponse(res, 500, { error: err.message || "Daxili server xətası" });
+      sendJsonResponse(res, 500, { error: err.message || "Internal server error" });
     }
   });
 };
