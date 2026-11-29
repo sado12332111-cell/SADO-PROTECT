@@ -803,27 +803,25 @@ const fetchBotUserIdentity = async () => {
 const resolveScopedWorkspace = (guildId = "", ownerDiscordId = "") => {
   const cleanUid = sanitizeSnowflakeId(ownerDiscordId || "");
   const cleanGid = sanitizeSnowflakeId(guildId || "");
-  const resolvedUid = cleanUid || (cleanGid ? resolveOwnerDiscordIdForGuild(cleanGid) : "");
+  if (!cleanUid) {
+    return { ownerId: "", guildId: "", acc: null, tenant: null };
+  }
 
-  if (resolvedUid) {
-    const acc = getAccountWorkspace(resolvedUid, cleanGid, true);
-    const tenant = cleanGid ? getTenantRecordByGuildId(cleanGid, true, resolvedUid) : null;
-    if (acc && tenant) {
-      syncAccountAndTenant(resolvedUid, cleanGid);
+  const acc = getAccountWorkspace(cleanUid, cleanGid, true);
+  const tenant = cleanGid ? getTenantRecordByGuildId(cleanGid, true, cleanUid) : null;
+  if (acc && tenant) {
+    if (!tenant.ownerDiscordId || tenant.ownerDiscordId === cleanUid) {
+      syncAccountAndTenant(cleanUid, cleanGid);
     }
-    return { ownerId: resolvedUid, guildId: cleanGid || (acc ? acc.guildId : ""), acc, tenant };
   }
-
-  if (cleanGid) {
-    const tenant = getTenantRecordByGuildId(cleanGid, true, "");
-    return { ownerId: "", guildId: cleanGid, acc: null, tenant };
-  }
-
-  return { ownerId: "", guildId: "", acc: null, tenant: null };
+  return { ownerId: cleanUid, guildId: cleanGid || (acc ? acc.guildId : ""), acc, tenant };
 };
 
 const getScriptsForGuild = (guildId = "", ownerDiscordId = "") => {
-  const { acc, tenant } = resolveScopedWorkspace(guildId, ownerDiscordId);
+  const cleanUid = sanitizeSnowflakeId(ownerDiscordId || "");
+  if (!cleanUid) return [];
+
+  const { acc, tenant } = resolveScopedWorkspace(guildId, cleanUid);
   const collected = [];
   const seenIds = new Set();
 
@@ -840,33 +838,8 @@ const getScriptsForGuild = (guildId = "", ownerDiscordId = "") => {
   };
 
   if (acc) addScriptsFrom(acc.scripts);
-  if (tenant) addScriptsFrom(tenant.scripts);
-
-  const cleanUid = sanitizeSnowflakeId(ownerDiscordId || "");
-  if (cleanUid && APP_STATE.accounts && APP_STATE.accounts[cleanUid]) {
-    addScriptsFrom(APP_STATE.accounts[cleanUid].scripts);
-  }
-
-  const cleanGid = sanitizeSnowflakeId(guildId || "");
-  if (cleanGid && APP_STATE.tenants && APP_STATE.tenants[cleanGid]) {
-    const tRec = APP_STATE.tenants[cleanGid];
-    addScriptsFrom(tRec.scripts);
-    const tOwner = sanitizeSnowflakeId(tRec.ownerDiscordId || "");
-    if (tOwner && APP_STATE.accounts && APP_STATE.accounts[tOwner]) {
-      addScriptsFrom(APP_STATE.accounts[tOwner].scripts);
-    }
-  }
-
-  if (collected.length === 0 && APP_STATE.accounts && typeof APP_STATE.accounts === "object") {
-    for (const accRec of Object.values(APP_STATE.accounts)) {
-      if (accRec && (!cleanUid || sanitizeSnowflakeId(accRec.ownerDiscordId) === cleanUid)) {
-        addScriptsFrom(accRec.scripts);
-      }
-    }
-  }
-
-  if (collected.length === 0 && Array.isArray(APP_STATE.scripts)) {
-    addScriptsFrom(APP_STATE.scripts);
+  if (tenant && (!tenant.ownerDiscordId || tenant.ownerDiscordId === cleanUid)) {
+    addScriptsFrom(tenant.scripts);
   }
 
   return collected;
@@ -2484,14 +2457,72 @@ const buildPublicSnapshotPayload = async (
 ) => {
   const tokenPresent = Boolean(resolveDiscordBotToken());
   const sessionUid = sanitizeSnowflakeId(sessionUser && sessionUser.userId);
-  const acc = sessionUid ? getAccountWorkspace(sessionUid, requestedGuildId, true) : null;
+
+  const apiKeysSanitized = (APP_STATE.apiKeys || []).map((k) => ({
+    id: k.id,
+    code: k.code,
+    planId: normalizePlanId(k.planId),
+    planName: getPlanMeta(k.planId).name,
+    label: sanitizeText(k.label, ""),
+    revoked: Boolean(k.revoked),
+    createdAt: k.createdAt || "",
+    usedByUser: k.usedByUser || null,
+    usedByGuildId: k.usedByGuildId || "",
+    usedAt: k.usedAt || ""
+  }));
+
+  if (!sessionUid) {
+    return {
+      bot: {
+        connected: Boolean(BOT_RUNTIME.connected || tokenPresent),
+        tokenConfigured: tokenPresent,
+        botUserId: BOT_RUNTIME.botUserId,
+        botUsername: BOT_RUNTIME.botUsername,
+        lastError: BOT_RUNTIME.lastError || ""
+      },
+      guild: {
+        guildId: "",
+        guildName: "",
+        displayName: "Hesaba Daxil Olunmayıb",
+        ownerDiscordId: "",
+        panelChannelId: ""
+      },
+      discordAccount: {
+        connected: false,
+        user: null,
+        loginUrl: buildDiscordLoginUrl(baseUrl ? `${baseUrl}/auth/discord/callback` : "")
+      },
+      oauth: {
+        authorizeUrl: buildDiscordAuthorizeUrl()
+      },
+      plan: {
+        id: "free",
+        name: "Free",
+        priceLabel: "Pulsuz",
+        scriptLimit: 1,
+        scriptCount: 0,
+        activeApiKeyCode: ""
+      },
+      plansCatalog: Object.values(PLAN_CONFIGS),
+      scripts: [],
+      keys: [],
+      whitelist: [],
+      blacklist: [],
+      panelDesign: normalizePanelDesign(DEFAULT_PANEL_DESIGN),
+      isAdminView: Boolean(isAdminView),
+      apiKeys: isAdminView ? apiKeysSanitized : [],
+      auditLogs: []
+    };
+  }
+
+  const acc = getAccountWorkspace(sessionUid, requestedGuildId, true);
 
   const cleanGuildId = sanitizeSnowflakeId(
     requestedGuildId || (acc ? acc.guildId : "") || ""
   );
   const tenant = cleanGuildId ? getTenantRecordByGuildId(cleanGuildId, true, sessionUid) : null;
 
-  if (sessionUid && cleanGuildId && acc) {
+  if (cleanGuildId && acc) {
     acc.guildId = cleanGuildId;
     if (tenant && !tenant.ownerDiscordId) {
       tenant.ownerDiscordId = sessionUid;
@@ -2530,24 +2561,7 @@ const buildPublicSnapshotPayload = async (
   const blList = getBlacklistForGuild(cleanGuildId, sessionUid);
   const panelDesign = getPanelDesignForGuild(cleanGuildId, sessionUid);
 
-  const logsList = acc
-    ? acc.auditLogs || []
-    : cleanGuildId
-      ? (APP_STATE.auditLogs || []).filter((l) => sanitizeSnowflakeId(l.guildId) === cleanGuildId)
-      : APP_STATE.auditLogs || [];
-
-  const apiKeysSanitized = (APP_STATE.apiKeys || []).map((k) => ({
-    id: k.id,
-    code: k.code,
-    planId: normalizePlanId(k.planId),
-    planName: getPlanMeta(k.planId).name,
-    label: sanitizeText(k.label, ""),
-    revoked: Boolean(k.revoked),
-    createdAt: k.createdAt || "",
-    usedByUser: k.usedByUser || null,
-    usedByGuildId: k.usedByGuildId || "",
-    usedAt: k.usedAt || ""
-  }));
+  const logsList = acc ? acc.auditLogs || [] : [];
 
   const resolvedChannelId = sanitizeSnowflakeId(
     (acc && acc.panelChannelId) || (tenant && tenant.panelChannelId) || ""
@@ -2565,12 +2579,12 @@ const buildPublicSnapshotPayload = async (
       guildId: cleanGuildId,
       guildName: resolvedGuildName,
       displayName: resolvedGuildName || "Bağlı Sunucu Yoxdur",
-      ownerDiscordId: sessionUid || (tenant ? sanitizeSnowflakeId(tenant.ownerDiscordId || "") : ""),
+      ownerDiscordId: sessionUid,
       panelChannelId: resolvedChannelId
     },
     discordAccount: {
-      connected: Boolean(sessionUid),
-      user: sessionUser && sessionUid ? sessionUser : null,
+      connected: true,
+      user: sessionUser,
       loginUrl: buildDiscordLoginUrl(baseUrl ? `${baseUrl}/auth/discord/callback` : "")
     },
     oauth: {
@@ -2960,6 +2974,14 @@ const renderDashboardHtml = () => {
     </header>
 
     <main class="content">
+      <div id="loginRequiredBanner" class="card" style="display:none;border-color:rgba(245,158,11,0.5);background:rgba(245,158,11,0.1);flex-direction:row;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;">
+        <div>
+          <div style="font-weight:700;font-size:14px;color:#fbbf24;">🔒 Əvvəlcə Discord hesabınıza daxil olun!</div>
+          <div style="font-size:12.5px;color:#e2e8f0;margin-top:3px;">Hesaba daxil olmadan script, key, plan və ya whitelist məlumatları görünmür və yaradıla bilməz (ID kontrolu aktivdir).</div>
+        </div>
+        <a href="/auth/discord" class="btn btn-primary btn-sm">Discord ilə Daxil Ol</a>
+      </div>
+
       <section id="tab-overview" class="tab-pane active">
         <div class="stats-grid">
           <div class="card">
@@ -3515,6 +3537,10 @@ const renderDashboardHtml = () => {
       }
 
       const accInfo = snap.discordAccount || {};
+      const loginBanner = document.getElementById("loginRequiredBanner");
+      if (loginBanner) {
+        loginBanner.style.display = accInfo.connected && accInfo.user ? "none" : "flex";
+      }
       const cornerBtn = document.getElementById("cornerProfileBtn");
       const connBox = document.getElementById("accountPopoverConnected");
       const guestBox = document.getElementById("accountPopoverGuest");
@@ -4554,7 +4580,7 @@ const createHttpServer = () => {
       }
 
       if (method === "GET" && pathname === "/api/snapshot") {
-        const targetGuildId = resolveRequestGuildId(req, reqUrl, null, sessionUser);
+        const targetGuildId = sessionUid ? resolveRequestGuildId(req, reqUrl, null, sessionUser) : "";
         const isAdminReq = reqUrl.searchParams.get("admin") === "1";
         const snapshot = await buildPublicSnapshotPayload(
           targetGuildId,
@@ -4567,6 +4593,12 @@ const createHttpServer = () => {
       }
 
       if (method === "POST" && pathname === "/api/guild/settings") {
+        if (!sessionUid) {
+          sendJsonResponse(res, 401, {
+            error: "Əvvəlcə Discord hesabınıza daxil olun!"
+          });
+          return;
+        }
         const body = await readJsonBody(req);
         const rawGuildInput = String(body.guildId || "").trim();
         const guildId = sanitizeSnowflakeId(rawGuildInput);
@@ -4629,6 +4661,12 @@ const createHttpServer = () => {
       }
 
       if (method === "POST" && pathname === "/api/panel/send") {
+        if (!sessionUid) {
+          sendJsonResponse(res, 401, {
+            error: "Əvvəlcə Discord hesabınıza daxil olun!"
+          });
+          return;
+        }
         const body = await readJsonBody(req);
         const rawGuildInput = String(body.guildId || "").trim();
         const targetGuildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
@@ -4660,6 +4698,12 @@ const createHttpServer = () => {
       }
 
       if (method === "POST" && pathname === "/api/scripts") {
+        if (!sessionUid) {
+          sendJsonResponse(res, 401, {
+            error: "Əvvəlcə Discord hesabınıza daxil olun! Hesaba daxil olmadan script yaratmaq olmaz."
+          });
+          return;
+        }
         const body = await readJsonBody(req);
         const targetGuildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
         const planMeta = getPlanMeta(getEffectivePlanForGuild(targetGuildId, sessionUid));
@@ -4720,6 +4764,12 @@ const createHttpServer = () => {
       }
 
       if (method === "PUT" && pathname.startsWith("/api/scripts/")) {
+        if (!sessionUid) {
+          sendJsonResponse(res, 401, {
+            error: "Əvvəlcə Discord hesabınıza daxil olun!"
+          });
+          return;
+        }
         const scriptId = decodeURIComponent(pathname.replace("/api/scripts/", ""));
         const body = await readJsonBody(req);
         const targetGuildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
@@ -4772,6 +4822,12 @@ const createHttpServer = () => {
       }
 
       if (method === "DELETE" && pathname.startsWith("/api/scripts/")) {
+        if (!sessionUid) {
+          sendJsonResponse(res, 401, {
+            error: "Əvvəlcə Discord hesabınıza daxil olun!"
+          });
+          return;
+        }
         const scriptId = decodeURIComponent(pathname.replace("/api/scripts/", ""));
         const targetGuildId = resolveRequestGuildId(req, reqUrl, null, sessionUser);
         const nextScripts = getScriptsForGuild(targetGuildId, sessionUid).filter((s) => s.id !== scriptId);
@@ -4790,6 +4846,12 @@ const createHttpServer = () => {
       }
 
       if (method === "POST" && pathname === "/api/keys") {
+        if (!sessionUid) {
+          sendJsonResponse(res, 401, {
+            error: "Əvvəlcə Discord hesabınıza daxil olun! Hesaba daxil olmadan key yaratmaq olmaz."
+          });
+          return;
+        }
         const body = await readJsonBody(req);
         const targetGuildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
         const keys = getKeysForGuild(targetGuildId, sessionUid);
@@ -4830,6 +4892,12 @@ const createHttpServer = () => {
       }
 
       if (method === "DELETE" && pathname.startsWith("/api/keys/")) {
+        if (!sessionUid) {
+          sendJsonResponse(res, 401, {
+            error: "Əvvəlcə Discord hesabınıza daxil olun!"
+          });
+          return;
+        }
         const keyId = decodeURIComponent(pathname.replace("/api/keys/", ""));
         const targetGuildId = resolveRequestGuildId(req, reqUrl, null, sessionUser);
         const keys = getKeysForGuild(targetGuildId, sessionUid);
@@ -4860,6 +4928,12 @@ const createHttpServer = () => {
       }
 
       if (method === "POST" && pathname === "/api/panel-design") {
+        if (!sessionUid) {
+          sendJsonResponse(res, 401, {
+            error: "Əvvəlcə Discord hesabınıza daxil olun!"
+          });
+          return;
+        }
         const body = await readJsonBody(req);
         const targetGuildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
         const normalized = normalizePanelDesign(body.panelDesign || body);
@@ -4874,6 +4948,12 @@ const createHttpServer = () => {
       }
 
       if (method === "POST" && pathname === "/api/whitelist") {
+        if (!sessionUid) {
+          sendJsonResponse(res, 401, {
+            error: "Əvvəlcə Discord hesabınıza daxil olun!"
+          });
+          return;
+        }
         const body = await readJsonBody(req);
         const targetGuildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
         const discordId = sanitizeSnowflakeId(body.discordId || "");
@@ -4943,6 +5023,12 @@ const createHttpServer = () => {
       }
 
       if (method === "DELETE" && pathname.startsWith("/api/whitelist/")) {
+        if (!sessionUid) {
+          sendJsonResponse(res, 401, {
+            error: "Əvvəlcə Discord hesabınıza daxil olun!"
+          });
+          return;
+        }
         const targetUserId = sanitizeSnowflakeId(decodeURIComponent(pathname.replace("/api/whitelist/", "")));
         const targetScriptFilter = sanitizeText(reqUrl.searchParams.get("scriptId") || "", "");
         const targetGuildId = resolveRequestGuildId(req, reqUrl, null, sessionUser);
@@ -4964,6 +5050,12 @@ const createHttpServer = () => {
       }
 
       if (method === "POST" && pathname === "/api/blacklist") {
+        if (!sessionUid) {
+          sendJsonResponse(res, 401, {
+            error: "Əvvəlcə Discord hesabınıza daxil olun!"
+          });
+          return;
+        }
         const body = await readJsonBody(req);
         const targetGuildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
         const discordId = sanitizeSnowflakeId(body.discordId || "");
@@ -4983,6 +5075,12 @@ const createHttpServer = () => {
       }
 
       if (method === "DELETE" && pathname.startsWith("/api/blacklist/")) {
+        if (!sessionUid) {
+          sendJsonResponse(res, 401, {
+            error: "Əvvəlcə Discord hesabınıza daxil olun!"
+          });
+          return;
+        }
         const targetUserId = sanitizeSnowflakeId(decodeURIComponent(pathname.replace("/api/blacklist/", "")));
         const targetGuildId = resolveRequestGuildId(req, reqUrl, null, sessionUser);
         const nextBl = getBlacklistForGuild(targetGuildId, sessionUid).filter(
@@ -5064,6 +5162,12 @@ const createHttpServer = () => {
       }
 
       if (method === "POST" && pathname === "/api/plan/activate-api") {
+        if (!sessionUid) {
+          sendJsonResponse(res, 401, {
+            error: "Əvvəlcə Discord hesabınıza daxil olun! Hesaba daxil olmadan plan aktivləşdirmək olmaz."
+          });
+          return;
+        }
         const body = await readJsonBody(req);
         const apiKeyCode = sanitizeText(String(body.apiKey || ""), "").toUpperCase();
         const targetGuildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
