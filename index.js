@@ -4260,6 +4260,34 @@ const renderDashboardHtml = () => {
         };
       }
 
+      const scriptModeSelect = document.getElementById("scriptModeSelect");
+      const scriptFileRow = document.getElementById("scriptFileRow");
+      const scriptFileInput = document.getElementById("scriptFileInput");
+      if (scriptModeSelect && scriptFileRow) {
+        const syncCreateScriptModeUi = () => {
+          const isFileMode = scriptModeSelect.value === "file";
+          scriptFileRow.style.display = isFileMode ? "flex" : "none";
+          if (isFileMode && scriptFileInput) {
+            scriptFileInput.click();
+          }
+        };
+        scriptModeSelect.onchange = syncCreateScriptModeUi;
+      }
+
+      if (scriptFileInput) {
+        scriptFileInput.onchange = async () => {
+          const file = scriptFileInput.files && scriptFileInput.files[0];
+          if (!file) return;
+          const text = await file.text();
+          document.getElementById("scriptCodeInput").value = text;
+          const nameInp = document.getElementById("scriptNameInput");
+          if (nameInp && !nameInp.value.trim()) {
+            nameInp.value = file.name.replace(/\.[^/.]+$/, "");
+          }
+          showToast("File loaded: " + file.name);
+        };
+      }
+
       const editScriptObfToggle = document.getElementById("editScriptObfToggle");
       const editScriptObfPresetRow = document.getElementById("editScriptObfPresetRow");
       if (editScriptObfToggle && editScriptObfPresetRow) {
