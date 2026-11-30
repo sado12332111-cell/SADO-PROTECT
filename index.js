@@ -1217,119 +1217,6 @@ const fetchRemoteLuaText = (targetUrlStr, redirectDepth = 0) => {
   });
 };
 
-const buildProtectedVmLuaPayload = (sourceLuaText, safeKeyEsc, reportBaseUrl = "", uid = "", gid = "") => {
-  const v = () => `_S${crypto.randomBytes(4).toString("hex")}`;
-  const vXorKey = v();
-  const vByteStream = v();
-  const vBitXor = v();
-  const vDecode = v();
-  const vEnvGuard = v();
-  const vLoadFn = v();
-  const vSrcBuf = v();
-  const vCompiled = v();
-  const vCompileErr = v();
-  const vRunOk = v();
-  const vRunErr = v();
-
-  const xorKey = crypto.randomBytes(24).toString("hex");
-  const saltA = crypto.randomBytes(1)[0] || 19;
-  const saltB = (crypto.randomBytes(1)[0] % 13) + 3;
-  const rawBuf = Buffer.from(sourceLuaText, "utf8");
-  const encBytes = new Array(rawBuf.length);
-
-  for (let i = 0; i < rawBuf.length; i++) {
-    const kByte = xorKey.charCodeAt(i % xorKey.length);
-    const rolling = (i * saltB + saltA) & 255;
-    encBytes[i] = (rawBuf[i] ^ kByte ^ rolling) & 255;
-  }
-
-  const safeReportUrl = String(reportBaseUrl || "").replace(/"/g, '\\"');
-  const safeUid = String(uid || "").replace(/"/g, '\\"');
-  const safeGid = String(gid || "").replace(/"/g, '\\"');
-
-  return [
-    "do",
-    `  local ${vEnvGuard} = function()`,
-    "    local _ls = loadstring or (getgenv and getgenv().loadstring)",
-    "    if type(_ls) ~= 'function' then return nil end",
-    "    if debug and debug.info then",
-    "      local ok, what = pcall(debug.info, _ls, 's')",
-    "      if ok and type(what) == 'string' and what ~= '' and what ~= '[C]' then",
-    "        local low = string.lower(what)",
-    "        if string.find(low, 'writefile', 1, true) or string.find(low, 'hook', 1, true) or string.find(low, 'dump', 1, true) or string.find(low, 'spy', 1, true) then",
-    safeReportUrl && safeUid
-      ? `          pcall(function() game:HttpGet("${safeReportUrl}/loader-report?uid=${safeUid}&gid=${safeGid}&reason=HOOK_DETECTED") end)`
-      : "          -- hook detected",
-    "          return nil",
-    "        end",
-    "      end",
-    "    end",
-    "    if getgenv then",
-    "      local genv = getgenv()",
-    "      if rawget(genv, 'loadstring') and rawget(genv, 'loadstring') ~= loadstring then",
-    "        local gls = rawget(genv, 'loadstring')",
-    "        if debug and debug.info then",
-    "          local ok2, src2 = pcall(debug.info, gls, 's')",
-    "          if ok2 and type(src2) == 'string' and src2 ~= '' and src2 ~= '[C]' then",
-    safeReportUrl && safeUid
-      ? `            pcall(function() game:HttpGet("${safeReportUrl}/loader-report?uid=${safeUid}&gid=${safeGid}&reason=GENV_HOOK") end)`
-      : "            -- genv hook",
-    "            return nil",
-    "          end",
-    "        end",
-    "      end",
-    "    end",
-    "    return loadstring or _ls",
-    "  end",
-    `  local ${vLoadFn} = ${vEnvGuard}()`,
-    `  if not ${vLoadFn} then`,
-    "    local _lp = game:GetService('Players').LocalPlayer",
-    "    if _lp then pcall(function() _lp:Kick('[SADO PROTECT] Environment Tampering Detected') end) end",
-    "    return",
-    "  end",
-    `  local ${vXorKey} = "${xorKey}"`,
-    `  local ${vByteStream} = {${encBytes.join(",")}}`,
-    `  local function ${vBitXor}(a, b)`,
-    "    if bit32 and bit32.bxor then return bit32.bxor(a, b) end",
-    "    local r, p = 0, 1",
-    "    while a > 0 or b > 0 do",
-    "      local aa, bb = a % 2, b % 2",
-    "      if aa ~= bb then r = r + p end",
-    "      a = (a - aa) / 2",
-    "      b = (b - bb) / 2",
-    "      p = p * 2",
-    "    end",
-    "    return r",
-    "  end",
-    `  local ${vSrcBuf} = table.create and table.create(#${vByteStream}) or {}`,
-    `  for i = 1, #${vByteStream} do`,
-    `    local kb = string.byte(${vXorKey}, ((i - 1) % #${vXorKey}) + 1)`,
-    `    local rv = ((i - 1) * ${saltB} + ${saltA}) % 256`,
-    `    ${vSrcBuf}[i] = string.char(${vBitXor}(${vBitXor}(${vByteStream}[i], kb), rv))`,
-    `    ${vByteStream}[i] = 0`,
-    "  end",
-    `  ${vByteStream} = nil`,
-    `  script_key = "${safeKeyEsc}"`,
-    `  if getgenv then getgenv().script_key = "${safeKeyEsc}" end`,
-    `  local ${vDecode} = table.concat(${vSrcBuf})`,
-    `  for i = 1, #${vSrcBuf} do ${vSrcBuf}[i] = nil end`,
-    `  ${vSrcBuf} = nil`,
-    `  local ${vCompiled}, ${vCompileErr} = ${vLoadFn}(${vDecode}, "@SADO_PROTECT_VM")`,
-    `  ${vDecode} = nil`,
-    "  if collectgarbage then pcall(collectgarbage, 'collect') end",
-    `  if not ${vCompiled} then`,
-    `    warn("[SADO PROTECT] VM Compile Error: " .. tostring(${vCompileErr}))`,
-    "    return",
-    "  end",
-    `  local ${vRunOk}, ${vRunErr} = pcall(${vCompiled})`,
-    `  ${vCompiled} = nil`,
-    `  if not ${vRunOk} then`,
-    `    warn("[SADO PROTECT] Runtime Error: " .. tostring(${vRunErr}))`,
-    "  end",
-    "end"
-  ].join("\n");
-};
-
 const generateUniqueLicenseKeyCode = () => {
   return `SADO-${crypto.randomBytes(2).toString("hex").toUpperCase()}-${crypto
     .randomBytes(2)
@@ -5026,6 +4913,29 @@ const createHttpServer = () => {
           sendJsonResponse(res, 401, {
             error: "Please log in with Discord first!"
           });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const targetGuildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
+        const acc = getAccountWorkspace(sessionUid, targetGuildId, true);
+        const tenant = targetGuildId ? getTenantRecordByGuildId(targetGuildId, true, sessionUid) : null;
+        const channelId = sanitizeSnowflakeId(
+          body.channelId ||
+            (acc && acc.panelChannelId) ||
+            (tenant && tenant.panelChannelId) ||
+            ""
+        );
+        if (!channelId) {
+          sendJsonResponse(res, 400, { error: "Please enter a valid Panel Channel ID first." });
+          return;
+        }
+        const scriptId = sanitizeText(body.scriptId || "", "");
+        await sendPanelMessageToChannel(channelId, targetGuildId, scriptId, sessionUid);
+        appendAuditLog("SEND_PANEL_WEB", `Channel=${channelId}`, targetGuildId, sessionUid);
+        sendJsonResponse(res, 200, { ok: true });
+        return;
+      }
+
       if (method === "POST" && pathname === "/api/obfuscate") {
         if (!sessionUid) {
           sendJsonResponse(res, 401, {
