@@ -3,145 +3,235 @@ const https = require("https");
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
+const { spawnSync } = require("child_process");
 const { URL, URLSearchParams } = require("url");
 
 const PORT = Number(process.env.PORT || 3000);
-const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, "data");
-const STATE_FILE = path.join(DATA_DIR, "sado_protect_state.json");
-const BACKUP_STATE_FILE = path.join(DATA_DIR, "sado_protect_state.backup.json");
-const DISCORD_API_BASE = "https://discord.com/api/v10";
-const DISCORD_GATEWAY_URL = "wss://gateway.discord.gg/?v=10&encoding=json";
-const DEFAULT_CLIENT_ID = "1562080654282199121";
-const DISCORD_INVITE_URL =
-  process.env.DISCORD_INVITE_URL ||
-  `https://discord.com/oauth2/authorize?client_id=${DEFAULT_CLIENT_ID}&permissions=8&scope=bot%20applications.commands`;
+const buildProtectedVmLuaPayload = (
+  sourceLuaText,
+  safeKeyEsc,
+  reportBaseUrl = "",
+  uid = "",
+  gid = "",
+  obfuscationOptions = {}
+) => {
+  const enableObfuscation =
+    obfuscationOptions && obfuscationOptions.enabled !== undefined
+      ? Boolean(obfuscationOptions.enabled)
+      : true;
+  const presetLevel = sanitizeText(
+    (obfuscationOptions && obfuscationOptions.preset) || "Strong",
+    "Strong"
+  );
 
-const DEFAULT_PANEL_DESIGN = {
-  title: "SADO PROTECT • License & Script Panel",
-  description:
-    "Use the buttons below to redeem your license key, reset your HWID, or retrieve your protected script.",
-  color: 6323199,
-  footerText: "SADO PROTECT • Premium Security System",
-  imageUrl: "",
-  buttons: [
-    { id: "btn_redeem_key", label: "Redeem Key", style: 1, emoji: "🔑" },
-    { id: "btn_get_script", label: "Get Script", style: 3, emoji: "📜" },
-    { id: "btn_reset_hwid", label: "Reset HWID", style: 4, emoji: "⚙️" },
-    { id: "btn_stats", label: "My Stats", style: 2, emoji: "📊" }
-  ]
-};
-
-const PLAN_CONFIGS = {
-  free: {
-    id: "free",
-    name: "Free",
-    priceLabel: "Free",
-    scriptLimit: 1,
-    badge: "FREE"
-  },
-  premium_1: {
-    id: "premium_1",
-    name: "Pro (1$)",
-    priceLabel: "$1",
-    scriptLimit: 5,
-    badge: "PRO $1"
-  },
-  premium_2: {
-    id: "premium_2",
-    name: "Premium (2$)",
-    priceLabel: "$2",
-    scriptLimit: null,
-    badge: "PREMIUM $2"
-  }
-};
-
-const sanitizeText = (value, fallback = "") => {
-  if (typeof value !== "string") return fallback;
-  const cleaned = value.trim();
-  return cleaned.length > 0 ? cleaned : fallback;
-};
-
-const sanitizeSnowflakeId = (value) => {
-  if (typeof value !== "string" && typeof value !== "number") return "";
-  const str = String(value).trim();
-  return /^\d{15,22}$/.test(str) ? str : "";
-};
-
-const normalizePlanId = (planId) => {
-  const key = String(planId || "").trim().toLowerCase();
-  if (
-    key === "premium_1" ||
-    key === "1$" ||
-    key === "$1" ||
-    key === "pro_1" ||
-    key === "premium1" ||
-    key === "pro" ||
-    key === "pro (1$)"
-  ) {
-    return "premium_1";
-  }
-  if (
-    key === "premium_2" ||
-    key === "2$" ||
-    key === "$2" ||
-    key === "pro_2" ||
-    key === "premium2" ||
-    key === "unlimited" ||
-    key === "premium" ||
-    key === "premium (2$)"
-  ) {
-    return "premium_2";
-  }
-  return "free";
-};
-
-const getPlanMeta = (planId) => {
-  const norm = normalizePlanId(planId);
-  return PLAN_CONFIGS[norm] || PLAN_CONFIGS.free;
-};
-
-const normalizeButtonStyle = (styleValue) => {
-  const parsed = Number(styleValue);
-  if (parsed >= 1 && parsed <= 4) return parsed;
-  return 1;
-};
-
-const normalizePanelDesign = (rawDesign) => {
-  const src = rawDesign && typeof rawDesign === "object" ? rawDesign : {};
-  const rawButtons = Array.isArray(src.buttons) ? src.buttons : DEFAULT_PANEL_DESIGN.buttons;
-  const knownMap = new Map(DEFAULT_PANEL_DESIGN.buttons.map((b) => [b.id, { ...b }]));
-  const orderedButtons = [];
-
-  for (const item of rawButtons) {
-    if (!item || typeof item !== "object") continue;
-    const id = sanitizeText(item.id, "");
-    if (!knownMap.has(id)) continue;
-    const base = knownMap.get(id);
-    orderedButtons.push({
-      id,
-      label: sanitizeText(item.label, base.label).slice(0, 80),
-      style: normalizeButtonStyle(item.style !== undefined ? item.style : base.style),
-      emoji: sanitizeText(item.emoji, base.emoji).slice(0, 16)
-    });
-    knownMap.delete(id);
+  if (!enableObfuscation) {
+    return [
+      "do",
+      `  script_key = "${safeKeyEsc}"`,
+      `  if getgenv then getgenv().script_key = "${safeKeyEsc}" end`,
+      sourceLuaText,
+      "end"
+    ].join("\n");
   }
 
-  for (const remaining of knownMap.values()) {
-    orderedButtons.push(remaining);
+  const v = () => `_S${crypto.randomBytes(4).toString("hex")}`;
+  const vXorKey = v();
+  const vByteStream = v();
+  const vBitXor = v();
+  const vDecode = v();
+  const vEnvGuard = v();
+  const vLoadFn = v();
+  const vSrcBuf = v();
+  const vCompiled = v();
+  const vCompileErr = v();
+  const vRunOk = v();
+  const vRunErr = v();
+  const vPolyTable = v();
+  const vStepIdx = v();
+
+  const keyLen = presetLevel === "Light" ? 16 : presetLevel === "Maximum" ? 36 : 24;
+  const xorKey = crypto.randomBytes(keyLen).toString("hex");
+  const saltA = crypto.randomBytes(1)[0] || 19;
+  const saltB = (crypto.randomBytes(1)[0] % 13) + 3;
+  const saltC = (crypto.randomBytes(1)[0] % 17) + 5;
+  const rawBuf = Buffer.from(sourceLuaText, "utf8");
+  const encBytes = new Array(rawBuf.length);
+
+  for (let i = 0; i < rawBuf.length; i++) {
+    const kByte = xorKey.charCodeAt(i % xorKey.length);
+    const rolling = (i * saltB + saltA) & 255;
+    const secondary = presetLevel === "Light" ? 0 : ((i ^ saltC) * 7) & 255;
+    encBytes[i] = (rawBuf[i] ^ kByte ^ rolling ^ secondary) & 255;
   }
 
-  let parsedColor = Number(src.color);
-  if (!Number.isFinite(parsedColor) || parsedColor < 0 || parsedColor > 16777215) {
-    parsedColor = DEFAULT_PANEL_DESIGN.color;
+  const safeReportUrl = String(reportBaseUrl || "").replace(/"/g, '\\"');
+  const safeUid = String(uid || "").replace(/"/g, '\\"');
+  const safeGid = String(gid || "").replace(/"/g, '\\"');
+
+  const lines = [
+    "-- Protected by SADO PROTECT Obfuscator (" + presetLevel + ")",
+    "do",
+    `  local ${vEnvGuard} = function()`,
+    "    local _ls = loadstring or (getgenv and getgenv().loadstring)",
+    "    if type(_ls) ~= 'function' then return nil end",
+    "    if debug and debug.info then",
+    "      local ok, what = pcall(debug.info, _ls, 's')",
+    "      if ok and type(what) == 'string' and what ~= '' and what ~= '[C]' then",
+    "        local low = string.lower(what)",
+    "        if string.find(low, 'writefile', 1, true) or string.find(low, 'hook', 1, true) or string.find(low, 'dump', 1, true) or string.find(low, 'spy', 1, true) then",
+    safeReportUrl && safeUid
+      ? `          pcall(function() game:HttpGet("${safeReportUrl}/loader-report?uid=${safeUid}&gid=${safeGid}&reason=HOOK_DETECTED") end)`
+      : "          -- hook detected",
+    "          return nil",
+    "        end",
+    "      end",
+    "    end",
+    "    if getgenv then",
+    "      local genv = getgenv()",
+    "      if rawget(genv, 'loadstring') and rawget(genv, 'loadstring') ~= loadstring then",
+    "        local gls = rawget(genv, 'loadstring')",
+    "        if debug and debug.info then",
+    "          local ok2, src2 = pcall(debug.info, gls, 's')",
+    "          if ok2 and type(src2) == 'string' and src2 ~= '' and src2 ~= '[C]' then",
+    safeReportUrl && safeUid
+      ? `            pcall(function() game:HttpGet("${safeReportUrl}/loader-report?uid=${safeUid}&gid=${safeGid}&reason=GENV_HOOK") end)`
+      : "            -- genv hook",
+    "            return nil",
+    "          end",
+    "        end",
+    "      end",
+    "    end",
+    "    return loadstring or _ls",
+    "  end",
+    `  local ${vLoadFn} = ${vEnvGuard}()`,
+    `  if not ${vLoadFn} then`,
+    "    local _lp = game:GetService('Players').LocalPlayer",
+    "    if _lp then pcall(function() _lp:Kick('[SADO PROTECT] Environment Tampering Detected') end) end",
+    "    return",
+    "  end",
+    `  local ${vXorKey} = "${xorKey}"`,
+    `  local ${vByteStream} = {${encBytes.join(",")}}`,
+    `  local function ${vBitXor}(a, b)`,
+    "    if bit32 and bit32.bxor then return bit32.bxor(a, b) end",
+    "    local r, p = 0, 1",
+    "    while a > 0 or b > 0 do",
+    "      local aa, bb = a % 2, b % 2",
+    "      if aa ~= bb then r = r + p end",
+    "      a = (a - aa) / 2",
+    "      b = (b - bb) / 2",
+    "      p = p * 2",
+    "    end",
+    "    return r",
+    "  end"
+  ];
+
+  if (presetLevel === "Maximum") {
+    lines.push(
+      `  local ${vPolyTable} = { [${saltA}] = ${saltB}, [${saltC}] = 7 }`,
+      `  local ${vStepIdx} = 1`,
+      `  while ${vStepIdx} <= 2 do`,
+      `    if ${vStepIdx} == 1 then`,
+      `      ${vPolyTable}[0] = (${vPolyTable}[${saltA}] or 0) + (${vPolyTable}[${saltC}] or 0)`,
+      `      ${vStepIdx} = 2`,
+      "    else",
+      `      ${vStepIdx} = 3`,
+      "    end",
+      "  end"
+    );
   }
 
+  lines.push(
+    `  local ${vSrcBuf} = table.create and table.create(#${vByteStream}) or {}`,
+    `  for i = 1, #${vByteStream} do`,
+    `    local kb = string.byte(${vXorKey}, ((i - 1) % #${vXorKey}) + 1)`,
+    `    local rv = ((i - 1) * ${saltB} + ${saltA}) % 256`,
+    presetLevel === "Light"
+      ? `    ${vSrcBuf}[i] = string.char(${vBitXor}(${vBitXor}(${vByteStream}[i], kb), rv))`
+      : `    local sv = (${vBitXor}(i - 1, ${saltC}) * 7) % 256\n    ${vSrcBuf}[i] = string.char(${vBitXor}(${vBitXor}(${vBitXor}(${vByteStream}[i], kb), rv), sv))`,
+    `    ${vByteStream}[i] = 0`,
+    "  end",
+    `  ${vByteStream} = nil`,
+    `  script_key = "${safeKeyEsc}"`,
+    `  if getgenv then getgenv().script_key = "${safeKeyEsc}" end`,
+    `  local ${vDecode} = table.concat(${vSrcBuf})`,
+    `  for i = 1, #${vSrcBuf} do ${vSrcBuf}[i] = nil end`,
+    `  ${vSrcBuf} = nil`,
+    `  local ${vCompiled}, ${vCompileErr} = ${vLoadFn}(${vDecode}, "@SADO_PROTECT_VM")`,
+    `  ${vDecode} = nil`,
+    "  if collectgarbage then pcall(collectgarbage, 'collect') end",
+    `  if not ${vCompiled} then`,
+    `    warn("[SADO PROTECT] VM Compile Error: " .. tostring(${vCompileErr}))`,
+    "    return",
+    "  end",
+    `  local ${vRunOk}, ${vRunErr} = pcall(${vCompiled})`,
+    `  ${vCompiled} = nil`,
+    `  if not ${vRunOk} then`,
+    `    warn("[SADO PROTECT] Runtime Error: " .. tostring(${vRunErr}))`,
+    "  end",
+    "end"
+  );
+
+  return lines.join("\n");
+};
+
+const runPrometheusCliIfInstalled = (sourceLuaText, preset = "Strong") => {
+  try {
+    const cliPath = path.join(__dirname, "cli.lua");
+    if (!fs.existsSync(cliPath)) return null;
+    const allowedPresets = ["Minify", "Weak", "Medium", "Strong"];
+    const chosenPreset = allowedPresets.includes(preset) ? preset : "Strong";
+    const tmpDir = fs.mkdtempSync(path.join(require("os").tmpdir(), "sado_prom_"));
+    const inFile = path.join(tmpDir, "in.lua");
+    const outFile = path.join(tmpDir, "out.lua");
+    fs.writeFileSync(inFile, sourceLuaText, "utf8");
+
+    for (const luaBin of ["luajit", "lua5.1", "lua"]) {
+      const res = spawnSync(luaBin, [cliPath, "--preset", chosenPreset, "--out", outFile, inFile], {
+        cwd: __dirname,
+        timeout: 8000,
+        encoding: "utf8"
+      });
+      if (res && res.status === 0 && fs.existsSync(outFile)) {
+        const resultLua = fs.readFileSync(outFile, "utf8");
+        try {
+          fs.rmSync(tmpDir, { recursive: true, force: true });
+        } catch (_e) {}
+        if (resultLua && resultLua.trim()) return resultLua;
+      }
+    }
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch (_e) {}
+  } catch (_err) {}
+  return null;
+};
+
+const obfuscateStandaloneLuaScript = (sourceLuaText, preset = "Strong") => {
+  const promPresetMap = {
+    Light: "Weak",
+    Strong: "Strong",
+    Maximum: "Strong"
+  };
+  const promOutput = runPrometheusCliIfInstalled(
+    sourceLuaText,
+    promPresetMap[preset] || "Strong"
+  );
+  if (promOutput) {
+    return {
+      engine: "Prometheus VM",
+      code: promOutput
+    };
+  }
   return {
-    title: sanitizeText(src.title, DEFAULT_PANEL_DESIGN.title).slice(0, 200),
-    description: sanitizeText(src.description, DEFAULT_PANEL_DESIGN.description).slice(0, 1500),
-    color: Math.floor(parsedColor),
-    footerText: sanitizeText(src.footerText, DEFAULT_PANEL_DESIGN.footerText).slice(0, 200),
-    imageUrl: sanitizeText(src.imageUrl, "").slice(0, 500),
-    buttons: orderedButtons
+    engine: "SADO VM Guard",
+    code: buildProtectedVmLuaPayload(
+      sourceLuaText,
+      "SADO_STANDALONE",
+      "",
+      "",
+      "",
+      { enabled: true, preset }
+    )
   };
 };
 
@@ -3087,9 +3177,10 @@ const renderDashboardHtml = () => {
       <button class="nav-btn active" data-tab="overview">📊 Dashboard</button>
       <button class="nav-btn" data-tab="plans">💎 Plans & API</button>
       <button class="nav-btn" data-tab="scripts">📜 Scripts</button>
+      <button class="nav-btn" data-tab="obfuscation">🛡️ Obfuscation</button>
       <button class="nav-btn" data-tab="keys">🔑 Keys</button>
       <button class="nav-btn" data-tab="design">🎨 Panel Design</button>
-      <button class="nav-btn" data-tab="access">🛡️ Whitelist / Blacklist</button>
+      <button class="nav-btn" data-tab="access">🔒 Whitelist / Blacklist</button>
     </nav>
   </aside>
 
@@ -3268,6 +3359,22 @@ const renderDashboardHtml = () => {
             <label for="scriptCodeInput">Lua Script Source / File Content</label>
             <textarea id="scriptCodeInput" placeholder="-- Paste your Lua script here or upload a file"></textarea>
           </div>
+          <div class="grid-2" style="align-items:center;">
+            <div class="field-group">
+              <label for="scriptObfuscationToggle" style="display:flex;align-items:center;gap:8px;cursor:pointer;color:var(--text);">
+                <input id="scriptObfuscationToggle" type="checkbox" checked style="width:16px;height:16px;accent-color:var(--primary);" />
+                <span>Enable Obfuscation (VM & Anti-Hook Protection)</span>
+              </label>
+            </div>
+            <div class="field-group" id="scriptObfPresetRow">
+              <label for="scriptObfPresetSelect">Obfuscation Level</label>
+              <select id="scriptObfPresetSelect">
+                <option value="Light">Light (Fast)</option>
+                <option value="Strong" selected>Strong (Recommended)</option>
+                <option value="Maximum">Maximum (Heavy VM)</option>
+              </select>
+            </div>
+          </div>
           <div>
             <button id="createScriptBtn" class="btn btn-primary">Create Script</button>
           </div>
@@ -3304,6 +3411,22 @@ const renderDashboardHtml = () => {
               <label for="editScriptCodeInput">Lua Script Source</label>
               <textarea id="editScriptCodeInput"></textarea>
             </div>
+            <div class="grid-2" style="align-items:center;">
+              <div class="field-group">
+                <label for="editScriptObfToggle" style="display:flex;align-items:center;gap:8px;cursor:pointer;color:var(--text);">
+                  <input id="editScriptObfToggle" type="checkbox" checked style="width:16px;height:16px;accent-color:var(--primary);" />
+                  <span>Obfuscation Enabled</span>
+                </label>
+              </div>
+              <div class="field-group" id="editScriptObfPresetRow">
+                <label for="editScriptObfPresetSelect">Obfuscation Level</label>
+                <select id="editScriptObfPresetSelect">
+                  <option value="Light">Light (Fast)</option>
+                  <option value="Strong" selected>Strong (Recommended)</option>
+                  <option value="Maximum">Maximum (Heavy VM)</option>
+                </select>
+              </div>
+            </div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
               <button id="saveUpdatedScriptBtn" type="button" class="btn btn-success btn-sm">💾 Save Update</button>
               <button id="cancelEditScriptBtn" type="button" class="btn btn-ghost btn-sm">Cancel</button>
@@ -3312,10 +3435,44 @@ const renderDashboardHtml = () => {
           <div style="overflow:auto;">
             <table>
               <thead>
-                <tr><th>Name</th><th>Type</th><th>Actions</th></tr>
+                <tr><th>Name</th><th>Type</th><th>Obfuscation</th><th>Actions</th></tr>
               </thead>
               <tbody id="scriptsTableBody"></tbody>
             </table>
+          </div>
+        </div>
+      </section>
+
+      <section id="tab-obfuscation" class="tab-pane">
+        <div class="card">
+          <div class="card-title">🛡️ Lua Script Obfuscator</div>
+          <div class="stat-label">Protect any Lua script with multi-layer bytecode encryption, variable randomization, and anti-loadstring hook guards.</div>
+          <div class="grid-2">
+            <div class="field-group">
+              <label for="obfPresetSelect">Protection Preset</label>
+              <select id="obfPresetSelect">
+                <option value="Light">Light (Fast Execution)</option>
+                <option value="Strong" selected>Strong (VM + Rolling XOR + Anti-Hook)</option>
+                <option value="Maximum">Maximum (Polymorphic VM + Heavy Layers)</option>
+              </select>
+            </div>
+            <div class="field-group">
+              <label for="obfFileInput">Upload Lua File (.lua / .txt)</label>
+              <input id="obfFileInput" type="file" accept=".lua,.txt,text/*" />
+            </div>
+          </div>
+          <div class="field-group">
+            <label for="obfSourceInput">Raw Lua Source Code</label>
+            <textarea id="obfSourceInput" style="min-height:150px;" placeholder="print('Hello from SADO PROTECT!')"></textarea>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button id="runObfuscateBtn" type="button" class="btn btn-primary">⚡ Obfuscate Script</button>
+            <button id="copyObfuscatedBtn" type="button" class="btn btn-success">📋 Copy Result</button>
+            <button id="downloadObfuscatedBtn" type="button" class="btn btn-ghost">⬇️ Download .lua</button>
+          </div>
+          <div class="field-group">
+            <label for="obfOutputCode">Obfuscated Output <span id="obfEngineBadge" style="color:#6ee7b7;"></span></label>
+            <textarea id="obfOutputCode" readonly style="min-height:160px;font-family:monospace;" placeholder="Obfuscated Lua output will appear here..."></textarea>
           </div>
         </div>
       </section>
@@ -3750,6 +3907,10 @@ const renderDashboardHtml = () => {
       document.getElementById("scriptsTableBody").innerHTML = scripts
         .map(function (s) {
           const modeLabel = s.mode === "url" ? "URL" : s.mode === "file" ? "File" : "Code";
+          const obfEnabled = s.obfuscationEnabled !== false;
+          const obfLabel = obfEnabled
+            ? "ON (" + (s.obfuscationPreset || "Strong") + ")"
+            : "OFF";
           return (
             "<tr>" +
             "<td>" +
@@ -3758,6 +3919,11 @@ const renderDashboardHtml = () => {
             "<td>" +
             escapeHtmlClient(modeLabel) +
             "</td>" +
+            "<td><span class='pill " +
+            (obfEnabled ? "pill-ok" : "") +
+            "'>" +
+            escapeHtmlClient(obfLabel) +
+            "</span></td>" +
             "<td style='display:flex;gap:6px;flex-wrap:wrap;'>" +
             "<button type='button' class='btn btn-primary btn-sm' data-edit-script='" +
             escapeHtmlClient(s.id) +
@@ -3784,6 +3950,16 @@ const renderDashboardHtml = () => {
             document.getElementById("editScriptModeSelect").value = foundScript.mode || "code";
             document.getElementById("editScriptUrlInput").value = foundScript.url || "";
             document.getElementById("editScriptCodeInput").value = foundScript.code || "";
+            const editObfChk = document.getElementById("editScriptObfToggle");
+            const editObfPreset = document.getElementById("editScriptObfPresetSelect");
+            const editObfRow = document.getElementById("editScriptObfPresetRow");
+            if (editObfChk) {
+              editObfChk.checked = foundScript.obfuscationEnabled !== false;
+              if (editObfRow) editObfRow.style.display = editObfChk.checked ? "flex" : "none";
+            }
+            if (editObfPreset) {
+              editObfPreset.value = foundScript.obfuscationPreset || "Strong";
+            }
             const editFileInp = document.getElementById("editScriptFileInput");
             if (editFileInp) editFileInp.value = "";
             box.style.display = "flex";
@@ -4093,31 +4269,19 @@ const renderDashboardHtml = () => {
         }
       };
 
-      const sendPanelQuickBtn = document.getElementById("sendPanelQuickBtn");
-      if (sendPanelQuickBtn) sendPanelQuickBtn.onclick = triggerSendPanel;
-
-      const sendDesignedPanelBtn = document.getElementById("sendDesignedPanelBtn");
-      if (sendDesignedPanelBtn) sendDesignedPanelBtn.onclick = triggerSendPanel;
-
-      const scriptModeSelect = document.getElementById("scriptModeSelect");
-      const scriptFileRow = document.getElementById("scriptFileRow");
-      const scriptFileInput = document.getElementById("scriptFileInput");
-      if (scriptModeSelect && scriptFileRow) {
-        scriptModeSelect.onchange = () => {
-          scriptFileRow.style.display = scriptModeSelect.value === "file" ? "flex" : "none";
+      const scriptObfToggle = document.getElementById("scriptObfuscationToggle");
+      const scriptObfPresetRow = document.getElementById("scriptObfPresetRow");
+      if (scriptObfToggle && scriptObfPresetRow) {
+        scriptObfToggle.onchange = () => {
+          scriptObfPresetRow.style.display = scriptObfToggle.checked ? "flex" : "none";
         };
       }
-      if (scriptFileInput) {
-        scriptFileInput.onchange = async () => {
-          const file = scriptFileInput.files && scriptFileInput.files[0];
-          if (!file) return;
-          const text = await file.text();
-          document.getElementById("scriptCodeInput").value = text;
-          const nameInp = document.getElementById("scriptNameInput");
-          if (nameInp && !nameInp.value.trim()) {
-            nameInp.value = file.name.replace(/\\.[^/.]+$/, "");
-          }
-          showToast("File loaded: " + file.name);
+
+      const editScriptObfToggle = document.getElementById("editScriptObfToggle");
+      const editScriptObfPresetRow = document.getElementById("editScriptObfPresetRow");
+      if (editScriptObfToggle && editScriptObfPresetRow) {
+        editScriptObfToggle.onchange = () => {
+          editScriptObfPresetRow.style.display = editScriptObfToggle.checked ? "flex" : "none";
         };
       }
 
@@ -4129,11 +4293,23 @@ const renderDashboardHtml = () => {
             const mode = document.getElementById("scriptModeSelect").value;
             const url = document.getElementById("scriptUrlInput").value.trim();
             const code = document.getElementById("scriptCodeInput").value;
+            const obfuscationEnabled = scriptObfToggle ? scriptObfToggle.checked : true;
+            const obfuscationPreset = document.getElementById("scriptObfPresetSelect")
+              ? document.getElementById("scriptObfPresetSelect").value
+              : "Strong";
             const fileName =
               scriptFileInput && scriptFileInput.files && scriptFileInput.files[0]
                 ? scriptFileInput.files[0].name
                 : "";
-            await apiRequest("/api/scripts", "POST", { name, mode, url, code, fileName });
+            await apiRequest("/api/scripts", "POST", {
+              name,
+              mode,
+              url,
+              code,
+              fileName,
+              obfuscationEnabled,
+              obfuscationPreset
+            });
             document.getElementById("scriptNameInput").value = "";
             document.getElementById("scriptUrlInput").value = "";
             document.getElementById("scriptCodeInput").value = "";
@@ -4178,6 +4354,10 @@ const renderDashboardHtml = () => {
             const mode = document.getElementById("editScriptModeSelect").value;
             const url = document.getElementById("editScriptUrlInput").value.trim();
             const code = document.getElementById("editScriptCodeInput").value;
+            const obfuscationEnabled = editScriptObfToggle ? editScriptObfToggle.checked : true;
+            const obfuscationPreset = document.getElementById("editScriptObfPresetSelect")
+              ? document.getElementById("editScriptObfPresetSelect").value
+              : "Strong";
             const fileName =
               editScriptFileInput && editScriptFileInput.files && editScriptFileInput.files[0]
                 ? editScriptFileInput.files[0].name
@@ -4187,7 +4367,9 @@ const renderDashboardHtml = () => {
               mode,
               url,
               code,
-              fileName
+              fileName,
+              obfuscationEnabled,
+              obfuscationPreset
             });
             const box = document.getElementById("editScriptModalBox");
             if (box) box.style.display = "none";
@@ -4196,6 +4378,78 @@ const renderDashboardHtml = () => {
           } catch (err) {
             showToast(err.message);
           }
+        };
+      }
+
+      const obfFileInput = document.getElementById("obfFileInput");
+      if (obfFileInput) {
+        obfFileInput.onchange = async () => {
+          const file = obfFileInput.files && obfFileInput.files[0];
+          if (!file) return;
+          const text = await file.text();
+          document.getElementById("obfSourceInput").value = text;
+          showToast("Loaded: " + file.name);
+        };
+      }
+
+      const runObfuscateBtn = document.getElementById("runObfuscateBtn");
+      if (runObfuscateBtn) {
+        runObfuscateBtn.onclick = async () => {
+          try {
+            const code = document.getElementById("obfSourceInput").value;
+            const preset = document.getElementById("obfPresetSelect").value;
+            if (!code.trim()) {
+              showToast("Enter Lua source code first");
+              return;
+            }
+            const res = await apiRequest("/api/obfuscate", "POST", { code, preset });
+            document.getElementById("obfOutputCode").value = res.obfuscatedCode || "";
+            const badge = document.getElementById("obfEngineBadge");
+            if (badge && res.engine) badge.textContent = "(" + res.engine + ")";
+            showToast("Script obfuscated successfully!");
+          } catch (err) {
+            showToast(err.message);
+          }
+        };
+      }
+
+      const copyObfuscatedBtn = document.getElementById("copyObfuscatedBtn");
+      if (copyObfuscatedBtn) {
+        copyObfuscatedBtn.onclick = async () => {
+          const out = document.getElementById("obfOutputCode").value;
+          if (!out.trim()) {
+            showToast("Nothing to copy yet");
+            return;
+          }
+          try {
+            await navigator.clipboard.writeText(out);
+            showToast("Obfuscated code copied!");
+          } catch (_e) {
+            document.getElementById("obfOutputCode").select();
+            document.execCommand("copy");
+            showToast("Obfuscated code copied!");
+          }
+        };
+      }
+
+      const downloadObfuscatedBtn = document.getElementById("downloadObfuscatedBtn");
+      if (downloadObfuscatedBtn) {
+        downloadObfuscatedBtn.onclick = () => {
+          const out = document.getElementById("obfOutputCode").value;
+          if (!out.trim()) {
+            showToast("Obfuscate a script first");
+            return;
+          }
+          const blob = new Blob([out], { type: "text/plain;charset=utf-8" });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = "sado_obfuscated.lua";
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          URL.revokeObjectURL(url);
+          showToast("Downloaded sado_obfuscated.lua");
         };
       }
 
@@ -4602,7 +4856,11 @@ const createHttpServer = () => {
           safeKeyEsc,
           baseUrl,
           effectiveUid,
-          matchedGuildId
+          matchedGuildId,
+          {
+            enabled: targetScript.obfuscationEnabled !== false,
+            preset: targetScript.obfuscationPreset || "Strong"
+          }
         );
 
         res.writeHead(200, {
@@ -4768,35 +5026,29 @@ const createHttpServer = () => {
           sendJsonResponse(res, 401, {
             error: "Please log in with Discord first!"
           });
+      if (method === "POST" && pathname === "/api/obfuscate") {
+        if (!sessionUid) {
+          sendJsonResponse(res, 401, {
+            error: "Please log in with Discord first!"
+          });
           return;
         }
         const body = await readJsonBody(req);
-        const rawGuildInput = String(body.guildId || "").trim();
-        const targetGuildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
-
-        if (rawGuildInput && !targetGuildId) {
-          sendJsonResponse(res, 403, {
-            error: "The entered Server ID is invalid or does not belong to your account."
-          });
+        const sourceCode = typeof body.code === "string" ? body.code : "";
+        if (!sourceCode.trim()) {
+          sendJsonResponse(res, 400, { error: "Please enter Lua code to obfuscate." });
           return;
         }
-
-        const scoped = resolveScopedWorkspace(targetGuildId, sessionUid);
-        const channelId = sanitizeSnowflakeId(
-          body.channelId ||
-            (scoped.acc ? scoped.acc.panelChannelId : "") ||
-            (scoped.tenant ? scoped.tenant.panelChannelId : "") ||
-            ""
-        );
-        if (!channelId) {
-          sendJsonResponse(res, 400, {
-            error: "Enter a Panel Channel ID or save your server/channel settings first."
-          });
-          return;
-        }
-        const sent = await sendPanelMessageToChannel(channelId, targetGuildId, "", sessionUid);
-        appendAuditLog("SEND_PANEL", `Guild=${targetGuildId || "-"} Channel=${channelId}`, targetGuildId, sessionUid);
-        sendJsonResponse(res, 200, { ok: true, messageId: sent && sent.id ? sent.id : "" });
+        const preset = ["Light", "Strong", "Maximum"].includes(body.preset)
+          ? body.preset
+          : "Strong";
+        const result = obfuscateStandaloneLuaScript(sourceCode, preset);
+        appendAuditLog("OBFUSCATE_SCRIPT", `Preset=${preset} Engine=${result.engine}`, "", sessionUid);
+        sendJsonResponse(res, 200, {
+          ok: true,
+          obfuscatedCode: result.code,
+          engine: result.engine
+        });
         return;
       }
 
@@ -4828,6 +5080,10 @@ const createHttpServer = () => {
         const url = sanitizeText(body.url, "");
         const code = typeof body.code === "string" ? body.code : "";
         const fileName = sanitizeText(body.fileName, "");
+        const obfuscationEnabled = body.obfuscationEnabled !== false;
+        const obfuscationPreset = ["Light", "Strong", "Maximum"].includes(body.obfuscationPreset)
+          ? body.obfuscationPreset
+          : "Strong";
 
         const newScript = {
           id: `scr_${crypto.randomBytes(5).toString("hex")}`,
@@ -4836,6 +5092,8 @@ const createHttpServer = () => {
           url,
           code,
           fileName,
+          obfuscationEnabled,
+          obfuscationPreset,
           ownerDiscordId: sessionUid,
           createdAt: new Date().toISOString()
         };
@@ -4892,6 +5150,13 @@ const createHttpServer = () => {
           body.mode === "url" || body.mode === "file" || body.mode === "code"
             ? body.mode
             : current.mode || "code";
+        const nextObfEnabled =
+          body.obfuscationEnabled !== undefined
+            ? Boolean(body.obfuscationEnabled)
+            : current.obfuscationEnabled !== false;
+        const nextObfPreset = ["Light", "Strong", "Maximum"].includes(body.obfuscationPreset)
+          ? body.obfuscationPreset
+          : current.obfuscationPreset || "Strong";
         const updatedScript = {
           ...current,
           name: nextName,
@@ -4902,6 +5167,8 @@ const createHttpServer = () => {
             typeof body.fileName === "string" && body.fileName.trim()
               ? sanitizeText(body.fileName, "")
               : current.fileName || "",
+          obfuscationEnabled: nextObfEnabled,
+          obfuscationPreset: nextObfPreset,
           updatedAt: new Date().toISOString()
         };
         scripts[idx] = updatedScript;
