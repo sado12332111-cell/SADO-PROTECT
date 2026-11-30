@@ -4252,6 +4252,11 @@ const renderDashboardHtml = () => {
         }
       };
 
+      const sendQuickBtn = document.getElementById("sendPanelQuickBtn");
+      if (sendQuickBtn) sendQuickBtn.onclick = triggerSendPanel;
+      const sendDesignedBtn = document.getElementById("sendDesignedPanelBtn");
+      if (sendDesignedBtn) sendDesignedBtn.onclick = triggerSendPanel;
+
       const scriptObfToggle = document.getElementById("scriptObfuscationToggle");
       const scriptObfPresetRow = document.getElementById("scriptObfPresetRow");
       if (scriptObfToggle && scriptObfPresetRow) {
