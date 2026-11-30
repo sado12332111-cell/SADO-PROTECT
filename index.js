@@ -7,6 +7,102 @@ const { spawnSync } = require("child_process");
 const { URL, URLSearchParams } = require("url");
 
 const PORT = Number(process.env.PORT || 3000);
+const DISCORD_API_BASE = "https://discord.com/api/v10";
+const DISCORD_GATEWAY_URL = "wss://gateway.discord.gg/?v=10&encoding=json";
+const DEFAULT_CLIENT_ID = "1562080654282199121";
+const DISCORD_INVITE_URL = `https://discord.com/oauth2/authorize?client_id=${DEFAULT_CLIENT_ID}&permissions=8&scope=bot%20applications.commands`;
+
+const DATA_DIR = path.join(__dirname, "data");
+const STATE_FILE = path.join(DATA_DIR, "sado_protect_state.json");
+const BACKUP_STATE_FILE = path.join(DATA_DIR, "sado_protect_state.backup.json");
+
+const sanitizeText = (val, fallback = "") => {
+  if (val === undefined || val === null) return fallback;
+  const s = String(val).trim();
+  return s.length > 0 ? s : fallback;
+};
+
+const sanitizeSnowflakeId = (val) => {
+  const s = String(val || "").trim();
+  return /^\d{15,22}$/.test(s) ? s : "";
+};
+
+const PLAN_CONFIGS = {
+  free: {
+    id: "free",
+    name: "Free",
+    priceLabel: "Free",
+    scriptLimit: 1
+  },
+  premium_1: {
+    id: "premium_1",
+    name: "Pro (1$)",
+    priceLabel: "1$",
+    scriptLimit: 5
+  },
+  premium_2: {
+    id: "premium_2",
+    name: "Premium (2$)",
+    priceLabel: "2$",
+    scriptLimit: null
+  }
+};
+
+const normalizePlanId = (rawPlanId) => {
+  const k = String(rawPlanId || "").trim().toLowerCase();
+  if (k === "premium_1" || k === "pro") return "premium_1";
+  if (k === "premium_2" || k === "premium") return "premium_2";
+  return "free";
+};
+
+const getPlanMeta = (planId) => {
+  return PLAN_CONFIGS[normalizePlanId(planId)] || PLAN_CONFIGS.free;
+};
+
+const normalizeButtonStyle = (rawStyle) => {
+  const n = Number(rawStyle);
+  return [1, 2, 3, 4].includes(n) ? n : 1;
+};
+
+const DEFAULT_PANEL_DESIGN = {
+  title: "SADO PROTECT • License & Script Panel",
+  description:
+    "Use the buttons below to redeem your license key, reset your HWID, or retrieve your protected script.",
+  color: 6323199,
+  footerText: "SADO PROTECT • Premium Security System",
+  imageUrl: "",
+  buttons: [
+    { id: "btn_redeem_key", label: "Redeem Key", style: 1, emoji: "🔑" },
+    { id: "btn_get_script", label: "Get Script", style: 3, emoji: "📜" },
+    { id: "btn_reset_hwid", label: "Reset HWID", style: 4, emoji: "⚙️" },
+    { id: "btn_stats", label: "My Stats", style: 2, emoji: "📊" }
+  ]
+};
+
+const normalizePanelDesign = (rawDesign) => {
+  const src = rawDesign && typeof rawDesign === "object" ? rawDesign : {};
+  const rawButtons = Array.isArray(src.buttons) && src.buttons.length > 0
+    ? src.buttons
+    : DEFAULT_PANEL_DESIGN.buttons;
+  const buttons = rawButtons.slice(0, 10).map((b, idx) => ({
+    id: sanitizeText(b && b.id, `btn_${idx + 1}`),
+    label: sanitizeText(b && b.label, `Button ${idx + 1}`).slice(0, 80),
+    style: normalizeButtonStyle(b && b.style),
+    emoji: sanitizeText(b && b.emoji, "").slice(0, 16)
+  }));
+  const parsedColor = Number(src.color);
+  return {
+    title: sanitizeText(src.title, DEFAULT_PANEL_DESIGN.title).slice(0, 256),
+    description: sanitizeText(src.description, DEFAULT_PANEL_DESIGN.description).slice(0, 4000),
+    color: Number.isFinite(parsedColor) && parsedColor >= 0 && parsedColor <= 0xffffff
+      ? Math.floor(parsedColor)
+      : DEFAULT_PANEL_DESIGN.color,
+    footerText: sanitizeText(src.footerText, DEFAULT_PANEL_DESIGN.footerText).slice(0, 2048),
+    imageUrl: sanitizeText(src.imageUrl, ""),
+    buttons
+  };
+};
+
 const buildProtectedVmLuaPayload = (
   sourceLuaText,
   safeKeyEsc,
