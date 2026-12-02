@@ -1942,10 +1942,10 @@ const renderDashboardHtml = (sessionUser, isAdminMode) => {
       };
       const uidDisplay = SESSION_USER && SESSION_USER.id ? SESSION_USER.id : "Guest (Set ID in Access Control)";
       document.getElementById("profileNameLine").textContent = SESSION_USER
-        ? `${SESSION_USER.global_name || SESSION_USER.username} (${SESSION_USER.username})`
+        ? (SESSION_USER.global_name || SESSION_USER.username) + " (" + SESSION_USER.username + ")"
         : "ARX AUTH Workspace User";
       document.getElementById("profileMetaLine").innerHTML =
-        `Discord ID: <code>${uidDisplay}</code> • Active Plan: <strong>${plan.name} (${plan.price})</strong>`;
+        "Discord ID: <code>" + uidDisplay + "</code> • Active Plan: <strong>" + plan.name + " (" + plan.price + ")</strong>";
 
       document.getElementById("adminPlanManagerCard").style.display = IS_ADMIN_MODE ? "block" : "none";
       document.getElementById("quickLoaderPreview").value = buildClientLoaderSnippet();
