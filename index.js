@@ -15,7 +15,8 @@ const DISCORD_BOT_TOKEN = String(process.env.DISCORD_BOT_TOKEN || "").trim();
 const DISCORD_CLIENT_ID = String(process.env.DISCORD_CLIENT_ID || "").trim();
 const DISCORD_CLIENT_SECRET = String(process.env.DISCORD_CLIENT_SECRET || "").trim();
 const SESSION_SECRET = String(
-  process.env.SESSION_SECRET || crypto.createHash("sha256").update(__dirname + ":ARX_AUTH_SECRET").digest("hex")
+  process.env.SESSION_SECRET ||
+    crypto.createHash("sha256").update(__dirname + ":ARX_AUTH_SECRET").digest("hex")
 );
 
 const DEFAULT_PLANS = [
@@ -655,7 +656,12 @@ const handleDiscordInteraction = async (interaction) => {
     const focusedOpt = options.find((o) => o && o.focused) || options[0] || {};
     const queryText = String(focusedOpt.value || "").toLowerCase().trim();
     const matchingScripts = (guildState.scripts || [])
-      .filter((s) => !queryText || String(s.name || "").toLowerCase().includes(queryText) || String(s.id || "").toLowerCase().includes(queryText))
+      .filter(
+        (s) =>
+          !queryText ||
+          String(s.name || "").toLowerCase().includes(queryText) ||
+          String(s.id || "").toLowerCase().includes(queryText)
+      )
       .slice(0, 25)
       .map((s) => ({
         name: `${s.name} (v${s.version || "1.0.0"}${s.keyless ? " • Keyless" : ""})`.slice(0, 100),
@@ -818,7 +824,12 @@ const handleDiscordInteraction = async (interaction) => {
       }
       wlEntry.hwid = "";
       wlEntry.updatedAt = new Date().toISOString();
-      appendGuildLog(guildState, "HWID_RESET_USER", `${username} (${userId})`, `Reset HWID; next execution will bind first new device.`);
+      appendGuildLog(
+        guildState,
+        "HWID_RESET_USER",
+        `${username} (${userId})`,
+        "Reset HWID; next execution will bind first new device."
+      );
       saveAppState();
       await replyEphemeral(
         `♻️ **HWID Reset Complete!** Your bound HWID for Discord ID \`${userId}\` has been cleared. The **next device** that runs your loader will automatically become your locked HWID.`
@@ -1067,7 +1078,6 @@ const startDiscordGateway = () => {
           } else if (packet.op === 0 && packet.t === "INTERACTION_CREATE" && packet.d) {
             await handleDiscordInteraction(packet.d);
           } else if (packet.op === 0 && packet.t === "MESSAGE_CREATE" && packet.d) {
-            // If a user posts a raw Discord ID or "!id <id>" in a server channel, display ID & status in server
             const msg = packet.d;
             if (msg.author && !msg.author.bot && msg.guild_id && typeof msg.content === "string") {
               const trimmed = msg.content.trim();
@@ -1941,9 +1951,10 @@ const renderDashboardHtml = (sessionUser, isAdminMode) => {
         price: "$0 / mo"
       };
       const uidDisplay = SESSION_USER && SESSION_USER.id ? SESSION_USER.id : "Guest (Set ID in Access Control)";
-      document.getElementById("profileNameLine").textContent = SESSION_USER
+      const displayName = SESSION_USER
         ? (SESSION_USER.global_name || SESSION_USER.username) + " (" + SESSION_USER.username + ")"
         : "ARX AUTH Workspace User";
+      document.getElementById("profileNameLine").textContent = displayName;
       document.getElementById("profileMetaLine").innerHTML =
         "Discord ID: <code>" + uidDisplay + "</code> • Active Plan: <strong>" + plan.name + " (" + plan.price + ")</strong>";
 
@@ -2010,7 +2021,7 @@ const renderDashboardHtml = (sessionUser, isAdminMode) => {
       (g.scripts || []).forEach((s) => {
         const opt = document.createElement("option");
         opt.value = s.id;
-        opt.textContent = s.name + " (v" + (s.version || "1.0.0") + ")";
+        opt.textContent = `${s.name} (v${s.version || "1.0.0"})`;
         if (s.id === EDITING_SCRIPT_ID) opt.selected = true;
         existingSel.appendChild(opt);
       });
@@ -2681,7 +2692,11 @@ const server = http.createServer(async (req, res) => {
         }
       }
 
-      const wrapped = wrapProtectedPayloadLua(targetScript, uid || (wlEntry && wlEntry.discordId) || "", incomingHwid);
+      const wrapped = wrapProtectedPayloadLua(
+        targetScript,
+        uid || (wlEntry && wlEntry.discordId) || "",
+        incomingHwid
+      );
       appendGuildLog(
         guildState,
         "SCRIPT_EXECUTED",
@@ -2762,7 +2777,12 @@ const server = http.createServer(async (req, res) => {
           updatedAt: new Date().toISOString()
         };
         guildState.scripts[existingIdx] = updated;
-        appendGuildLog(guildState, "SCRIPT_UPDATED", (sessionUser && sessionUser.username) || "Admin", `Updated ${name} (v${version})`);
+        appendGuildLog(
+          guildState,
+          "SCRIPT_UPDATED",
+          (sessionUser && sessionUser.username) || "Admin",
+          `Updated ${name} (v${version})`
+        );
         saveAppState();
         return sendJson(res, 200, { ok: true, script: updated });
       }
@@ -2778,7 +2798,12 @@ const server = http.createServer(async (req, res) => {
         updatedAt: new Date().toISOString()
       };
       guildState.scripts.unshift(created);
-      appendGuildLog(guildState, "SCRIPT_CREATED", (sessionUser && sessionUser.username) || "Admin", `Created ${name} (v${version})`);
+      appendGuildLog(
+        guildState,
+        "SCRIPT_CREATED",
+        (sessionUser && sessionUser.username) || "Admin",
+        `Created ${name} (v${version})`
+      );
       saveAppState();
       return sendJson(res, 200, { ok: true, script: created });
     }
@@ -2791,7 +2816,12 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 403, { ok: false, error: "ID Check Failed: Unauthorized for this server." });
       }
       guildState.scripts = guildState.scripts.filter((s) => s.id !== scriptId);
-      appendGuildLog(guildState, "SCRIPT_DELETED", (sessionUser && sessionUser.username) || "Admin", `Deleted script ${scriptId}`);
+      appendGuildLog(
+        guildState,
+        "SCRIPT_DELETED",
+        (sessionUser && sessionUser.username) || "Admin",
+        `Deleted script ${scriptId}`
+      );
       saveAppState();
       return sendJson(res, 200, { ok: true });
     }
@@ -2819,7 +2849,12 @@ const server = http.createServer(async (req, res) => {
         guildState.keys.unshift(keyEntry);
         createdKeys.push(keyEntry);
       }
-      appendGuildLog(guildState, "KEYS_GENERATED", (sessionUser && sessionUser.username) || "Admin", `Generated ${createdKeys.length} key(s)`);
+      appendGuildLog(
+        guildState,
+        "KEYS_GENERATED",
+        (sessionUser && sessionUser.username) || "Admin",
+        `Generated ${createdKeys.length} key(s)`
+      );
       saveAppState();
       return sendJson(res, 200, { ok: true, keys: createdKeys });
     }
@@ -2867,13 +2902,20 @@ const server = http.createServer(async (req, res) => {
         if (hwid) entry.hwid = hwid;
         entry.updatedAt = new Date().toISOString();
       }
-      appendGuildLog(guildState, "WHITELIST_ADDED", (sessionUser && sessionUser.username) || "Admin", `Whitelisted ID ${discordId}`);
+      appendGuildLog(
+        guildState,
+        "WHITELIST_ADDED",
+        (sessionUser && sessionUser.username) || "Admin",
+        `Whitelisted ID ${discordId}`
+      );
       saveAppState();
       return sendJson(res, 200, { ok: true, entry });
     }
 
     if (method === "POST" && pathname.startsWith("/api/whitelist/") && pathname.endsWith("/reset-hwid")) {
-      const userId = sanitizeSnowflakeId(decodeURIComponent(pathname.slice("/api/whitelist/".length, -"/reset-hwid".length)));
+      const userId = sanitizeSnowflakeId(
+        decodeURIComponent(pathname.slice("/api/whitelist/".length, -"/reset-hwid".length))
+      );
       const body = await readJsonBody(req);
       const targetGuildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
       const guildState = getOrCreateGuildState(targetGuildId);
@@ -2892,7 +2934,9 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (method === "POST" && pathname.startsWith("/api/whitelist/") && pathname.endsWith("/toggle-ban")) {
-      const userId = sanitizeSnowflakeId(decodeURIComponent(pathname.slice("/api/whitelist/".length, -"/toggle-ban".length)));
+      const userId = sanitizeSnowflakeId(
+        decodeURIComponent(pathname.slice("/api/whitelist/".length, -"/toggle-ban".length))
+      );
       const body = await readJsonBody(req);
       const targetGuildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
       const guildState = getOrCreateGuildState(targetGuildId);
@@ -2905,7 +2949,12 @@ const server = http.createServer(async (req, res) => {
       }
       entry.banned = !entry.banned;
       entry.updatedAt = new Date().toISOString();
-      appendGuildLog(guildState, entry.banned ? "USER_BANNED" : "USER_UNBANNED", (sessionUser && sessionUser.username) || "Admin", `ID ${userId}`);
+      appendGuildLog(
+        guildState,
+        entry.banned ? "USER_BANNED" : "USER_UNBANNED",
+        (sessionUser && sessionUser.username) || "Admin",
+        `ID ${userId}`
+      );
       saveAppState();
       return sendJson(res, 200, { ok: true });
     }
@@ -2918,7 +2967,12 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 403, { ok: false, error: "ID Check Failed: Unauthorized for this server." });
       }
       guildState.whitelist = guildState.whitelist.filter((w) => w.discordId !== userId);
-      appendGuildLog(guildState, "WHITELIST_REMOVED", (sessionUser && sessionUser.username) || "Admin", `Removed ID ${userId}`);
+      appendGuildLog(
+        guildState,
+        "WHITELIST_REMOVED",
+        (sessionUser && sessionUser.username) || "Admin",
+        `Removed ID ${userId}`
+      );
       saveAppState();
       return sendJson(res, 200, { ok: true });
     }
@@ -2990,7 +3044,12 @@ const server = http.createServer(async (req, res) => {
       guildState.panelDesign = normalizePanelDesign(body.panelDesign || body);
       if (body.channelId) guildState.panelChannelId = sanitizeSnowflakeId(body.channelId);
       if (body.buyerRoleId !== undefined) guildState.buyerRoleId = sanitizeSnowflakeId(body.buyerRoleId);
-      appendGuildLog(guildState, "PANEL_DESIGN_SAVED", (sessionUser && sessionUser.username) || "Admin", "Updated panel embed & buttons");
+      appendGuildLog(
+        guildState,
+        "PANEL_DESIGN_SAVED",
+        (sessionUser && sessionUser.username) || "Admin",
+        "Updated panel embed & buttons"
+      );
       saveAppState();
       return sendJson(res, 200, { ok: true });
     }
@@ -3006,7 +3065,12 @@ const server = http.createServer(async (req, res) => {
       if (body.buyerRoleId !== undefined) guildState.buyerRoleId = sanitizeSnowflakeId(body.buyerRoleId);
       const chId = sanitizeSnowflakeId(body.channelId || guildState.panelChannelId);
       await sendDiscordPanelMessage(guildState, chId);
-      appendGuildLog(guildState, "PANEL_PUBLISHED", (sessionUser && sessionUser.username) || "Admin", `Published panel to #${chId}`);
+      appendGuildLog(
+        guildState,
+        "PANEL_PUBLISHED",
+        (sessionUser && sessionUser.username) || "Admin",
+        `Published panel to #${chId}`
+      );
       saveAppState();
       return sendJson(res, 200, { ok: true });
     }
@@ -3029,7 +3093,12 @@ const server = http.createServer(async (req, res) => {
       if (!guildState.authorizedAdminIds.includes(adminId)) {
         guildState.authorizedAdminIds.push(adminId);
       }
-      appendGuildLog(guildState, "ADMIN_ID_ADDED", (sessionUser && sessionUser.username) || "Admin", `Authorized ID ${adminId}`);
+      appendGuildLog(
+        guildState,
+        "ADMIN_ID_ADDED",
+        (sessionUser && sessionUser.username) || "Admin",
+        `Authorized ID ${adminId}`
+      );
       saveAppState();
       return sendJson(res, 200, { ok: true });
     }
@@ -3042,7 +3111,12 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 403, { ok: false, error: "ID Check Failed: Unauthorized for this server." });
       }
       guildState.authorizedAdminIds = guildState.authorizedAdminIds.filter((id) => id !== adminId);
-      appendGuildLog(guildState, "ADMIN_ID_REMOVED", (sessionUser && sessionUser.username) || "Admin", `Removed ID ${adminId}`);
+      appendGuildLog(
+        guildState,
+        "ADMIN_ID_REMOVED",
+        (sessionUser && sessionUser.username) || "Admin",
+        `Removed ID ${adminId}`
+      );
       saveAppState();
       return sendJson(res, 200, { ok: true });
     }
