@@ -2010,7 +2010,7 @@ const renderDashboardHtml = (sessionUser, isAdminMode) => {
       (g.scripts || []).forEach((s) => {
         const opt = document.createElement("option");
         opt.value = s.id;
-        opt.textContent = `${s.name} (v${s.version || "1.0.0"})`;
+        opt.textContent = s.name + " (v" + (s.version || "1.0.0") + ")";
         if (s.id === EDITING_SCRIPT_ID) opt.selected = true;
         existingSel.appendChild(opt);
       });
