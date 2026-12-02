@@ -1,1918 +1,5777 @@
 const http = require("http");
-const crypto = require("crypto");
+const https = require("https");
 const fs = require("fs");
 const path = require("path");
-const { URL } = require("url");
+const crypto = require("crypto");
+const { spawnSync } = require("child_process");
+const { URL, URLSearchParams } = require("url");
 
-// ============================================================================
-// ARX AUTH CONFIGURATION & CONSTANTS
-// ============================================================================
-const BRAND_NAME = "ARX AUTH";
 const PORT = Number(process.env.PORT || 3000);
-const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, "data");
-const DB_FILE = path.join(DATA_DIR, "arx_auth_db.json");
+const DISCORD_API_BASE = "https://discord.com/api/v10";
+const DISCORD_GATEWAY_URL = "wss://gateway.discord.gg/?v=10&encoding=json";
+const DEFAULT_CLIENT_ID = "1562080654282199121";
+const DISCORD_INVITE_URL = `https://discord.com/oauth2/authorize?client_id=${DEFAULT_CLIENT_ID}&permissions=8&scope=bot%20applications.commands`;
 
-const DISCORD_TOKEN = (process.env.DISCORD_TOKEN || "").trim();
-const DISCORD_CLIENT_ID = (process.env.DISCORD_CLIENT_ID || "").trim();
-const DISCORD_CLIENT_SECRET = (process.env.DISCORD_CLIENT_SECRET || "").trim();
-const DISCORD_GUILD_ID = (process.env.DISCORD_GUILD_ID || "").trim();
-const OWNER_DISCORD_ID = (process.env.OWNER_DISCORD_ID || "").trim();
+const DATA_DIR = path.join(__dirname, "data");
+const STATE_FILE = path.join(DATA_DIR, "arx_auth_state.json");
+const BACKUP_STATE_FILE = path.join(DATA_DIR, "arx_auth_state.backup.json");
 
-const BASE_URL_ENV = (process.env.BASE_URL || "").trim().replace(/\/+$/, "");
-const SESSION_SECRET =
-  process.env.SESSION_SECRET ||
-  crypto.createHash("sha256").update(`${BRAND_NAME}:${DISCORD_TOKEN || "local"}`).digest("hex");
+const sanitizeText = (val, fallback = "") => {
+  if (val === undefined || val === null) return fallback;
+  const s = String(val).trim();
+  return s.length > 0 ? s : fallback;
+};
 
-// ============================================================================
-// DEFAULT DATABASE STATE
-// ============================================================================
-const DEFAULT_PLANS = [
-  {
-    id: "plan_free",
-    name: "Starter",
-    price: "0",
-    billing: "Free",
-    maxScripts: 2,
-    maxKeys: 25,
-    hwidResetLimit: 2,
-    obfuscationLevel: "Standard VM",
-    description: "Essential ARX AUTH protection for Roblox scripts."
+const sanitizeSnowflakeId = (val) => {
+  const s = String(val || "").trim();
+  return /^\d{15,22}$/.test(s) ? s : "";
+};
+
+const PLAN_CONFIGS = {
+  free: {
+    id: "free",
+    name: "Free",
+    priceLabel: "Free",
+    scriptLimit: 1
   },
-  {
-    id: "plan_pro",
-    name: "Pro Auth",
-    price: "14.99",
-    billing: "Monthly",
-    maxScripts: 15,
-    maxKeys: 500,
-    hwidResetLimit: 10,
-    obfuscationLevel: "Heavy Multi-Layer VM",
-    description: "Full HWID lock, Discord panel controls, and fast key generation."
+  premium_1: {
+    id: "premium_1",
+    name: "Pro (1$)",
+    priceLabel: "1$",
+    scriptLimit: 5
   },
-  {
-    id: "plan_enterprise",
-    name: "Enterprise",
-    price: "49.99",
-    billing: "Monthly",
-    maxScripts: 100,
-    maxKeys: 10000,
-    hwidResetLimit: 999,
-    obfuscationLevel: "Maximum Polymorphic VM",
-    description: "Unlimited scale, priority support, and custom plan controls."
-  }
-];
-
-const DEFAULT_PANEL_DESIGN = {
-  title: "ARX AUTH — Control Panel",
-  description: "Verify your Discord ID and claim or manage your HWID-locked script key.",
-  color: 0x8b5cf6,
-  imageUrl: "",
-  thumbnailUrl: "",
-  footerText: "ARX AUTH • Protected Loader & HWID Security",
-  buttons: {
-    getKey: { enabled: true, label: "Get Key" },
-    redeemKey: { enabled: true, label: "Redeem Key" },
-    resetHwid: { enabled: true, label: "Reset HWID" },
-    getScript: { enabled: true, label: "Get Script" },
-    checkId: { enabled: true, label: "My ID" }
+  premium_2: {
+    id: "premium_2",
+    name: "Premium (2$)",
+    priceLabel: "2$",
+    scriptLimit: null
   }
 };
 
-const createInitialDb = () => ({
-  scripts: [],
-  keys: [],
-  users: {},
-  plans: DEFAULT_PLANS.map((p) => ({ ...p })),
-  authorizedAdminIds: OWNER_DISCORD_ID ? [OWNER_DISCORD_ID] : [],
-  panelDesign: {
-    ...DEFAULT_PANEL_DESIGN,
-    buttons: {
-      getKey: { ...DEFAULT_PANEL_DESIGN.buttons.getKey },
-      redeemKey: { ...DEFAULT_PANEL_DESIGN.buttons.redeemKey },
-      resetHwid: { ...DEFAULT_PANEL_DESIGN.buttons.resetHwid },
-      getScript: { ...DEFAULT_PANEL_DESIGN.buttons.getScript },
-      checkId: { ...DEFAULT_PANEL_DESIGN.buttons.checkId }
-    }
-  },
-  auditLogs: []
-});
+const normalizePlanId = (rawPlanId) => {
+  const k = String(rawPlanId || "").trim().toLowerCase();
+  if (k === "premium_1" || k === "pro") return "premium_1";
+  if (k === "premium_2" || k === "premium") return "premium_2";
+  return "free";
+};
 
-// ============================================================================
-// STORAGE & PERSISTENCE HELPERS
-// ============================================================================
-const ensureDataDir = () => {
+const getPlanMeta = (planId) => {
+  return PLAN_CONFIGS[normalizePlanId(planId)] || PLAN_CONFIGS.free;
+};
+
+const normalizeButtonStyle = (rawStyle) => {
+  const n = Number(rawStyle);
+  return [1, 2, 3, 4].includes(n) ? n : 1;
+};
+
+const DEFAULT_PANEL_DESIGN = {
+  title: "ARX AUTH • License & Script Panel",
+  description:
+    "Use the buttons below to redeem your license key, reset your HWID, or retrieve your protected script.",
+  color: 6323199,
+  footerText: "ARX AUTH • Premium Security System",
+  imageUrl: "",
+  buttons: [
+    { id: "btn_redeem_key", label: "Redeem Key", style: 1, emoji: "🔑" },
+    { id: "btn_get_script", label: "Get Script", style: 3, emoji: "📜" },
+    { id: "btn_reset_hwid", label: "Reset HWID", style: 4, emoji: "⚙️" },
+    { id: "btn_stats", label: "My Stats", style: 2, emoji: "📊" }
+  ]
+};
+
+const normalizePanelDesign = (rawDesign) => {
+  const src = rawDesign && typeof rawDesign === "object" ? rawDesign : {};
+  const rawButtons =
+    Array.isArray(src.buttons) && src.buttons.length > 0
+      ? src.buttons
+      : DEFAULT_PANEL_DESIGN.buttons;
+  const buttons = rawButtons.slice(0, 10).map((b, idx) => ({
+    id: sanitizeText(b && b.id, `btn_${idx + 1}`),
+    label: sanitizeText(b && b.label, `Button ${idx + 1}`).slice(0, 80),
+    style: normalizeButtonStyle(b && b.style),
+    emoji: sanitizeText(b && b.emoji, "").slice(0, 16)
+  }));
+  const parsedColor = Number(src.color);
+  return {
+    title: sanitizeText(src.title, DEFAULT_PANEL_DESIGN.title).slice(0, 256),
+    description: sanitizeText(src.description, DEFAULT_PANEL_DESIGN.description).slice(0, 4000),
+    color:
+      Number.isFinite(parsedColor) && parsedColor >= 0 && parsedColor <= 0xffffff
+        ? Math.floor(parsedColor)
+        : DEFAULT_PANEL_DESIGN.color,
+    footerText: sanitizeText(src.footerText, DEFAULT_PANEL_DESIGN.footerText).slice(0, 2048),
+    imageUrl: sanitizeText(src.imageUrl, ""),
+    buttons
+  };
+};
+
+const buildProtectedVmLuaPayload = (
+  sourceLuaText,
+  safeKeyEsc,
+  reportBaseUrl = "",
+  uid = "",
+  gid = "",
+  obfuscationOptions = {}
+) => {
+  const enableObfuscation =
+    obfuscationOptions && obfuscationOptions.enabled !== undefined
+      ? Boolean(obfuscationOptions.enabled)
+      : true;
+  const presetLevel = sanitizeText(
+    (obfuscationOptions && obfuscationOptions.preset) || "Strong",
+    "Strong"
+  );
+
+  if (!enableObfuscation) {
+    return [
+      "do",
+      `  script_key = "${safeKeyEsc}"`,
+      `  if getgenv then getgenv().script_key = "${safeKeyEsc}" end`,
+      sourceLuaText,
+      "end"
+    ].join("\n");
+  }
+
+  const v = () => `_A${crypto.randomBytes(4).toString("hex")}`;
+  const vXorKey = v();
+  const vByteStream = v();
+  const vBitXor = v();
+  const vDecode = v();
+  const vEnvGuard = v();
+  const vLoadFn = v();
+  const vSrcBuf = v();
+  const vCompiled = v();
+  const vCompileErr = v();
+  const vRunOk = v();
+  const vRunErr = v();
+  const vPolyTable = v();
+  const vStepIdx = v();
+
+  const keyLen = presetLevel === "Light" ? 16 : presetLevel === "Maximum" ? 36 : 24;
+  const xorKey = crypto.randomBytes(keyLen).toString("hex");
+  const saltA = crypto.randomBytes(1)[0] || 19;
+  const saltB = (crypto.randomBytes(1)[0] % 13) + 3;
+  const saltC = (crypto.randomBytes(1)[0] % 17) + 5;
+  const rawBuf = Buffer.from(sourceLuaText, "utf8");
+  const encBytes = new Array(rawBuf.length);
+
+  for (let i = 0; i < rawBuf.length; i++) {
+    const kByte = xorKey.charCodeAt(i % xorKey.length);
+    const rolling = (i * saltB + saltA) & 255;
+    const secondary = presetLevel === "Light" ? 0 : ((i ^ saltC) * 7) & 255;
+    encBytes[i] = (rawBuf[i] ^ kByte ^ rolling ^ secondary) & 255;
+  }
+
+  const safeReportUrl = String(reportBaseUrl || "").replace(/"/g, '\\"');
+  const safeUid = String(uid || "").replace(/"/g, '\\"');
+  const safeGid = String(gid || "").replace(/"/g, '\\"');
+
+  const lines = [
+    "-- Protected by ARX AUTH Obfuscator (" + presetLevel + ")",
+    "do",
+    `  local ${vEnvGuard} = function()`,
+    "    local _ls = loadstring or (getgenv and getgenv().loadstring)",
+    "    if type(_ls) ~= 'function' then return nil end",
+    "    if debug and debug.info then",
+    "      local ok, what = pcall(debug.info, _ls, 's')",
+    "      if ok and type(what) == 'string' and what ~= '' and what ~= '[C]' then",
+    "        local low = string.lower(what)",
+    "        if string.find(low, 'writefile', 1, true) or string.find(low, 'hook', 1, true) or string.find(low, 'dump', 1, true) or string.find(low, 'spy', 1, true) then",
+    safeReportUrl && safeUid
+      ? `          pcall(function() game:HttpGet("${safeReportUrl}/loader-report?uid=${safeUid}&gid=${safeGid}&reason=HOOK_DETECTED") end)`
+      : "          -- hook detected",
+    "          return nil",
+    "        end",
+    "      end",
+    "    end",
+    "    if getgenv then",
+    "      local genv = getgenv()",
+    "      if rawget(genv, 'loadstring') and rawget(genv, 'loadstring') ~= loadstring then",
+    "        local gls = rawget(genv, 'loadstring')",
+    "        if debug and debug.info then",
+    "          local ok2, src2 = pcall(debug.info, gls, 's')",
+    "          if ok2 and type(src2) == 'string' and src2 ~= '' and src2 ~= '[C]' then",
+    safeReportUrl && safeUid
+      ? `            pcall(function() game:HttpGet("${safeReportUrl}/loader-report?uid=${safeUid}&gid=${safeGid}&reason=GENV_HOOK") end)`
+      : "            -- genv hook",
+    "            return nil",
+    "          end",
+    "        end",
+    "      end",
+    "    end",
+    "    return loadstring or _ls",
+    "  end",
+    `  local ${vLoadFn} = ${vEnvGuard}()`,
+    `  if not ${vLoadFn} then`,
+    "    local _lp = game:GetService('Players').LocalPlayer",
+    "    if _lp then pcall(function() _lp:Kick('[ARX AUTH] Environment Tampering Detected') end) end",
+    "    return",
+    "  end",
+    `  local ${vXorKey} = "${xorKey}"`,
+    `  local ${vByteStream} = {${encBytes.join(",")}}`,
+    `  local function ${vBitXor}(a, b)`,
+    "    if bit32 and bit32.bxor then return bit32.bxor(a, b) end",
+    "    local r, p = 0, 1",
+    "    while a > 0 or b > 0 do",
+    "      local aa, bb = a % 2, b % 2",
+    "      if aa ~= bb then r = r + p end",
+    "      a = (a - aa) / 2",
+    "      b = (b - bb) / 2",
+    "      p = p * 2",
+    "    end",
+    "    return r",
+    "  end"
+  ];
+
+  if (presetLevel === "Maximum") {
+    lines.push(
+      `  local ${vPolyTable} = { [${saltA}] = ${saltB}, [${saltC}] = 7 }`,
+      `  local ${vStepIdx} = 1`,
+      `  while ${vStepIdx} <= 2 do`,
+      `    if ${vStepIdx} == 1 then`,
+      `      ${vPolyTable}[0] = (${vPolyTable}[${saltA}] or 0) + (${vPolyTable}[${saltC}] or 0)`,
+      `      ${vStepIdx} = 2`,
+      "    else",
+      `      ${vStepIdx} = 3`,
+      "    end",
+      "  end"
+    );
+  }
+
+  lines.push(
+    `  local ${vSrcBuf} = table.create and table.create(#${vByteStream}) or {}`,
+    `  for i = 1, #${vByteStream} do`,
+    `    local kb = string.byte(${vXorKey}, ((i - 1) % #${vXorKey}) + 1)`,
+    `    local rv = ((i - 1) * ${saltB} + ${saltA}) % 256`,
+    presetLevel === "Light"
+      ? `    ${vSrcBuf}[i] = string.char(${vBitXor}(${vBitXor}(${vByteStream}[i], kb), rv))`
+      : `    local sv = (${vBitXor}(i - 1, ${saltC}) * 7) % 256\n    ${vSrcBuf}[i] = string.char(${vBitXor}(${vBitXor}(${vBitXor}(${vByteStream}[i], kb), rv), sv))`,
+    `    ${vByteStream}[i] = 0`,
+    "  end",
+    `  ${vByteStream} = nil`,
+    `  script_key = "${safeKeyEsc}"`,
+    `  if getgenv then getgenv().script_key = "${safeKeyEsc}" end`,
+    `  local ${vDecode} = table.concat(${vSrcBuf})`,
+    `  for i = 1, #${vSrcBuf} do ${vSrcBuf}[i] = nil end`,
+    `  ${vSrcBuf} = nil`,
+    `  local ${vCompiled}, ${vCompileErr} = ${vLoadFn}(${vDecode}, "@ARX_AUTH_VM")`,
+    `  ${vDecode} = nil`,
+    "  if collectgarbage then pcall(collectgarbage, 'collect') end",
+    `  if not ${vCompiled} then`,
+    `    warn("[ARX AUTH] VM Compile Error: " .. tostring(${vCompileErr}))`,
+    "    return",
+    "  end",
+    `  local ${vRunOk}, ${vRunErr} = pcall(${vCompiled})`,
+    `  ${vCompiled} = nil`,
+    `  if not ${vRunOk} then`,
+    `    warn("[ARX AUTH] Runtime Error: " .. tostring(${vRunErr}))`,
+    "  end",
+    "end"
+  );
+
+  return lines.join("\n");
+};
+
+const runPrometheusCliIfInstalled = (sourceLuaText, preset = "Strong") => {
+  try {
+    const cliPath = path.join(__dirname, "cli.lua");
+    if (!fs.existsSync(cliPath)) return null;
+    const allowedPresets = ["Minify", "Weak", "Medium", "Strong"];
+    const chosenPreset = allowedPresets.includes(preset) ? preset : "Strong";
+    const tmpDir = fs.mkdtempSync(path.join(require("os").tmpdir(), "arx_prom_"));
+    const inFile = path.join(tmpDir, "in.lua");
+    const outFile = path.join(tmpDir, "out.lua");
+    fs.writeFileSync(inFile, sourceLuaText, "utf8");
+
+    for (const luaBin of ["luajit", "lua5.1", "lua"]) {
+      const res = spawnSync(luaBin, [cliPath, "--preset", chosenPreset, "--out", outFile, inFile], {
+        cwd: __dirname,
+        timeout: 8000,
+        encoding: "utf8"
+      });
+      if (res && res.status === 0 && fs.existsSync(outFile)) {
+        const resultLua = fs.readFileSync(outFile, "utf8");
+        try {
+          fs.rmSync(tmpDir, { recursive: true, force: true });
+        } catch (_e) {}
+        if (resultLua && resultLua.trim()) return resultLua;
+      }
+    }
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch (_e) {}
+  } catch (_err) {}
+  return null;
+};
+
+const obfuscateStandaloneLuaScript = (sourceLuaText, preset = "Strong") => {
+  const promPresetMap = {
+    Light: "Weak",
+    Strong: "Strong",
+    Maximum: "Strong"
+  };
+  const promOutput = runPrometheusCliIfInstalled(
+    sourceLuaText,
+    promPresetMap[preset] || "Strong"
+  );
+  if (promOutput) {
+    return {
+      engine: "Prometheus VM",
+      code: promOutput
+    };
+  }
+  return {
+    engine: "ARX VM Guard",
+    code: buildProtectedVmLuaPayload(
+      sourceLuaText,
+      "ARX_STANDALONE",
+      "",
+      "",
+      "",
+      { enabled: true, preset }
+    )
+  };
+};
+
+const ensureStorageDirectory = () => {
   try {
     if (!fs.existsSync(DATA_DIR)) {
       fs.mkdirSync(DATA_DIR, { recursive: true });
     }
-  } catch (err) {
-    console.error("[ARX AUTH] Failed to create data directory:", err);
-  }
+  } catch (_err) {}
 };
 
-const loadDb = () => {
-  ensureDataDir();
-  const fallback = createInitialDb();
+const createEmptyAccountWorkspace = (discordId = "", guildId = "") => {
+  const uid = sanitizeSnowflakeId(discordId);
+  const gid = sanitizeSnowflakeId(guildId);
+  return {
+    ownerDiscordId: uid,
+    guildId: gid,
+    guildName: "",
+    panelChannelId: "",
+    activePlan: "free",
+    activeApiKeyCode: "",
+    scripts: [],
+    keys: [],
+    whitelist: [],
+    blacklist: [],
+    panelDesign: normalizePanelDesign(DEFAULT_PANEL_DESIGN),
+    auditLogs: []
+  };
+};
+
+const readStateFileSafe = (filePath) => {
   try {
-    if (!fs.existsSync(DB_FILE)) {
-      fs.writeFileSync(DB_FILE, JSON.stringify(fallback, null, 2), "utf8");
-      return fallback;
-    }
-    const raw = fs.readFileSync(DB_FILE, "utf8");
+    if (!fs.existsSync(filePath)) return null;
+    const raw = fs.readFileSync(filePath, "utf8");
+    if (!raw || !raw.trim()) return null;
     const parsed = JSON.parse(raw);
-    return {
-      scripts: Array.isArray(parsed.scripts) ? parsed.scripts : [],
-      keys: Array.isArray(parsed.keys) ? parsed.keys : [],
-      users: parsed.users && typeof parsed.users === "object" ? parsed.users : {},
-      plans: Array.isArray(parsed.plans) && parsed.plans.length ? parsed.plans : fallback.plans,
-      authorizedAdminIds: Array.isArray(parsed.authorizedAdminIds)
-        ? Array.from(
-            new Set([
-              ...parsed.authorizedAdminIds.map(String),
-              ...(OWNER_DISCORD_ID ? [OWNER_DISCORD_ID] : [])
-            ])
-          )
-        : fallback.authorizedAdminIds,
-      panelDesign: {
-        ...fallback.panelDesign,
-        ...(parsed.panelDesign || {}),
-        buttons: {
-          ...fallback.panelDesign.buttons,
-          ...((parsed.panelDesign && parsed.panelDesign.buttons) || {})
-        }
-      },
-      auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs : []
-    };
-  } catch (err) {
-    console.error("[ARX AUTH] Failed to load database, using initial state:", err);
-    return fallback;
-  }
-};
-
-const db = loadDb();
-
-const saveDb = () => {
-  try {
-    ensureDataDir();
-    fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2), "utf8");
-  } catch (err) {
-    console.error("[ARX AUTH] Failed to save database:", err);
-  }
-};
-
-const addAuditLog = (actorId, action, details) => {
-  db.auditLogs.unshift({
-    id: `log_${crypto.randomBytes(5).toString("hex")}`,
-    actorId: String(actorId || "system"),
-    action: String(action || "event"),
-    details: String(details || ""),
-    timestamp: new Date().toISOString()
-  });
-  if (db.auditLogs.length > 250) {
-    db.auditLogs.length = 250;
-  }
-  saveDb();
-};
-
-// ============================================================================
-// ID CONTROL, PLANS & USER PROFILE HELPERS
-// ============================================================================
-const isAdminId = (discordId) => {
-  const idStr = String(discordId || "").trim();
-  if (!idStr) return false;
-  if (OWNER_DISCORD_ID && idStr === OWNER_DISCORD_ID) return true;
-  return db.authorizedAdminIds.includes(idStr);
-};
-
-const getAvatarUrl = (discordId, avatarHash) => {
-  if (!discordId) return "";
-  if (avatarHash) {
-    const ext = String(avatarHash).startsWith("a_") ? "gif" : "png";
-    return `https://cdn.discordapp.com/avatars/${discordId}/${avatarHash}.${ext}?size=128`;
-  }
-  const idx = Number(BigInt(discordId) % 5n);
-  return `https://cdn.discordapp.com/embed/avatars/${idx}.png`;
-};
-
-const getOrCreateUser = (discordId, profile = {}) => {
-  const idStr = String(discordId || "").trim();
-  if (!db.users[idStr]) {
-    db.users[idStr] = {
-      id: idStr,
-      username: profile.username || `User_${idStr.slice(-4)}`,
-      globalName: profile.globalName || profile.username || `User_${idStr.slice(-4)}`,
-      avatar: profile.avatar || "",
-      planId: "plan_free",
-      createdAt: new Date().toISOString(),
-      lastSeenAt: new Date().toISOString(),
-      hwidResetsUsed: 0
-    };
-    saveDb();
-  } else {
-    if (profile.username) db.users[idStr].username = profile.username;
-    if (profile.globalName) db.users[idStr].globalName = profile.globalName;
-    if (profile.avatar !== undefined) db.users[idStr].avatar = profile.avatar;
-    if (!db.users[idStr].planId) db.users[idStr].planId = "plan_free";
-    db.users[idStr].lastSeenAt = new Date().toISOString();
-    saveDb();
-  }
-  return db.users[idStr];
-};
-
-const getUserPlan = (discordId) => {
-  const user = getOrCreateUser(discordId);
-  return db.plans.find((p) => p.id === user.planId) || db.plans[0] || DEFAULT_PLANS[0];
-};
-
-// ============================================================================
-// MULTI-LAYER LUA VM OBFUSCATOR & HWID LOCK LOADER
-// ============================================================================
-const escapeLuaString = (str) =>
-  String(str || "")
-    .replace(/\\/g, "\\\\")
-    .replace(/"/g, '\\"')
-    .replace(/\r/g, "\\r")
-    .replace(/\n/g, "\\n");
-
-const obfuscateLuaSource = (sourceCode, level = "Heavy Multi-Layer VM") => {
-  const raw = String(sourceCode || "");
-  const bytes = Buffer.from(raw, "utf8");
-  const xorKey = crypto.randomInt(17, 239);
-  const encodedBytes = [];
-  for (let i = 0; i < bytes.length; i += 1) {
-    const shift = level.includes("Maximum") ? (i * 7) % 31 : (i * 3) % 13;
-    encodedBytes.push(((bytes[i] ^ xorKey) + shift) % 256);
-  }
-  const arrayLiteral = encodedBytes.join(",");
-  const isMax = level.includes("Maximum");
-  const isHeavy = level.includes("Heavy") || isMax;
-
-  return [
-    `-- [[ ${BRAND_NAME} PROTECTED LUA LOADER (${level}) ]]`,
-    `local _ARX_K = ${xorKey}`,
-    `local _ARX_M = ${isMax ? 7 : isHeavy ? 3 : 0}`,
-    `local _ARX_B = {${arrayLiteral}}`,
-    `local function _ARX_DEC(tbl, k, step)`,
-    `  local out = {}`,
-    `  for i = 1, #tbl do`,
-    `    local sh = step > 0 and (((i - 1) * step) % ${isMax ? 31 : 13}) or 0`,
-    `    local v = (tbl[i] - sh) % 256`,
-    `    out[i] = string.char(bit32 and bit32.bxor(v, k) or v)`,
-    `  end`,
-    `  return table.concat(out)`,
-    `end`,
-    `local _ARX_SRC = _ARX_DEC(_ARX_B, _ARX_K, _ARX_M)`,
-    `local _ARX_FN = (loadstring or load)(_ARX_SRC, "@${BRAND_NAME}_VM")`,
-    `if not _ARX_FN then error("[${BRAND_NAME}] Failed to initialize protected payload.") end`,
-    `return _ARX_FN()`
-  ].join("\n");
-};
-
-const buildProtectedLoaderScript = (baseUrl, scriptObj, keyObj, discordId) => {
-  const loaderUrl = `${baseUrl}/loader/${encodeURIComponent(scriptObj.id)}?key=${encodeURIComponent(
-    keyObj.key
-  )}&uid=${encodeURIComponent(String(discordId || keyObj.ownerId || ""))}`;
-
-  return [
-    `-- [[ ${BRAND_NAME} HWID-LOCKED LOADER ]]`,
-    `-- Script: ${scriptObj.name} (v${scriptObj.version})`,
-    `getgenv().ARX_AUTH_KEY = "${escapeLuaString(keyObj.key)}"`,
-    `getgenv().ARX_DISCORD_ID = "${escapeLuaString(String(discordId || keyObj.ownerId || ""))}"`,
-    `local _HWID = tostring((gethwid and gethwid()) or (syn and syn.request and game:GetService("RbxAnalyticsService"):GetClientId()) or game:GetService("RbxAnalyticsService"):GetClientId())`,
-    `local _URL = "${escapeLuaString(loaderUrl)}&hwid=" .. game:GetService("HttpService"):UrlEncode(_HWID)`,
-    `local _RES = game:HttpGet(_URL)`,
-    `local _FN, _ERR = (loadstring or load)(_RES, "@${BRAND_NAME}_LOADER")`,
-    `if not _FN then return warn("[${BRAND_NAME}] Loader error: " .. tostring(_ERR)) end`,
-    `return _FN()`
-  ].join("\n");
-};
-
-// ============================================================================
-// SESSION COOKIE HELPERS
-// ============================================================================
-const parseCookies = (req) => {
-  const header = req.headers.cookie || "";
-  const map = {};
-  header.split(";").forEach((part) => {
-    const idx = part.indexOf("=");
-    if (idx > -1) {
-      const k = part.slice(0, idx).trim();
-      const v = part.slice(idx + 1).trim();
-      map[k] = decodeURIComponent(v);
-    }
-  });
-  return map;
-};
-
-const signSession = (payloadObj) => {
-  const dataB64 = Buffer.from(JSON.stringify(payloadObj), "utf8").toString("base64url");
-  const sig = crypto.createHmac("sha256", SESSION_SECRET).update(dataB64).digest("base64url");
-  return `${dataB64}.${sig}`;
-};
-
-const verifySession = (token) => {
-  try {
-    if (!token || !token.includes(".")) return null;
-    const [dataB64, sig] = token.split(".");
-    const expected = crypto.createHmac("sha256", SESSION_SECRET).update(dataB64).digest("base64url");
-    if (sig.length !== expected.length) return null;
-    if (!crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) return null;
-    const parsed = JSON.parse(Buffer.from(dataB64, "base64url").toString("utf8"));
-    if (!parsed || !parsed.discordId || (parsed.exp && Date.now() > parsed.exp)) return null;
-    return parsed;
-  } catch (_) {
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch (_err) {
     return null;
   }
 };
 
-const getBaseUrl = (req) => {
-  if (BASE_URL_ENV) return BASE_URL_ENV;
-  const proto = req.headers["x-forwarded-proto"] || "http";
-  const host = req.headers["x-forwarded-host"] || req.headers.host || `localhost:${PORT}`;
-  return `${proto}://${host}`;
-};
-
-// ============================================================================
-// DISCORD REST & SLASH COMMANDS + AUTOCOMPLETE + ID CHECK
-// ============================================================================
-const discordApiRequest = async (method, endpoint, bodyObj = null) => {
-  if (!DISCORD_TOKEN) {
-    throw new Error("DISCORD_TOKEN is not configured.");
-  }
-  const url = `https://discord.com/api/v10${endpoint}`;
-  const options = {
-    method,
-    headers: {
-      Authorization: `Bot ${DISCORD_TOKEN}`,
-      "Content-Type": "application/json"
-    }
+const loadInitialAppState = () => {
+  ensureStorageDirectory();
+  const baseState = {
+    detectedBaseUrl: "",
+    guildId: sanitizeSnowflakeId(process.env.DEFAULT_GUILD_ID || ""),
+    guildName: "",
+    panelChannelId: sanitizeSnowflakeId(process.env.DEFAULT_PANEL_CHANNEL_ID || ""),
+    latestJoinedGuildId: "",
+    connectedDiscordUser: null,
+    accounts: {},
+    scripts: [],
+    keys: [],
+    whitelist: [],
+    blacklist: [],
+    tenants: {},
+    apiKeys: [],
+    panelDesign: normalizePanelDesign(DEFAULT_PANEL_DESIGN),
+    auditLogs: []
   };
-  if (bodyObj !== null) {
-    options.body = JSON.stringify(bodyObj);
-  }
-  const resp = await fetch(url, options);
-  const text = await resp.text();
-  let json = null;
-  try {
-    json = text ? JSON.parse(text) : null;
-  } catch (_) {
-    json = { raw: text };
-  }
-  if (!resp.ok) {
-    throw new Error(`Discord API ${method} ${endpoint} failed (${resp.status}): ${JSON.stringify(json)}`);
-  }
-  return json;
-};
 
-const SLASH_COMMANDS = [
-  {
-    name: "panel",
-    description: "Send the ARX AUTH control panel with script selection.",
-    options: [
-      {
-        name: "script",
-        description: "Select a script from your ARX AUTH dashboard",
-        type: 3,
-        required: false,
-        autocomplete: true
-      },
-      {
-        name: "channel",
-        description: "Target channel ID (defaults to current channel)",
-        type: 3,
-        required: false
-      }
-    ]
-  },
-  {
-    name: "id",
-    description: "Check and display a Discord User ID in the server.",
-    options: [
-      {
-        name: "user",
-        description: "Target Discord user to inspect ID for",
-        type: 6,
-        required: false
-      },
-      {
-        name: "raw_id",
-        description: "Or type/paste a Discord ID directly",
-        type: 3,
-        required: false
-      }
-    ]
-  }
-];
+  const parsed = readStateFileSafe(STATE_FILE) || readStateFileSafe(BACKUP_STATE_FILE);
+  if (parsed) {
+    const merged = {
+      ...baseState,
+      ...parsed,
+      detectedBaseUrl: sanitizeText(parsed.detectedBaseUrl, ""),
+      guildId: sanitizeSnowflakeId(parsed.guildId || baseState.guildId),
+      guildName: sanitizeText(parsed.guildName, ""),
+      panelChannelId: sanitizeSnowflakeId(parsed.panelChannelId || baseState.panelChannelId),
+      latestJoinedGuildId: sanitizeSnowflakeId(parsed.latestJoinedGuildId || ""),
+      connectedDiscordUser:
+        parsed.connectedDiscordUser && typeof parsed.connectedDiscordUser === "object"
+          ? parsed.connectedDiscordUser
+          : null,
+      accounts: parsed.accounts && typeof parsed.accounts === "object" ? parsed.accounts : {},
+      scripts: Array.isArray(parsed.scripts) ? parsed.scripts : [],
+      keys: Array.isArray(parsed.keys) ? parsed.keys : [],
+      whitelist: Array.isArray(parsed.whitelist) ? parsed.whitelist : [],
+      blacklist: Array.isArray(parsed.blacklist) ? parsed.blacklist : [],
+      tenants: parsed.tenants && typeof parsed.tenants === "object" ? parsed.tenants : {},
+      apiKeys: Array.isArray(parsed.apiKeys) ? parsed.apiKeys : [],
+      panelDesign: normalizePanelDesign(parsed.panelDesign),
+      auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs : []
+    };
 
-const registerSlashCommands = async () => {
-  if (!DISCORD_TOKEN || !DISCORD_CLIENT_ID) {
-    console.log(`[${BRAND_NAME}] Skipping Discord slash command registration (missing token or client ID).`);
-    return;
-  }
-  try {
-    if (DISCORD_GUILD_ID) {
-      await discordApiRequest(
-        "PUT",
-        `/applications/${DISCORD_CLIENT_ID}/guilds/${DISCORD_GUILD_ID}/commands`,
-        SLASH_COMMANDS
+    for (const [gid, tRec] of Object.entries(merged.tenants)) {
+      if (!tRec || typeof tRec !== "object") continue;
+      const ownerId = sanitizeSnowflakeId(
+        tRec.ownerDiscordId || (tRec.botAddedBy && tRec.botAddedBy.userId) || ""
       );
-      console.log(`[${BRAND_NAME}] Registered guild slash commands for guild ${DISCORD_GUILD_ID}.`);
-    } else {
-      await discordApiRequest("PUT", `/applications/${DISCORD_CLIENT_ID}/commands`, SLASH_COMMANDS);
-      console.log(`[${BRAND_NAME}] Registered global slash commands.`);
+      if (ownerId) {
+        if (!merged.accounts[ownerId]) {
+          merged.accounts[ownerId] = createEmptyAccountWorkspace(ownerId, gid);
+        }
+        const acc = merged.accounts[ownerId];
+        if (!acc.guildId) acc.guildId = sanitizeSnowflakeId(gid);
+        if (
+          Array.isArray(tRec.scripts) &&
+          tRec.scripts.length > 0 &&
+          (!Array.isArray(acc.scripts) || acc.scripts.length === 0)
+        ) {
+          acc.scripts = tRec.scripts;
+        }
+        if (
+          Array.isArray(tRec.keys) &&
+          tRec.keys.length > 0 &&
+          (!Array.isArray(acc.keys) || acc.keys.length === 0)
+        ) {
+          acc.keys = tRec.keys;
+        }
+        if (
+          Array.isArray(tRec.whitelist) &&
+          tRec.whitelist.length > 0 &&
+          (!Array.isArray(acc.whitelist) || acc.whitelist.length === 0)
+        ) {
+          acc.whitelist = tRec.whitelist;
+        }
+        if (
+          Array.isArray(tRec.blacklist) &&
+          tRec.blacklist.length > 0 &&
+          (!Array.isArray(acc.blacklist) || acc.blacklist.length === 0)
+        ) {
+          acc.blacklist = tRec.blacklist;
+        }
+      }
     }
-  } catch (err) {
-    console.error(`[${BRAND_NAME}] Slash command registration failed:`, err.message);
+
+    return merged;
+  }
+
+  return baseState;
+};
+
+const APP_STATE = loadInitialAppState();
+
+const saveAppStateToDisk = () => {
+  try {
+    ensureStorageDirectory();
+    const serialized = JSON.stringify(APP_STATE, null, 2);
+    const tmpFile = `${STATE_FILE}.tmp`;
+    fs.writeFileSync(tmpFile, serialized, "utf8");
+    fs.renameSync(tmpFile, STATE_FILE);
+    fs.writeFileSync(BACKUP_STATE_FILE, serialized, "utf8");
+  } catch (_err) {}
+};
+
+const getAccountWorkspace = (discordId = "", guildId = "", createIfMissing = true) => {
+  const uid = sanitizeSnowflakeId(discordId || "");
+  if (!uid) return null;
+  if (!APP_STATE.accounts || typeof APP_STATE.accounts !== "object") {
+    APP_STATE.accounts = {};
+  }
+  if (!APP_STATE.accounts[uid]) {
+    if (!createIfMissing) return null;
+    APP_STATE.accounts[uid] = createEmptyAccountWorkspace(uid, guildId);
+    saveAppStateToDisk();
+  }
+  const acc = APP_STATE.accounts[uid];
+  acc.ownerDiscordId = uid;
+  if (guildId) {
+    acc.guildId = sanitizeSnowflakeId(guildId);
+  }
+  acc.guildName = sanitizeText(acc.guildName, "");
+  acc.panelChannelId = sanitizeSnowflakeId(acc.panelChannelId || "");
+  acc.activePlan = normalizePlanId(acc.activePlan || "free");
+  acc.activeApiKeyCode = sanitizeText(acc.activeApiKeyCode, "");
+  acc.scripts = Array.isArray(acc.scripts) ? acc.scripts : [];
+  acc.keys = Array.isArray(acc.keys) ? acc.keys : [];
+  acc.whitelist = Array.isArray(acc.whitelist) ? acc.whitelist : [];
+  acc.blacklist = Array.isArray(acc.blacklist) ? acc.blacklist : [];
+  acc.panelDesign = normalizePanelDesign(acc.panelDesign);
+  acc.auditLogs = Array.isArray(acc.auditLogs) ? acc.auditLogs : [];
+  return acc;
+};
+
+const resolveOwnerDiscordIdForGuild = (guildId = "") => {
+  const gid = sanitizeSnowflakeId(guildId || APP_STATE.guildId || "");
+  if (!gid) return "";
+  const t = APP_STATE.tenants && APP_STATE.tenants[gid] ? APP_STATE.tenants[gid] : null;
+  const fromTenant = sanitizeSnowflakeId(
+    (t && (t.ownerDiscordId || (t.botAddedBy && t.botAddedBy.userId))) || ""
+  );
+  if (fromTenant) return fromTenant;
+
+  if (APP_STATE.accounts && typeof APP_STATE.accounts === "object") {
+    for (const [uid, acc] of Object.entries(APP_STATE.accounts)) {
+      if (acc && sanitizeSnowflakeId(acc.guildId) === gid) {
+        return sanitizeSnowflakeId(uid);
+      }
+    }
+  }
+  return "";
+};
+
+const appendAuditLog = (action, details = "", guildId = "", ownerDiscordId = "") => {
+  try {
+    const cleanGid = sanitizeSnowflakeId(guildId || APP_STATE.guildId || "");
+    const cleanUid = sanitizeSnowflakeId(
+      ownerDiscordId || resolveOwnerDiscordIdForGuild(cleanGid) || ""
+    );
+    const entry = {
+      id: `log_${crypto.randomBytes(6).toString("hex")}`,
+      action: sanitizeText(action, "ACTION"),
+      details: sanitizeText(details, ""),
+      guildId: cleanGid,
+      ownerDiscordId: cleanUid,
+      timestamp: new Date().toISOString()
+    };
+
+    if (cleanUid) {
+      const acc = getAccountWorkspace(cleanUid, cleanGid, true);
+      if (acc) {
+        acc.auditLogs.unshift(entry);
+        if (acc.auditLogs.length > 150) {
+          acc.auditLogs = acc.auditLogs.slice(0, 150);
+        }
+      }
+    } else {
+      APP_STATE.auditLogs.unshift(entry);
+      if (APP_STATE.auditLogs.length > 250) {
+        APP_STATE.auditLogs = APP_STATE.auditLogs.slice(0, 250);
+      }
+    }
+    saveAppStateToDisk();
+  } catch (_err) {}
+};
+
+const getTenantRecordByGuildId = (guildId, createIfMissing = true, ownerDiscordId = "") => {
+  const cleanId = sanitizeSnowflakeId(guildId);
+  if (!cleanId) return null;
+  if (!APP_STATE.tenants || typeof APP_STATE.tenants !== "object") {
+    APP_STATE.tenants = {};
+  }
+  const explicitOwner = sanitizeSnowflakeId(ownerDiscordId || "");
+  if (!APP_STATE.tenants[cleanId]) {
+    if (!createIfMissing) return null;
+    const ownerId = explicitOwner || "";
+    const ownerAcc = ownerId ? getAccountWorkspace(ownerId, cleanId, true) : null;
+    APP_STATE.tenants[cleanId] = {
+      guildId: cleanId,
+      guildName: ownerAcc ? sanitizeText(ownerAcc.guildName, "") : "",
+      panelChannelId: ownerAcc ? sanitizeSnowflakeId(ownerAcc.panelChannelId) : "",
+      ownerDiscordId: ownerId,
+      botAddedBy: null,
+      activePlan: ownerAcc ? normalizePlanId(ownerAcc.activePlan) : "free",
+      activeApiKeyCode: ownerAcc ? sanitizeText(ownerAcc.activeApiKeyCode, "") : "",
+      scripts: ownerAcc ? ownerAcc.scripts : [],
+      keys: ownerAcc ? ownerAcc.keys : [],
+      whitelist: ownerAcc ? ownerAcc.whitelist : [],
+      blacklist: ownerAcc ? ownerAcc.blacklist : [],
+      panelDesign: normalizePanelDesign(ownerAcc ? ownerAcc.panelDesign : DEFAULT_PANEL_DESIGN)
+    };
+    saveAppStateToDisk();
+  } else {
+    const rec = APP_STATE.tenants[cleanId];
+    rec.guildId = cleanId;
+    rec.guildName = sanitizeText(rec.guildName, "");
+    rec.panelChannelId = sanitizeSnowflakeId(rec.panelChannelId || "");
+    if (explicitOwner && !rec.ownerDiscordId) {
+      rec.ownerDiscordId = explicitOwner;
+    }
+    rec.ownerDiscordId = sanitizeSnowflakeId(
+      rec.ownerDiscordId || (rec.botAddedBy && rec.botAddedBy.userId) || ""
+    );
+    rec.botAddedBy =
+      rec.botAddedBy && typeof rec.botAddedBy === "object" ? rec.botAddedBy : null;
+    rec.activePlan = normalizePlanId(rec.activePlan || "free");
+    rec.activeApiKeyCode = sanitizeText(rec.activeApiKeyCode, "");
+    rec.scripts = Array.isArray(rec.scripts) ? rec.scripts : [];
+    rec.keys = Array.isArray(rec.keys) ? rec.keys : [];
+    rec.whitelist = Array.isArray(rec.whitelist) ? rec.whitelist : [];
+    rec.blacklist = Array.isArray(rec.blacklist) ? rec.blacklist : [];
+    rec.panelDesign = normalizePanelDesign(rec.panelDesign);
+  }
+  return APP_STATE.tenants[cleanId];
+};
+
+const mergeUniqueRecordsByKey = (primaryArr = [], secondaryArr = [], keySelector) => {
+  const out = [];
+  const seen = new Set();
+  for (const item of [
+    ...(Array.isArray(primaryArr) ? primaryArr : []),
+    ...(Array.isArray(secondaryArr) ? secondaryArr : [])
+  ]) {
+    if (!item || typeof item !== "object") continue;
+    const k = keySelector(item);
+    if (!k || seen.has(k)) continue;
+    seen.add(k);
+    out.push(item);
+  }
+  return out;
+};
+
+const syncAccountAndTenant = (ownerDiscordId = "", guildId = "") => {
+  const uid = sanitizeSnowflakeId(ownerDiscordId || "");
+  const gid = sanitizeSnowflakeId(guildId || "");
+  if (uid) {
+    const acc = getAccountWorkspace(uid, gid, true);
+    if (gid && acc) {
+      acc.guildId = gid;
+      const tenant = getTenantRecordByGuildId(gid, true, uid);
+      if (tenant) {
+        tenant.ownerDiscordId = uid;
+        if (tenant.guildName) acc.guildName = tenant.guildName;
+        if (tenant.panelChannelId) acc.panelChannelId = tenant.panelChannelId;
+        const mergedScripts = mergeUniqueRecordsByKey(acc.scripts, tenant.scripts, (s) => s.id);
+        const mergedKeys = mergeUniqueRecordsByKey(acc.keys, tenant.keys, (k) => k.id || k.code);
+        const mergedWl = mergeUniqueRecordsByKey(
+          acc.whitelist,
+          tenant.whitelist,
+          (w) => `${w.discordId}::${w.scriptId || "default"}`
+        );
+        const mergedBl = mergeUniqueRecordsByKey(
+          acc.blacklist,
+          tenant.blacklist,
+          (b) => b.discordId
+        );
+
+        acc.scripts = mergedScripts;
+        tenant.scripts = mergedScripts;
+        acc.keys = mergedKeys;
+        tenant.keys = mergedKeys;
+        acc.whitelist = mergedWl;
+        tenant.whitelist = mergedWl;
+        acc.blacklist = mergedBl;
+        tenant.blacklist = mergedBl;
+        tenant.panelDesign = normalizePanelDesign(acc.panelDesign);
+        tenant.activePlan = normalizePlanId(acc.activePlan);
+        tenant.activeApiKeyCode = sanitizeText(acc.activeApiKeyCode, "");
+      }
+    }
+  } else if (gid) {
+    const tenant = getTenantRecordByGuildId(gid, true, "");
+    const ownerId = sanitizeSnowflakeId((tenant && tenant.ownerDiscordId) || "");
+    if (ownerId && tenant) {
+      syncAccountAndTenant(ownerId, gid);
+    }
   }
 };
 
-const getAvailableScriptsForGuild = (guildId) => {
-  if (!guildId) return db.scripts;
-  const matching = db.scripts.filter((s) => !s.guildId || String(s.guildId) === String(guildId));
-  return matching.length ? matching : db.scripts;
+const getGuildOwnerId = (guildId = "") => {
+  const gid = sanitizeSnowflakeId(guildId || APP_STATE.guildId || "");
+  if (!gid) return "";
+  return resolveOwnerDiscordIdForGuild(gid);
 };
 
-const buildPanelPayload = (selectedScriptId = "", guildId = "") => {
-  const design = db.panelDesign;
-  const scriptObj =
-    db.scripts.find((s) => s.id === selectedScriptId) ||
-    getAvailableScriptsForGuild(guildId)[0] ||
-    null;
+const isGuildIdValidAndAuthorized = (guildId = "", userId = "") => {
+  const gid = sanitizeSnowflakeId(guildId || "");
+  if (!gid) return false;
+  const ownerId = getGuildOwnerId(gid);
+  const uid = sanitizeSnowflakeId(userId || "");
+  if (ownerId && uid && ownerId !== uid) {
+    return false;
+  }
+  return true;
+};
 
-  const embed = {
-    title: design.title || `${BRAND_NAME} — Control Panel`,
-    description: `${design.description || ""}\n\n**Active Script:** ${
-      scriptObj ? `\`${scriptObj.name}\` (v${scriptObj.version})` : "Any Dashboard Script"
-    }`,
-    color: Number(design.color) || 0x8b5cf6,
-    footer: { text: design.footerText || `${BRAND_NAME} • Protected HWID System` },
-    timestamp: new Date().toISOString()
-  };
-  if (design.imageUrl) embed.image = { url: design.imageUrl };
-  if (design.thumbnailUrl) embed.thumbnail = { url: design.thumbnailUrl };
+const isAdminOrOwnerUser = (guildId = "", userId = "") => {
+  const uid = sanitizeSnowflakeId(userId || "");
+  if (!uid) return false;
+  const ownerId = getGuildOwnerId(guildId);
+  if (ownerId && ownerId === uid) return true;
+  const envAdmins = String(process.env.ADMIN_DISCORD_IDS || process.env.ADMIN_USER_ID || "")
+    .split(",")
+    .map((x) => sanitizeSnowflakeId(x))
+    .filter(Boolean);
+  if (envAdmins.includes(uid)) return true;
+  return !ownerId;
+};
 
-  const scriptTag = scriptObj ? scriptObj.id : "any";
-  const row = { type: 1, components: [] };
+const formatDurationStatusText = (recordObj = null) => {
+  if (!recordObj || typeof recordObj !== "object") return "None";
+  const rawExpires = recordObj.expiresAt || recordObj.expireAt || recordObj.expires_at || "";
+  const rawDays = Number(recordObj.durationDays || recordObj.days || 0);
 
-  if (design.buttons.getKey && design.buttons.getKey.enabled !== false) {
-    row.components.push({
-      type: 2,
-      style: 1,
-      label: design.buttons.getKey.label || "Get Key",
-      custom_id: `arx_get_key:${scriptTag}`
-    });
+  if (rawExpires) {
+    const expMs = Date.parse(String(rawExpires));
+    if (Number.isFinite(expMs)) {
+      const diffMs = expMs - Date.now();
+      if (diffMs <= 0) return "Expired ❌";
+      const daysLeft = Math.ceil(diffMs / (1000 * 60 * 60 * 24));
+      if (daysLeft >= 36500) return "Lifetime ♾️";
+      return `${daysLeft} days left`;
+    }
   }
-  if (design.buttons.redeemKey && design.buttons.redeemKey.enabled !== false) {
-    row.components.push({
-      type: 2,
-      style: 3,
-      label: design.buttons.redeemKey.label || "Redeem Key",
-      custom_id: `arx_redeem_key:${scriptTag}`
-    });
+
+  if (Number.isFinite(rawDays) && rawDays > 0) {
+    if (rawDays >= 36500) return "Lifetime ♾️";
+    return `${Math.ceil(rawDays)} days`;
   }
-  if (design.buttons.resetHwid && design.buttons.resetHwid.enabled !== false) {
-    row.components.push({
-      type: 2,
-      style: 4,
-      label: design.buttons.resetHwid.label || "Reset HWID",
-      custom_id: `arx_reset_hwid:${scriptTag}`
-    });
+
+  return "Lifetime ♾️";
+};
+
+const doesRecordMatchTargetScript = (recScriptId = "", targetScriptId = "") => {
+  const cleanRec = sanitizeText(recScriptId, "");
+  const cleanTarget = sanitizeText(targetScriptId, "");
+  if (!cleanTarget) return true;
+  if (!cleanRec) return false;
+  return cleanRec === cleanTarget;
+};
+
+const getUserAccessSummary = (
+  guildId = "",
+  userId = "",
+  ownerDiscordId = "",
+  targetScriptId = ""
+) => {
+  const uid = sanitizeSnowflakeId(userId || "");
+  const wl = getWhitelistForGuild(guildId, ownerDiscordId);
+  const keys = getKeysForGuild(guildId, ownerDiscordId);
+  const cleanTargetScript = sanitizeText(targetScriptId, "");
+
+  const userWlList = wl.filter((w) => String(w.discordId) === uid);
+  const userKeyList = keys.filter((k) => !k.revoked && String(k.claimedBy || "") === uid);
+
+  let userWl = null;
+  let userKeyObj = null;
+
+  if (cleanTargetScript) {
+    userWl =
+      userWlList.find((w) => doesRecordMatchTargetScript(w.scriptId, cleanTargetScript)) || null;
+    userKeyObj =
+      userKeyList.find((k) => doesRecordMatchTargetScript(k.scriptId, cleanTargetScript)) ||
+      (userWl && userWl.keyCode && userWl.keyCode !== "MANUAL-WL"
+        ? keys.find(
+            (k) =>
+              !k.revoked &&
+              String(k.code || "").toUpperCase() === String(userWl.keyCode || "").toUpperCase() &&
+              doesRecordMatchTargetScript(k.scriptId, cleanTargetScript)
+          )
+        : null);
+  } else {
+    userWl = userWlList[0] || null;
+    userKeyObj =
+      userKeyList[0] ||
+      (userWl && userWl.keyCode && userWl.keyCode !== "MANUAL-WL"
+        ? keys.find(
+            (k) =>
+              !k.revoked &&
+              String(k.code || "").toUpperCase() === String(userWl.keyCode || "").toUpperCase()
+          )
+        : null);
   }
-  if (design.buttons.getScript && design.buttons.getScript.enabled !== false) {
-    row.components.push({
-      type: 2,
-      style: 2,
-      label: design.buttons.getScript.label || "Get Script",
-      custom_id: `arx_get_script:${scriptTag}`
-    });
-  }
-  if (design.buttons.checkId && design.buttons.checkId.enabled !== false) {
-    row.components.push({
-      type: 2,
-      style: 2,
-      label: design.buttons.checkId.label || "My ID",
-      custom_id: `arx_check_id:${scriptTag}`
-    });
-  }
+
+  const hasValidWl = Boolean(
+    userWl &&
+      (userWl.keyCode === "MANUAL-WL" ||
+        userKeyObj ||
+        (userWl.keyCode && String(userWl.keyCode).trim().length > 0))
+  );
+  const hasAccess = Boolean(userKeyObj || hasValidWl);
+  const activeKeyCode =
+    (userKeyObj && userKeyObj.code) ||
+    (userWl && userWl.keyCode && userWl.keyCode !== "MANUAL-WL" ? userWl.keyCode : "");
+  const resetCount = Number(
+    (userWl && userWl.resetCount) || (userKeyObj && userKeyObj.resetCount) || 0
+  );
+  const durationLabel = formatDurationStatusText(userKeyObj || userWl);
 
   return {
-    embeds: [embed],
-    components: row.components.length ? [row] : []
+    hasAccess,
+    userWl,
+    userKeyObj,
+    userWlList,
+    userKeyList,
+    activeKeyCode,
+    resetCount: Number.isFinite(resetCount) && resetCount >= 0 ? Math.floor(resetCount) : 0,
+    durationLabel
   };
 };
 
-const generateKeyRecord = (scriptId, ownerDiscordId, daysValid = 30) => {
-  const keyStr = `ARX-${crypto.randomBytes(3).toString("hex").toUpperCase()}-${crypto
-    .randomBytes(3)
-    .toString("hex")
-    .toUpperCase()}`;
-  const rec = {
-    id: `key_${crypto.randomBytes(5).toString("hex")}`,
-    key: keyStr,
-    scriptId: scriptId || (db.scripts[0] ? db.scripts[0].id : ""),
-    ownerId: String(ownerDiscordId || ""),
-    hwid: "",
-    createdAt: new Date().toISOString(),
-    expiresAt: daysValid > 0 ? new Date(Date.now() + daysValid * 86400000).toISOString() : null,
-    active: true
-  };
-  db.keys.unshift(rec);
-  saveDb();
-  return rec;
+const BOT_RUNTIME = {
+  connected: false,
+  botUserId: "",
+  botUsername: "ARX AUTH",
+  sessionId: "",
+  resumeGatewayUrl: "",
+  seq: null,
+  heartbeatTimer: null,
+  reconnectTimer: null,
+  lastHeartbeatAt: 0,
+  lastError: "",
+  ws: null
 };
 
-const handleInteraction = async (interaction, baseUrl) => {
-  const actor = interaction.member?.user || interaction.user || {};
-  const actorId = String(actor.id || "");
-  const guildId = String(interaction.guild_id || DISCORD_GUILD_ID || "");
+const resolveDiscordBotToken = () => {
+  return sanitizeText(process.env.DISCORD_BOT_TOKEN || process.env.BOT_TOKEN || "", "");
+};
 
-  if (actorId) {
-    getOrCreateUser(actorId, {
-      username: actor.username,
-      globalName: actor.global_name,
-      avatar: actor.avatar
-    });
-  }
-
-  if (interaction.type === 4) {
-    const focused = (interaction.data?.options || []).find((o) => o.focused);
-    const query = String(focused?.value || "").toLowerCase();
-    const candidates = getAvailableScriptsForGuild(guildId);
-    const choices = candidates
-      .filter((s) => !query || s.name.toLowerCase().includes(query) || s.id.toLowerCase().includes(query))
-      .slice(0, 25)
-      .map((s) => ({
-        name: `${s.name} (v${s.version})`.slice(0, 100),
-        value: s.id
-      }));
-
-    return { type: 8, data: { choices } };
-  }
-
-  if (interaction.type === 2) {
-    const cmdName = interaction.data?.name;
-    if (cmdName === "panel") {
-      if (!isAdminId(actorId)) {
-        return {
-          type: 4,
-          data: {
-            flags: 64,
-            content: `❌ **${BRAND_NAME} Access Denied:** Your Discord ID (\`${actorId}\`) is not authorized to send panels.`
-          }
-        };
+const parseRequestCookies = (req) => {
+  const header = String((req && req.headers && req.headers.cookie) || "");
+  const out = {};
+  if (!header) return out;
+  for (const part of header.split(";")) {
+    const eqIdx = part.indexOf("=");
+    if (eqIdx === -1) continue;
+    const k = part.slice(0, eqIdx).trim();
+    const v = part.slice(eqIdx + 1).trim();
+    if (k) {
+      try {
+        out[k] = decodeURIComponent(v);
+      } catch (_e) {
+        out[k] = v;
       }
-      const opts = interaction.data?.options || [];
-      const scriptOpt = opts.find((o) => o.name === "script");
-      const channelOpt = opts.find((o) => o.name === "channel");
-      const targetChannelId = String(channelOpt?.value || interaction.channel_id || "").trim();
-      const payload = buildPanelPayload(scriptOpt?.value || "", guildId);
-
-      if (targetChannelId && targetChannelId !== String(interaction.channel_id || "")) {
-        await discordApiRequest("POST", `/channels/${targetChannelId}/messages`, payload);
-        return {
-          type: 4,
-          data: { flags: 64, content: `✅ **${BRAND_NAME}** panel sent to <#${targetChannelId}>.` }
-        };
-      }
-      return { type: 4, data: payload };
-    }
-
-    if (cmdName === "id") {
-      const opts = interaction.data?.options || [];
-      const userOpt = opts.find((o) => o.name === "user");
-      const rawIdOpt = opts.find((o) => o.name === "raw_id");
-      const resolvedUser =
-        (userOpt?.value && interaction.data?.resolved?.users?.[userOpt.value]) || null;
-      const targetId = String(userOpt?.value || rawIdOpt?.value || actorId).trim();
-      const plan = getUserPlan(targetId);
-      const adminFlag = isAdminId(targetId);
-
-      return {
-        type: 4,
-        data: {
-          embeds: [
-            {
-              title: `${BRAND_NAME} — Discord ID Lookup`,
-              color: 0x8b5cf6,
-              fields: [
-                { name: "Discord User ID", value: `\`${targetId}\``, inline: true },
-                { name: "Role", value: adminFlag ? "Authorized Admin" : "Standard User", inline: true },
-                { name: "Current Plan", value: `\`${plan.name}\``, inline: true },
-                ...(resolvedUser
-                  ? [{ name: "Account", value: `<@${resolvedUser.id}> (\`${resolvedUser.username}\`)`, inline: false }]
-                  : [])
-              ],
-              footer: { text: `${BRAND_NAME} • Verified ID System` },
-              timestamp: new Date().toISOString()
-            }
-          ]
-        }
-      };
     }
   }
+  return out;
+};
 
-  if (interaction.type === 3) {
-    const customId = String(interaction.data?.custom_id || "");
-    const [action, scriptTag] = customId.split(":");
-    const scriptObj =
-      db.scripts.find((s) => s.id === scriptTag) ||
-      getAvailableScriptsForGuild(guildId)[0] ||
-      null;
+const DISCORD_SESSION_COOKIE = "arx_discord_user";
 
-    if (action === "arx_check_id") {
-      const plan = getUserPlan(actorId);
+const getSessionDiscordUserFromRequest = (req) => {
+  const cookies = parseRequestCookies(req);
+  const raw = cookies[DISCORD_SESSION_COOKIE];
+  if (!raw) return null;
+  try {
+    const decoded = Buffer.from(raw, "base64url").toString("utf8");
+    const parsed = JSON.parse(decoded);
+    const cleanUid = sanitizeSnowflakeId(parsed && parsed.userId);
+    if (parsed && typeof parsed === "object" && cleanUid) {
       return {
-        type: 4,
-        data: {
-          flags: 64,
-          content: `🆔 **${BRAND_NAME} ID Check**\n• Your Discord ID: \`${actorId}\`\n• Server ID: \`${guildId || "DM"}\`\n• Plan: **${plan.name}**`
-        }
+        userId: cleanUid,
+        username: sanitizeText(parsed.username, cleanUid),
+        displayName: sanitizeText(parsed.displayName || parsed.username, cleanUid),
+        avatarUrl: sanitizeText(parsed.avatarUrl, ""),
+        connectedAt: sanitizeText(parsed.connectedAt, new Date().toISOString())
       };
     }
+  } catch (_err) {}
+  return null;
+};
 
-    if (action === "arx_get_key") {
-      if (!scriptObj) {
-        return {
-          type: 4,
-          data: { flags: 64, content: `❌ No script found in **${BRAND_NAME}** dashboard.` }
-        };
+const buildSessionCookieHeader = (userObj, baseUrl = "") => {
+  const isSecure = String(baseUrl || "").startsWith("https://");
+  const secureFlag = isSecure ? "; Secure" : "";
+  if (!userObj) {
+    return `${DISCORD_SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secureFlag}`;
+  }
+  const encoded = Buffer.from(JSON.stringify(userObj), "utf8").toString("base64url");
+  return `${DISCORD_SESSION_COOKIE}=${encoded}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000${secureFlag}`;
+};
+
+const getPublicServiceBaseUrl = () => {
+  const envUrl = sanitizeText(
+    process.env.RENDER_EXTERNAL_URL || process.env.PUBLIC_URL || APP_STATE.detectedBaseUrl || "",
+    ""
+  ).replace(/\/$/, "");
+  return envUrl || "https://arx-auth.onrender.com";
+};
+
+const discordApiRequest = (endpointPath, method = "GET", bodyPayload = null, overrideToken = "") => {
+  return new Promise((resolve, reject) => {
+    const botToken = overrideToken || resolveDiscordBotToken();
+    if (!botToken) {
+      reject(new Error("DISCORD_BOT_TOKEN is not configured."));
+      return;
+    }
+
+    const fullUrl = new URL(`${DISCORD_API_BASE}${endpointPath}`);
+    const payloadString = bodyPayload ? JSON.stringify(bodyPayload) : null;
+
+    const options = {
+      hostname: fullUrl.hostname,
+      port: 443,
+      path: `${fullUrl.pathname}${fullUrl.search}`,
+      method,
+      headers: {
+        Authorization: `Bot ${botToken}`,
+        "User-Agent": "ARX-AUTH-Bot (https://arx-auth.onrender.com, 2.0.0)"
       }
-      const existing = db.keys.find(
-        (k) => k.scriptId === scriptObj.id && String(k.ownerId) === actorId && k.active
-      );
-      const keyRec = existing || generateKeyRecord(scriptObj.id, actorId, 30);
-      addAuditLog(actorId, "discord_get_key", `Issued key ${keyRec.key} for ${scriptObj.name}`);
-      return {
-        type: 4,
-        data: {
-          flags: 64,
-          content: `🔑 **${BRAND_NAME} Key Issued**\n• Discord ID: \`${actorId}\`\n• Script: **${scriptObj.name}**\n• Key: \`${keyRec.key}\`\n• HWID Lock: ${
-            keyRec.hwid ? `Bound to \`${keyRec.hwid}\`` : "Unbound (locks to your first device on first run)"
-          }`
-        }
-      };
+    };
+
+    if (payloadString) {
+      options.headers["Content-Type"] = "application/json";
+      options.headers["Content-Length"] = Buffer.byteLength(payloadString);
     }
 
-    if (action === "arx_redeem_key") {
-      return {
-        type: 9,
-        data: {
-          custom_id: `arx_modal_redeem:${scriptTag || "any"}`,
-          title: `${BRAND_NAME} — Redeem & Bind Key`,
-          components: [
-            {
-              type: 1,
-              components: [
-                {
-                  type: 4,
-                  custom_id: "key_input",
-                  label: "Enter your ARX AUTH Key",
-                  style: 1,
-                  required: true,
-                  placeholder: "ARX-XXXXXX-XXXXXX"
-                }
-              ]
-            }
-          ]
-        }
-      };
-    }
-
-    if (action === "arx_reset_hwid") {
-      const userKeys = db.keys.filter((k) => String(k.ownerId) === actorId);
-      if (!userKeys.length) {
-        return {
-          type: 4,
-          data: { flags: 64, content: `❌ No keys found bound to Discord ID \`${actorId}\`.` }
-        };
-      }
-      userKeys.forEach((k) => {
-        k.hwid = "";
+    const req = https.request(options, (res) => {
+      let rawData = "";
+      res.on("data", (chunk) => {
+        rawData += chunk;
       });
-      const uRec = getOrCreateUser(actorId);
-      uRec.hwidResetsUsed = Number(uRec.hwidResetsUsed || 0) + 1;
-      saveDb();
-      addAuditLog(actorId, "discord_hwid_reset", `Reset HWID for ${userKeys.length} key(s)`);
-      return {
-        type: 4,
-        data: {
-          flags: 64,
-          content: `♻️ **${BRAND_NAME} HWID Reset Complete**\n• Discord ID: \`${actorId}\`\n• Reset Keys: **${userKeys.length}**\n• Your key(s) will lock onto your **first device** when you next execute the script.`
+      res.on("end", () => {
+        let parsed = null;
+        try {
+          parsed = rawData ? JSON.parse(rawData) : null;
+        } catch (_err) {
+          parsed = rawData;
         }
-      };
-    }
-
-    if (action === "arx_get_script") {
-      if (!scriptObj) {
-        return {
-          type: 4,
-          data: { flags: 64, content: `❌ No script available in **${BRAND_NAME}**.` }
-        };
-      }
-      let keyRec = db.keys.find(
-        (k) => k.scriptId === scriptObj.id && String(k.ownerId) === actorId && k.active
-      );
-      if (!keyRec) {
-        keyRec = generateKeyRecord(scriptObj.id, actorId, 30);
-      }
-      const loaderCode = buildProtectedLoaderScript(baseUrl, scriptObj, keyRec, actorId);
-      return {
-        type: 4,
-        data: {
-          flags: 64,
-          content: `📜 **${BRAND_NAME} Loader — ${scriptObj.name} (v${scriptObj.version})**\n• Bound Discord ID: \`${actorId}\`\n\`\`\`lua\n${loaderCode}\n\`\`\``
+        if (res.statusCode >= 200 && res.statusCode < 300) {
+          resolve({ status: res.statusCode, data: parsed });
+        } else {
+          const errMsg =
+            parsed && typeof parsed === "object" && parsed.message
+              ? `Discord API (${res.statusCode}): ${parsed.message}`
+              : `Discord API error (${res.statusCode})`;
+          reject(new Error(errMsg));
         }
-      };
+      });
+    });
+
+    req.on("error", (err) => {
+      reject(new Error(`Discord network error: ${err.message}`));
+    });
+
+    req.setTimeout(12000, () => {
+      req.destroy(new Error("Discord API request timed out."));
+    });
+
+    if (payloadString) {
+      req.write(payloadString);
     }
-  }
-
-  if (interaction.type === 5) {
-    const customId = String(interaction.data?.custom_id || "");
-    if (customId.startsWith("arx_modal_redeem:")) {
-      const submittedKey =
-        interaction.data?.components?.[0]?.components?.[0]?.value?.trim() || "";
-      const keyRec = db.keys.find((k) => k.key.toUpperCase() === submittedKey.toUpperCase());
-      if (!keyRec || !keyRec.active) {
-        return {
-          type: 4,
-          data: { flags: 64, content: `❌ Invalid or inactive **${BRAND_NAME}** key.` }
-        };
-      }
-      if (keyRec.ownerId && String(keyRec.ownerId) !== actorId) {
-        return {
-          type: 4,
-          data: {
-            flags: 64,
-            content: `❌ **ID Mismatch:** This key belongs to Discord ID \`${keyRec.ownerId}\`, not \`${actorId}\`.`
-          }
-        };
-      }
-      keyRec.ownerId = actorId;
-      saveDb();
-      const targetScript =
-        db.scripts.find((s) => s.id === keyRec.scriptId) || db.scripts[0] || null;
-      const loaderCode = targetScript
-        ? buildProtectedLoaderScript(baseUrl, targetScript, keyRec, actorId)
-        : `-- Key bound to ${actorId}: ${keyRec.key}`;
-
-      return {
-        type: 4,
-        data: {
-          flags: 64,
-          content: `✅ **Key Verified & Bound to Discord ID \`${actorId}\`**\n\`\`\`lua\n${loaderCode}\n\`\`\``
-        }
-      };
-    }
-  }
-
-  return { type: 4, data: { flags: 64, content: `ℹ️ ${BRAND_NAME} interaction received.` } };
+    req.end();
+  });
 };
 
-// ============================================================================
-// CLASSIC ARX AUTH DASHBOARD HTML (AVATAR, WORKING BUTTONS, PURPLE & BLACK)
-// ============================================================================
-const renderDashboardHtml = (sessionUser, baseUrl, isAdminMode) => {
-  const discordId = sessionUser ? String(sessionUser.discordId) : "GUEST_ID";
-  const displayName = sessionUser
-    ? sessionUser.globalName || sessionUser.username || `User_${discordId.slice(-4)}`
-    : "Guest User";
-  const avatarUrl = sessionUser
-    ? getAvatarUrl(discordId, sessionUser.avatar)
-    : "https://cdn.discordapp.com/embed/avatars/0.png";
-  const userObj = sessionUser ? getOrCreateUser(discordId) : null;
-  const currentPlan = sessionUser ? getUserPlan(discordId) : DEFAULT_PLANS[0];
+const respondToDiscordInteraction = async (interactionId, interactionToken, responseBody) => {
+  return await discordApiRequest(
+    `/interactions/${encodeURIComponent(interactionId)}/${encodeURIComponent(interactionToken)}/callback`,
+    "POST",
+    responseBody
+  );
+};
 
-  const initialPayload = JSON.stringify({
-    brandName: BRAND_NAME,
-    baseUrl,
-    isAdminMode: Boolean(isAdminMode),
-    isAuthorizedAdmin: sessionUser ? isAdminId(discordId) : false,
-    sessionUser: sessionUser
-      ? {
-          discordId,
-          username: sessionUser.username || "",
-          globalName: displayName,
-          avatar: sessionUser.avatar || "",
-          avatarUrl,
-          planId: currentPlan.id,
-          hwidResetsUsed: userObj ? Number(userObj.hwidResetsUsed || 0) : 0
-        }
-      : {
-          discordId: "GUEST_ID",
-          username: "guest",
-          globalName: "Guest User",
-          avatar: "",
-          avatarUrl: "https://cdn.discordapp.com/embed/avatars/0.png",
-          planId: "plan_free",
-          hwidResetsUsed: 0
+const httpsJsonRequest = (urlStr, method = "GET", bodyObj = null, extraHeaders = {}) => {
+  return new Promise((resolve, reject) => {
+    const parsedUrl = new URL(urlStr);
+    const bodyText = bodyObj ? JSON.stringify(bodyObj) : null;
+    const headers = {
+      "User-Agent": "ARX-AUTH (https://arx-auth.onrender.com, 2.0.0)",
+      ...extraHeaders
+    };
+    if (bodyText && !headers["Content-Type"]) {
+      headers["Content-Type"] = "application/json";
+      headers["Content-Length"] = Buffer.byteLength(bodyText);
+    }
+
+    const req = https.request(
+      {
+        hostname: parsedUrl.hostname,
+        port: 443,
+        path: `${parsedUrl.pathname}${parsedUrl.search}`,
+        method,
+        headers
+      },
+      (res) => {
+        let raw = "";
+        res.on("data", (chunk) => {
+          raw += chunk;
+        });
+        res.on("end", () => {
+          let parsed = null;
+          try {
+            parsed = raw ? JSON.parse(raw) : null;
+          } catch (_err) {
+            parsed = raw;
+          }
+          if (res.statusCode >= 200 && res.statusCode < 300) {
+            resolve(parsed);
+          } else {
+            reject(new Error(`HTTP ${res.statusCode}`));
+          }
+        });
+      }
+    );
+
+    req.on("error", (err) => reject(err));
+    req.setTimeout(10000, () => req.destroy(new Error("Timeout")));
+    if (bodyText) req.write(bodyText);
+    req.end();
+  });
+};
+
+const fetchBotUserIdentity = async () => {
+  try {
+    const res = await discordApiRequest("/users/@me", "GET");
+    if (res && res.data && res.data.id) {
+      BOT_RUNTIME.botUserId = String(res.data.id);
+      BOT_RUNTIME.botUsername = sanitizeText(
+        res.data.global_name || res.data.username,
+        "ARX AUTH"
+      );
+      BOT_RUNTIME.connected = true;
+    }
+  } catch (_err) {
+    if (resolveDiscordBotToken()) {
+      BOT_RUNTIME.connected = true;
+    }
+  }
+};
+
+const resolveScopedWorkspace = (guildId = "", ownerDiscordId = "") => {
+  const cleanUid = sanitizeSnowflakeId(ownerDiscordId || "");
+  const cleanGid = sanitizeSnowflakeId(guildId || "");
+  if (!cleanUid) {
+    return { ownerId: "", guildId: "", acc: null, tenant: null };
+  }
+
+  const acc = getAccountWorkspace(cleanUid, cleanGid, true);
+  const tenant = cleanGid ? getTenantRecordByGuildId(cleanGid, true, cleanUid) : null;
+  if (acc && tenant) {
+    if (!tenant.ownerDiscordId || tenant.ownerDiscordId === cleanUid) {
+      syncAccountAndTenant(cleanUid, cleanGid);
+    }
+  }
+  return { ownerId: cleanUid, guildId: cleanGid || (acc ? acc.guildId : ""), acc, tenant };
+};
+
+const getScriptsForGuild = (guildId = "", ownerDiscordId = "") => {
+  const cleanUid = sanitizeSnowflakeId(ownerDiscordId || "");
+  if (!cleanUid) return [];
+
+  const { acc, tenant } = resolveScopedWorkspace(guildId, cleanUid);
+  const collected = [];
+  const seenIds = new Set();
+
+  const addScriptsFrom = (list) => {
+    if (!Array.isArray(list)) return;
+    for (const item of list) {
+      if (!item || typeof item !== "object") continue;
+      const sid = sanitizeText(item.id, "");
+      const sname = sanitizeText(item.name, "");
+      if (!sid || !sname || seenIds.has(sid)) continue;
+      seenIds.add(sid);
+      collected.push(item);
+    }
+  };
+
+  if (acc) addScriptsFrom(acc.scripts);
+  if (tenant && (!tenant.ownerDiscordId || tenant.ownerDiscordId === cleanUid)) {
+    addScriptsFrom(tenant.scripts);
+  }
+
+  return collected;
+};
+
+const getAllKnownScriptsAcrossState = (guildId = "", ownerDiscordId = "") => {
+  const combined = [];
+  const seenIds = new Set();
+
+  const pushUnique = (list) => {
+    if (!Array.isArray(list)) return;
+    for (const item of list) {
+      if (!item || typeof item !== "object") continue;
+      const sid = sanitizeText(item.id, "");
+      const sname = sanitizeText(item.name, "");
+      if (!sid || !sname || seenIds.has(sid)) continue;
+      seenIds.add(sid);
+      combined.push(item);
+    }
+  };
+
+  pushUnique(getScriptsForGuild(guildId, ownerDiscordId));
+  if (APP_STATE.accounts && typeof APP_STATE.accounts === "object") {
+    for (const accRec of Object.values(APP_STATE.accounts)) {
+      if (accRec) pushUnique(accRec.scripts);
+    }
+  }
+  if (APP_STATE.tenants && typeof APP_STATE.tenants === "object") {
+    for (const tRec of Object.values(APP_STATE.tenants)) {
+      if (tRec) pushUnique(tRec.scripts);
+    }
+  }
+  if (Array.isArray(APP_STATE.scripts)) {
+    pushUnique(APP_STATE.scripts);
+  }
+  return combined;
+};
+
+const getKeysForGuild = (guildId = "", ownerDiscordId = "") => {
+  const { acc, tenant } = resolveScopedWorkspace(guildId, ownerDiscordId);
+  if (acc) return acc.keys;
+  if (tenant && Array.isArray(tenant.keys)) return tenant.keys;
+  return [];
+};
+
+const getWhitelistForGuild = (guildId = "", ownerDiscordId = "") => {
+  const { acc, tenant } = resolveScopedWorkspace(guildId, ownerDiscordId);
+  if (acc) return acc.whitelist;
+  if (tenant && Array.isArray(tenant.whitelist)) return tenant.whitelist;
+  return [];
+};
+
+const getBlacklistForGuild = (guildId = "", ownerDiscordId = "") => {
+  const { acc, tenant } = resolveScopedWorkspace(guildId, ownerDiscordId);
+  if (acc) return acc.blacklist;
+  if (tenant && Array.isArray(tenant.blacklist)) return tenant.blacklist;
+  return [];
+};
+
+const getPanelDesignForGuild = (guildId = "", ownerDiscordId = "") => {
+  const { acc, tenant } = resolveScopedWorkspace(guildId, ownerDiscordId);
+  if (acc && acc.panelDesign) return normalizePanelDesign(acc.panelDesign);
+  if (tenant && tenant.panelDesign) return normalizePanelDesign(tenant.panelDesign);
+  return normalizePanelDesign(DEFAULT_PANEL_DESIGN);
+};
+
+const getEffectivePlanForGuild = (guildId = "", ownerDiscordId = "") => {
+  const { acc, tenant } = resolveScopedWorkspace(guildId, ownerDiscordId);
+  const source = acc || tenant;
+  if (source) {
+    const boundApiKey = sanitizeText(source.activeApiKeyCode, "");
+    if (boundApiKey) {
+      const keyRec = (APP_STATE.apiKeys || []).find(
+        (k) => String(k.code || "").toUpperCase() === boundApiKey.toUpperCase()
+      );
+      if (keyRec && !keyRec.revoked) {
+        const normalized = normalizePlanId(keyRec.planId);
+        source.activePlan = normalized;
+        return normalized;
+      }
+    }
+    return normalizePlanId(source.activePlan || "free");
+  }
+  return "free";
+};
+
+const exchangeOAuthCodeForDiscordAccount = async (code, redirectUri) => {
+  const clientId = sanitizeText(process.env.DISCORD_CLIENT_ID || DEFAULT_CLIENT_ID, "");
+  const clientSecret = sanitizeText(process.env.DISCORD_CLIENT_SECRET || "", "");
+  if (!code || !clientId || !clientSecret || !redirectUri) {
+    return null;
+  }
+
+  try {
+    const formParams = new URLSearchParams({
+      client_id: clientId,
+      client_secret: clientSecret,
+      grant_type: "authorization_code",
+      code,
+      redirect_uri: redirectUri
+    }).toString();
+
+    const tokenData = await new Promise((resolve, reject) => {
+      const req = https.request(
+        {
+          hostname: "discord.com",
+          port: 443,
+          path: "/api/v10/oauth2/token",
+          method: "POST",
+          headers: {
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Content-Length": Buffer.byteLength(formParams),
+            "User-Agent": "ARX-AUTH-OAuth2"
+          }
         },
-    scripts: db.scripts,
-    keys: db.keys,
-    plans: db.plans,
-    authorizedAdminIds: db.authorizedAdminIds,
-    panelDesign: db.panelDesign,
-    auditLogs: db.auditLogs
+        (res) => {
+          let buf = "";
+          res.on("data", (c) => (buf += c));
+          res.on("end", () => {
+            if (res.statusCode >= 200 && res.statusCode < 300) {
+              try {
+                resolve(JSON.parse(buf));
+              } catch (_e) {
+                resolve(null);
+              }
+            } else {
+              reject(new Error(`Token exchange ${res.statusCode}`));
+            }
+          });
+        }
+      );
+      req.on("error", reject);
+      req.write(formParams);
+      req.end();
+    });
+
+    if (tokenData && tokenData.access_token) {
+      const userData = await httpsJsonRequest("https://discord.com/api/v10/users/@me", "GET", null, {
+        Authorization: `Bearer ${tokenData.access_token}`
+      });
+
+      if (userData && userData.id) {
+        const userId = String(userData.id);
+        const username = sanitizeText(userData.username, "Discord User");
+        const displayName = sanitizeText(userData.global_name || userData.username, username);
+        const avatarUrl = userData.avatar
+          ? `https://cdn.discordapp.com/avatars/${userId}/${userData.avatar}.png?size=128`
+          : "";
+
+        return {
+          userId,
+          username,
+          displayName,
+          avatarUrl,
+          connectedAt: new Date().toISOString()
+        };
+      }
+    }
+  } catch (_err) {}
+
+  return null;
+};
+
+const fetchGuildInfoFromDiscord = async (guildId) => {
+  const cleanId = sanitizeSnowflakeId(guildId);
+  if (!cleanId) return null;
+
+  try {
+    const res = await discordApiRequest(`/guilds/${cleanId}`, "GET");
+    if (res && res.data && res.data.id) {
+      const realName = sanitizeText(res.data.name, "");
+      if (realName) {
+        return {
+          id: String(res.data.id),
+          name: realName,
+          icon: res.data.icon || ""
+        };
+      }
+    }
+  } catch (_err) {}
+  return null;
+};
+
+const getScriptContentForUser = (
+  guildId = "",
+  userId = "",
+  preferredScriptId = "",
+  activeKeyCode = "",
+  baseUrlOverride = "",
+  ownerDiscordId = ""
+) => {
+  const scripts = getScriptsForGuild(guildId, ownerDiscordId);
+  const chosen =
+    (preferredScriptId &&
+      scripts.find(
+        (s) =>
+          s.id === preferredScriptId ||
+          sanitizeText(s.name, "").toLowerCase() === sanitizeText(preferredScriptId, "").toLowerCase()
+      )) ||
+    scripts[0] ||
+    null;
+
+  const scriptName = chosen ? sanitizeText(chosen.name, "ARX Script") : "ARX Script";
+  const scriptIdForUrl = chosen ? chosen.id : "default";
+  const baseUrl = sanitizeText(baseUrlOverride, "") || getPublicServiceBaseUrl();
+
+  const qParams = new URLSearchParams();
+  if (activeKeyCode) qParams.set("key", String(activeKeyCode));
+  if (userId) qParams.set("uid", String(userId));
+  if (guildId) qParams.set("gid", String(guildId));
+
+  const loaderUrl = `${baseUrl}/loader/${encodeURIComponent(scriptIdForUrl)}?${qParams.toString()}`;
+  const safeUrl = loaderUrl.replace(/"/g, '\\"');
+  const safeKey = sanitizeText(activeKeyCode, "").replace(/"/g, '\\"');
+
+  return {
+    scriptId: scriptIdForUrl,
+    scriptName,
+    code: `script_key="${safeKey}"\nloadstring(game:HttpGet("${safeUrl}"))()`
+  };
+};
+
+const fetchRemoteLuaText = (targetUrlStr, redirectDepth = 0) => {
+  return new Promise((resolve, reject) => {
+    if (redirectDepth > 4) {
+      reject(new Error("Too many redirects."));
+      return;
+    }
+    let parsed;
+    try {
+      parsed = new URL(targetUrlStr);
+    } catch (_e) {
+      reject(new Error("Invalid script URL."));
+      return;
+    }
+    const clientMod = parsed.protocol === "http:" ? http : https;
+    const req = clientMod.get(
+      {
+        hostname: parsed.hostname,
+        port: parsed.port || (parsed.protocol === "http:" ? 80 : 443),
+        path: `${parsed.pathname}${parsed.search}`,
+        headers: {
+          "User-Agent": "ARX-AUTH-Loader/2.0"
+        }
+      },
+      (res) => {
+        if (
+          res.statusCode >= 300 &&
+          res.statusCode < 400 &&
+          res.headers &&
+          res.headers.location
+        ) {
+          const nextUrl = new URL(res.headers.location, parsed).toString();
+          resolve(fetchRemoteLuaText(nextUrl, redirectDepth + 1));
+          return;
+        }
+        let data = "";
+        res.on("data", (chunk) => {
+          data += chunk;
+        });
+        res.on("end", () => {
+          if (res.statusCode >= 200 && res.statusCode < 300) {
+            resolve(data);
+          } else {
+            reject(new Error(`Remote server error (${res.statusCode})`));
+          }
+        });
+      }
+    );
+    req.on("error", reject);
+    req.setTimeout(10000, () => req.destroy(new Error("Remote script request timed out.")));
+  });
+};
+
+const generateUniqueLicenseKeyCode = () => {
+  return `ARX-${crypto.randomBytes(2).toString("hex").toUpperCase()}-${crypto
+    .randomBytes(2)
+    .toString("hex")
+    .toUpperCase()}-${crypto.randomBytes(2).toString("hex").toUpperCase()}`;
+};
+
+const buildSafeCustomId = (baseId, scriptId = "") => {
+  const cleanBase = sanitizeText(baseId, "btn").slice(0, 60);
+  const cleanScript = sanitizeText(scriptId, "").slice(0, 32);
+  if (!cleanScript) return cleanBase;
+  const combined = `${cleanBase}::${cleanScript}`;
+  return combined.length <= 100 ? combined : cleanBase;
+};
+
+const sendPanelMessageToChannel = async (
+  channelId,
+  guildId = "",
+  scriptId = "",
+  ownerDiscordId = ""
+) => {
+  const targetChannelId = sanitizeSnowflakeId(channelId);
+  if (!targetChannelId) {
+    throw new Error("Invalid target channel ID.");
+  }
+
+  const design = getPanelDesignForGuild(guildId, ownerDiscordId);
+  const scripts = getScriptsForGuild(guildId, ownerDiscordId);
+  const selectedScript = scriptId
+    ? scripts.find(
+        (s) =>
+          s.id === scriptId ||
+          sanitizeText(s.name, "").toLowerCase() === sanitizeText(scriptId, "").toLowerCase()
+      )
+    : null;
+
+  const rowsMap = new Map();
+  (design.buttons || []).forEach((btn, index) => {
+    const rowIdx = Math.min(4, Math.floor(index / 5));
+    if (!rowsMap.has(rowIdx)) rowsMap.set(rowIdx, []);
+    const btnObj = {
+      type: 2,
+      custom_id: buildSafeCustomId(btn.id, selectedScript ? selectedScript.id : ""),
+      label: sanitizeText(btn.label, "Button").slice(0, 80),
+      style: normalizeButtonStyle(btn.style)
+    };
+    if (btn.emoji) {
+      btnObj.emoji = { name: btn.emoji };
+    }
+    rowsMap.get(rowIdx).push(btnObj);
   });
 
+  const components = Array.from(rowsMap.values()).map((comps) => ({
+    type: 1,
+    components: comps
+  }));
+
+  const embed = {
+    title: selectedScript
+      ? `${design.title} • ${selectedScript.name}`.slice(0, 256)
+      : design.title.slice(0, 256),
+    description: (selectedScript
+      ? `**Selected Script:** \`${selectedScript.name}\`\n\n${design.description}`
+      : design.description
+    ).slice(0, 4000),
+    color: design.color,
+    footer: { text: design.footerText.slice(0, 2048) }
+  };
+  if (design.imageUrl) {
+    embed.image = { url: design.imageUrl };
+  }
+
+  const res = await discordApiRequest(`/channels/${targetChannelId}/messages`, "POST", {
+    embeds: [embed],
+    components
+  });
+  return res && res.data ? res.data : null;
+};
+
+const parseCustomIdAndScript = (rawCustomId = "") => {
+  const parts = String(rawCustomId || "").split("::");
+  return {
+    baseId: sanitizeText(parts[0], ""),
+    boundScriptId: sanitizeText(parts[1] || "", "")
+  };
+};
+
+const handleDiscordInteraction = async (interaction) => {
+  if (!interaction || !interaction.id || !interaction.token) return;
+  const interactionId = String(interaction.id);
+  const interactionToken = String(interaction.token);
+  const interactionType = Number(interaction.type);
+  const guildId = sanitizeSnowflakeId(interaction.guild_id || "");
+  const memberUser = (interaction.member && interaction.member.user) || interaction.user || {};
+  const actorId = sanitizeSnowflakeId(memberUser.id || "");
+  const actorTag = sanitizeText(
+    memberUser.global_name || memberUser.username || `User_${actorId}`,
+    `User_${actorId}`
+  );
+
+  const guildOwnerId = guildId ? resolveOwnerDiscordIdForGuild(guildId) : "";
+  const effectiveOwnerId = guildOwnerId || actorId || "";
+
+  if (guildId && actorId && !guildOwnerId) {
+    const tRec = getTenantRecordByGuildId(guildId, true, actorId);
+    if (tRec && !tRec.ownerDiscordId) {
+      tRec.ownerDiscordId = actorId;
+      syncAccountAndTenant(actorId, guildId);
+      saveAppStateToDisk();
+    }
+  }
+
+  try {
+    if (interactionType === 4) {
+      const focusedOption = Array.isArray(interaction.data && interaction.data.options)
+        ? interaction.data.options.find((o) => o && o.focused)
+        : null;
+      const typedQuery = focusedOption
+        ? String(focusedOption.value || "").trim().toLowerCase()
+        : "";
+      const scopedScripts = getScriptsForGuild(guildId, effectiveOwnerId);
+      const filteredChoices = scopedScripts
+        .filter((s) => s && s.id && sanitizeText(s.name, ""))
+        .filter((s) => {
+          if (!typedQuery) return true;
+          const n = sanitizeText(s.name, "").toLowerCase();
+          return n.includes(typedQuery) || String(s.id).toLowerCase().includes(typedQuery);
+        })
+        .slice(0, 25)
+        .map((s) => ({
+          name: sanitizeText(s.name, "").slice(0, 100),
+          value: sanitizeText(s.name, "").slice(0, 100)
+        }));
+
+      await respondToDiscordInteraction(interactionId, interactionToken, {
+        type: 8,
+        data: {
+          choices: filteredChoices
+        }
+      });
+      return;
+    }
+
+    if (interactionType === 2) {
+      const cmdName = sanitizeText(interaction.data && interaction.data.name, "").toLowerCase();
+      const optionsArr = Array.isArray(interaction.data && interaction.data.options)
+        ? interaction.data.options
+        : [];
+      const getOpt = (optName) => {
+        const found = optionsArr.find((o) => o && o.name === optName);
+        return found ? found.value : undefined;
+      };
+
+      if (!actorId) {
+        await respondToDiscordInteraction(interactionId, interactionToken, {
+          type: 4,
+          data: {
+            content: "❌ Could not determine your Discord User ID.",
+            flags: 64
+          }
+        });
+        return;
+      }
+
+      if (guildId && !isGuildIdValidAndAuthorized(guildId, actorId)) {
+        await respondToDiscordInteraction(interactionId, interactionToken, {
+          type: 4,
+          data: {
+            content: `❌ This Server ID (\`${guildId}\`) belongs to a different owner account. Action denied.`,
+            flags: 64
+          }
+        });
+        return;
+      }
+
+      const blList = getBlacklistForGuild(guildId, effectiveOwnerId);
+      if (blList.some((b) => String(b.discordId) === actorId)) {
+        await respondToDiscordInteraction(interactionId, interactionToken, {
+          type: 4,
+          data: {
+            content: "⛔ You are blacklisted and cannot use this system.",
+            flags: 64
+          }
+        });
+        return;
+      }
+
+      if (cmdName === "panel") {
+        const chosenScriptRaw = sanitizeText(String(getOpt("script") || ""), "");
+        const scopedScripts = getScriptsForGuild(guildId, effectiveOwnerId);
+        const matchedScript = chosenScriptRaw
+          ? scopedScripts.find(
+              (s) =>
+                String(s.id || "") === chosenScriptRaw ||
+                sanitizeText(s.name, "").toLowerCase() === chosenScriptRaw.toLowerCase()
+            ) || null
+          : null;
+
+        if (chosenScriptRaw && !matchedScript) {
+          await respondToDiscordInteraction(interactionId, interactionToken, {
+            type: 4,
+            data: {
+              content: `❌ Script \`${chosenScriptRaw}\` was not found in your account/server (ID check).`,
+              flags: 64
+            }
+          });
+          return;
+        }
+
+        const targetChannelId = sanitizeSnowflakeId(interaction.channel_id || "");
+        if (!targetChannelId) {
+          await respondToDiscordInteraction(interactionId, interactionToken, {
+            type: 4,
+            data: {
+              content: "❌ Could not determine target channel ID.",
+              flags: 64
+            }
+          });
+          return;
+        }
+
+        await respondToDiscordInteraction(interactionId, interactionToken, {
+          type: 4,
+          data: {
+            content: `⏳ Sending panel (<@${actorId}> / ID: \`${actorId}\`) to <#${targetChannelId}>...`,
+            flags: 64
+          }
+        });
+
+        await sendPanelMessageToChannel(
+          targetChannelId,
+          guildId,
+          matchedScript ? matchedScript.id : "",
+          effectiveOwnerId
+        );
+        appendAuditLog(
+          "SLASH_PANEL",
+          `By=${actorId} Channel=${targetChannelId} Script=${matchedScript ? matchedScript.name : "Default"}`,
+          guildId,
+          effectiveOwnerId
+        );
+        return;
+      }
+
+      if (cmdName === "key") {
+        const inputKey = sanitizeText(String(getOpt("key") || ""), "").toUpperCase();
+        if (!inputKey) {
+          await respondToDiscordInteraction(interactionId, interactionToken, {
+            type: 4,
+            data: {
+              content: "❌ Please enter a valid license key.",
+              flags: 64
+            }
+          });
+          return;
+        }
+
+        const keys = getKeysForGuild(guildId, effectiveOwnerId);
+        const foundKey = keys.find(
+          (k) => String(k.code || "").toUpperCase() === inputKey && !k.revoked
+        );
+
+        if (!foundKey) {
+          await respondToDiscordInteraction(interactionId, interactionToken, {
+            type: 4,
+            data: {
+              content: "❌ This license key is invalid or has been revoked.",
+              flags: 64
+            }
+          });
+          return;
+        }
+
+        if (foundKey.claimedBy && String(foundKey.claimedBy) !== actorId) {
+          await respondToDiscordInteraction(interactionId, interactionToken, {
+            type: 4,
+            data: {
+              content: `❌ This key is already bound to another Discord ID (\`${foundKey.claimedBy}\`).`,
+              flags: 64
+            }
+          });
+          return;
+        }
+
+        const scopedScripts = getScriptsForGuild(guildId, effectiveOwnerId);
+        const keyTargetScriptId =
+          sanitizeText(foundKey.scriptId, "") ||
+          (scopedScripts[0] ? sanitizeText(scopedScripts[0].id, "") : "");
+        foundKey.scriptId = keyTargetScriptId;
+        foundKey.claimedBy = actorId;
+        foundKey.claimedByTag = actorTag;
+        foundKey.claimedAt = new Date().toISOString();
+
+        const wl = getWhitelistForGuild(guildId, effectiveOwnerId);
+        const existingWlIdx = wl.findIndex(
+          (w) =>
+            String(w.discordId) === actorId &&
+            sanitizeText(w.scriptId, "") === keyTargetScriptId
+        );
+        const wlRecord = {
+          discordId: actorId,
+          tag: actorTag,
+          keyCode: foundKey.code,
+          scriptId: keyTargetScriptId,
+          hwid: existingWlIdx >= 0 ? wl[existingWlIdx].hwid || "" : "",
+          lockedHwid: existingWlIdx >= 0 ? wl[existingWlIdx].lockedHwid || "" : "",
+          resetCount: existingWlIdx >= 0 ? Number(wl[existingWlIdx].resetCount || 0) : 0,
+          addedAt: new Date().toISOString()
+        };
+        if (existingWlIdx >= 0) wl[existingWlIdx] = wlRecord;
+        else wl.push(wlRecord);
+
+        syncAccountAndTenant(effectiveOwnerId, guildId);
+        saveAppStateToDisk();
+        appendAuditLog(
+          "SLASH_KEY_REDEEM",
+          `ID=${actorId} Key=${foundKey.code}`,
+          guildId,
+          effectiveOwnerId
+        );
+
+        const targetScriptObj = scopedScripts.find((s) => s.id === keyTargetScriptId) || null;
+        await respondToDiscordInteraction(interactionId, interactionToken, {
+          type: 4,
+          data: {
+            content:
+              `✅ **License Key Activated!**\n` +
+              `• **Discord ID:** \`${actorId}\`\n` +
+              `• **Key:** \`${foundKey.code}\`\n` +
+              `• **Script:** \`${targetScriptObj ? targetScriptObj.name : keyTargetScriptId || "-"}\``,
+            flags: 64
+          }
+        });
+        return;
+      }
+
+      if (cmdName === "whitelist") {
+        if (!isAdminOrOwnerUser(guildId, actorId)) {
+          await respondToDiscordInteraction(interactionId, interactionToken, {
+            type: 4,
+            data: {
+              content: `❌ You do not have permission to manage whitelist (ID: \`${actorId}\`).`,
+              flags: 64
+            }
+          });
+          return;
+        }
+
+        const chosenScriptRaw = sanitizeText(String(getOpt("script") || ""), "");
+        const scopedScripts = getScriptsForGuild(guildId, effectiveOwnerId);
+        const matchedScript = chosenScriptRaw
+          ? scopedScripts.find(
+              (s) =>
+                String(s.id || "") === chosenScriptRaw ||
+                sanitizeText(s.name, "").toLowerCase() === chosenScriptRaw.toLowerCase()
+            ) || null
+          : null;
+
+        if (!matchedScript) {
+          await respondToDiscordInteraction(interactionId, interactionToken, {
+            type: 4,
+            data: {
+              content: `❌ Script (\`${chosenScriptRaw || "-"}\`) was not found in your account/server (ID check).`,
+              flags: 64
+            }
+          });
+          return;
+        }
+
+        const rawTargetUser = sanitizeSnowflakeId(getOpt("user") || "");
+        const rawTargetRole = sanitizeSnowflakeId(getOpt("role") || "");
+
+        if (!rawTargetUser && !rawTargetRole) {
+          await respondToDiscordInteraction(interactionId, interactionToken, {
+            type: 4,
+            data: {
+              content: "❌ Please select at least one `user` or `role`.",
+              flags: 64
+            }
+          });
+          return;
+        }
+
+        const memberIdsToAdd = new Set();
+        if (rawTargetUser) {
+          memberIdsToAdd.add(rawTargetUser);
+        }
+
+        if (rawTargetRole && guildId) {
+          try {
+            const membersRes = await discordApiRequest(`/guilds/${guildId}/members?limit=1000`, "GET");
+            const membersArr = Array.isArray(membersRes && membersRes.data) ? membersRes.data : [];
+            for (const m of membersArr) {
+              const mUid = sanitizeSnowflakeId(m && m.user && m.user.id);
+              const rolesArr = Array.isArray(m && m.roles) ? m.roles : [];
+              if (mUid && rolesArr.includes(rawTargetRole)) {
+                memberIdsToAdd.add(mUid);
+              }
+            }
+          } catch (_roleErr) {}
+        }
+
+        if (memberIdsToAdd.size === 0) {
+          await respondToDiscordInteraction(interactionId, interactionToken, {
+            type: 4,
+            data: {
+              content: "❌ No valid user IDs found for the selected user/role.",
+              flags: 64
+            }
+          });
+          return;
+        }
+
+        const wl = getWhitelistForGuild(guildId, effectiveOwnerId);
+        const keys = getKeysForGuild(guildId, effectiveOwnerId);
+        const addedEntries = [];
+
+        for (const uid of memberIdsToAdd) {
+          const existingIdx = wl.findIndex(
+            (w) =>
+              String(w.discordId) === uid &&
+              sanitizeText(w.scriptId, "") === String(matchedScript.id)
+          );
+          const existingRec = existingIdx >= 0 ? wl[existingIdx] : null;
+          const generatedKey =
+            existingRec && existingRec.keyCode && existingRec.keyCode !== "MANUAL-WL"
+              ? existingRec.keyCode
+              : generateUniqueLicenseKeyCode();
+
+          if (
+            !keys.some(
+              (k) =>
+                String(k.code || "").toUpperCase() === generatedKey.toUpperCase() && !k.revoked
+            )
+          ) {
+            keys.push({
+              id: `key_${crypto.randomBytes(5).toString("hex")}`,
+              code: generatedKey,
+              scriptId: matchedScript.id,
+              claimedBy: uid,
+              claimedByTag: `User_${uid}`,
+              claimedAt: new Date().toISOString(),
+              resetCount: 0,
+              revoked: false,
+              ownerDiscordId: effectiveOwnerId,
+              createdAt: new Date().toISOString()
+            });
+          }
+
+          const newWlEntry = {
+            discordId: uid,
+            tag: (existingRec && existingRec.tag) || `User_${uid}`,
+            keyCode: generatedKey,
+            scriptId: matchedScript.id,
+            roleId: rawTargetRole || "",
+            hwid: existingRec ? existingRec.hwid || "" : "",
+            lockedHwid: existingRec ? existingRec.lockedHwid || "" : "",
+            resetCount: existingRec ? Number(existingRec.resetCount || 0) : 0,
+            addedAt: new Date().toISOString()
+          };
+
+          if (existingIdx >= 0) wl[existingIdx] = newWlEntry;
+          else wl.push(newWlEntry);
+          addedEntries.push({ uid, keyCode: generatedKey });
+        }
+
+        syncAccountAndTenant(effectiveOwnerId, guildId);
+        saveAppStateToDisk();
+        appendAuditLog(
+          "SLASH_WHITELIST_ADD",
+          `Script=${matchedScript.name} Count=${addedEntries.length} Role=${rawTargetRole || "-"} User=${rawTargetUser || "-"}`,
+          guildId,
+          effectiveOwnerId
+        );
+
+        const summaryLines = addedEntries
+          .slice(0, 10)
+          .map((item) => `• <@${item.uid}> (\`${item.uid}\`) — Key: \`${item.keyCode}\``)
+          .join("\n");
+
+        await respondToDiscordInteraction(interactionId, interactionToken, {
+          type: 4,
+          data: {
+            content: `✅ **Added to Whitelist!**\n• **Script:** \`${matchedScript.name}\`\n• **Added Users:** \`${addedEntries.length}\`\n${summaryLines}`,
+            flags: 64
+          }
+        });
+        return;
+      }
+
+      if (cmdName === "unwhitelist") {
+        if (!isAdminOrOwnerUser(guildId, actorId)) {
+          await respondToDiscordInteraction(interactionId, interactionToken, {
+            type: 4,
+            data: {
+              content: `❌ You do not have permission to remove whitelist entries (ID: \`${actorId}\`).`,
+              flags: 64
+            }
+          });
+          return;
+        }
+
+        const chosenScriptRaw = sanitizeText(String(getOpt("script") || ""), "");
+        const scopedScripts = getScriptsForGuild(guildId, effectiveOwnerId);
+        const matchedScript = chosenScriptRaw
+          ? scopedScripts.find(
+              (s) =>
+                String(s.id || "") === chosenScriptRaw ||
+                sanitizeText(s.name, "").toLowerCase() === chosenScriptRaw.toLowerCase()
+            ) || null
+          : null;
+
+        if (chosenScriptRaw && !matchedScript) {
+          await respondToDiscordInteraction(interactionId, interactionToken, {
+            type: 4,
+            data: {
+              content: `❌ Script (\`${chosenScriptRaw}\`) was not found in your account/server (ID check).`,
+              flags: 64
+            }
+          });
+          return;
+        }
+
+        const rawTargetUser = sanitizeSnowflakeId(getOpt("user") || "");
+        const rawTargetRole = sanitizeSnowflakeId(getOpt("role") || "");
+
+        if (!rawTargetUser && !rawTargetRole) {
+          await respondToDiscordInteraction(interactionId, interactionToken, {
+            type: 4,
+            data: {
+              content: "❌ Please select a `user` or `role` to remove.",
+              flags: 64
+            }
+          });
+          return;
+        }
+
+        const memberIdsToRemove = new Set();
+        if (rawTargetUser) {
+          memberIdsToRemove.add(rawTargetUser);
+        }
+
+        if (rawTargetRole && guildId) {
+          try {
+            const membersRes = await discordApiRequest(`/guilds/${guildId}/members?limit=1000`, "GET");
+            const membersArr = Array.isArray(membersRes && membersRes.data) ? membersRes.data : [];
+            for (const m of membersArr) {
+              const mUid = sanitizeSnowflakeId(m && m.user && m.user.id);
+              const rolesArr = Array.isArray(m && m.roles) ? m.roles : [];
+              if (mUid && rolesArr.includes(rawTargetRole)) {
+                memberIdsToRemove.add(mUid);
+              }
+            }
+          } catch (_roleErr) {}
+        }
+
+        const wl = getWhitelistForGuild(guildId, effectiveOwnerId);
+        const nextWl = wl.filter((w) => {
+          const idMatch = memberIdsToRemove.has(String(w.discordId || ""));
+          if (!idMatch) return true;
+          if (matchedScript) {
+            return String(w.scriptId || "") !== String(matchedScript.id || "");
+          }
+          return false;
+        });
+
+        const removedCount = wl.length - nextWl.length;
+        const { acc, tenant } = resolveScopedWorkspace(guildId, effectiveOwnerId);
+        if (acc) acc.whitelist = nextWl;
+        if (tenant) tenant.whitelist = nextWl;
+        syncAccountAndTenant(effectiveOwnerId, guildId);
+        saveAppStateToDisk();
+        appendAuditLog(
+          "SLASH_UNWHITELIST",
+          `Removed=${removedCount} Script=${matchedScript ? matchedScript.name : "All"}`,
+          guildId,
+          effectiveOwnerId
+        );
+
+        await respondToDiscordInteraction(interactionId, interactionToken, {
+          type: 4,
+          data: {
+            content: `🗑️ **Unwhitelist Complete!**\n• **Removed Count:** \`${removedCount}\`\n• **Script:** \`${matchedScript ? matchedScript.name : "All scripts"}\``,
+            flags: 64
+          }
+        });
+        return;
+      }
+
+      if (cmdName === "resethwid") {
+        const wl = getWhitelistForGuild(guildId, effectiveOwnerId);
+        const keys = getKeysForGuild(guildId, effectiveOwnerId);
+        const userWlEntries = wl.filter((w) => String(w.discordId) === actorId);
+        const userKeyEntries = keys.filter((k) => !k.revoked && String(k.claimedBy || "") === actorId);
+
+        if (userWlEntries.length === 0 && userKeyEntries.length === 0) {
+          await respondToDiscordInteraction(interactionId, interactionToken, {
+            type: 4,
+            data: {
+              content: `❌ No active key or whitelist record found to reset HWID (ID: \`${actorId}\`).`,
+              flags: 64
+            }
+          });
+          return;
+        }
+
+        for (const item of userWlEntries) {
+          item.hwid = "";
+          item.lockedHwid = "";
+          item.resetCount = Number(item.resetCount || 0) + 1;
+        }
+        for (const item of userKeyEntries) {
+          item.hwid = "";
+          item.lockedHwid = "";
+          item.resetCount = Number(item.resetCount || 0) + 1;
+        }
+
+        syncAccountAndTenant(effectiveOwnerId, guildId);
+        saveAppStateToDisk();
+        appendAuditLog("SLASH_RESET_HWID", `ID=${actorId}`, guildId, effectiveOwnerId);
+
+        await respondToDiscordInteraction(interactionId, interactionToken, {
+          type: 4,
+          data: {
+            content: `⚙️ **HWID Reset Successful!**\n• **Discord ID:** \`${actorId}\`\nYour next execution will bind to your new device.`,
+            flags: 64
+          }
+        });
+        return;
+      }
+
+      await respondToDiscordInteraction(interactionId, interactionToken, {
+        type: 4,
+        data: {
+          content: "ℹ️ Unknown command.",
+          flags: 64
+        }
+      });
+      return;
+    }
+
+    if (interactionType === 3) {
+      const rawCustomId = sanitizeText(interaction.data && interaction.data.custom_id, "");
+      const { baseId, boundScriptId } = parseCustomIdAndScript(rawCustomId);
+
+      if (!actorId) {
+        await respondToDiscordInteraction(interactionId, interactionToken, {
+          type: 4,
+          data: {
+            content: "❌ Could not determine your User ID.",
+            flags: 64
+          }
+        });
+        return;
+      }
+
+      const blList = getBlacklistForGuild(guildId, effectiveOwnerId);
+      if (blList.some((b) => String(b.discordId) === actorId)) {
+        await respondToDiscordInteraction(interactionId, interactionToken, {
+          type: 4,
+          data: {
+            content: "⛔ You are blacklisted.",
+            flags: 64
+          }
+        });
+        return;
+      }
+
+      if (baseId === "btn_redeem_key") {
+        const modalCustomId = boundScriptId
+          ? `modal_redeem_key::${boundScriptId}`
+          : "modal_redeem_key";
+        await respondToDiscordInteraction(interactionId, interactionToken, {
+          type: 9,
+          data: {
+            custom_id: modalCustomId,
+            title: "Redeem License Key",
+            components: [
+              {
+                type: 1,
+                components: [
+                  {
+                    type: 4,
+                    custom_id: "input_license_key",
+                    label: "Your License Key",
+                    style: 1,
+                    min_length: 4,
+                    max_length: 80,
+                    required: true,
+                    placeholder: "ARX-XXXX-XXXX-XXXX"
+                  }
+                ]
+              }
+            ]
+          }
+        });
+        return;
+      }
+
+      if (baseId === "btn_get_script") {
+        const scopedScripts = getScriptsForGuild(guildId, effectiveOwnerId);
+        const accessInfo = getUserAccessSummary(
+          guildId,
+          actorId,
+          effectiveOwnerId,
+          boundScriptId
+        );
+
+        if (!accessInfo.hasAccess) {
+          const boundScriptObj = boundScriptId
+            ? scopedScripts.find((s) => s.id === boundScriptId)
+            : null;
+          const missingMsg = boundScriptObj
+            ? `❌ You do not have Whitelist or an active Key for **${boundScriptObj.name}**!\n• Redeem a valid key for this script or ask an admin to whitelist you for it.`
+            : "❌ Please redeem an active key first! Click **Redeem Key**, enter your license key, then click **Get Script**.";
+          await respondToDiscordInteraction(interactionId, interactionToken, {
+            type: 4,
+            data: {
+              content: missingMsg,
+              flags: 64
+            }
+          });
+          return;
+        }
+
+        const chosenScriptId =
+          boundScriptId ||
+          (accessInfo.userWl && accessInfo.userWl.scriptId) ||
+          (accessInfo.userKeyObj && accessInfo.userKeyObj.scriptId) ||
+          "";
+
+        const built = getScriptContentForUser(
+          guildId,
+          actorId,
+          chosenScriptId,
+          accessInfo.activeKeyCode,
+          getPublicServiceBaseUrl(),
+          effectiveOwnerId
+        );
+
+        const copyCustomId = buildSafeCustomId("btn_copy_script", chosenScriptId);
+
+        await respondToDiscordInteraction(interactionId, interactionToken, {
+          type: 4,
+          data: {
+            content:
+              `📜 **${built.scriptName}** (ID: \`${actorId}\`)\n` +
+              `\`\`\`lua\n${built.code}\n\`\`\`\n` +
+              `Click **Copy Script** below to get the raw copyable loader.`,
+            components: [
+              {
+                type: 1,
+                components: [
+                  {
+                    type: 2,
+                    custom_id: copyCustomId,
+                    label: "Copy Script",
+                    style: 1,
+                    emoji: { name: "📋" }
+                  }
+                ]
+              }
+            ],
+            flags: 64
+          }
+        });
+        return;
+      }
+
+      if (baseId === "btn_copy_script") {
+        const accessInfo = getUserAccessSummary(
+          guildId,
+          actorId,
+          effectiveOwnerId,
+          boundScriptId
+        );
+        if (!accessInfo.hasAccess) {
+          await respondToDiscordInteraction(interactionId, interactionToken, {
+            type: 4,
+            data: {
+              content: "❌ No active key or whitelist found for this script.",
+              flags: 64
+            }
+          });
+          return;
+        }
+
+        const chosenScriptId =
+          boundScriptId ||
+          (accessInfo.userWl && accessInfo.userWl.scriptId) ||
+          (accessInfo.userKeyObj && accessInfo.userKeyObj.scriptId) ||
+          "";
+
+        const built = getScriptContentForUser(
+          guildId,
+          actorId,
+          chosenScriptId,
+          accessInfo.activeKeyCode,
+          getPublicServiceBaseUrl(),
+          effectiveOwnerId
+        );
+
+        await respondToDiscordInteraction(interactionId, interactionToken, {
+          type: 4,
+          data: {
+            content: built.code,
+            flags: 64
+          }
+        });
+        return;
+      }
+
+      if (baseId === "btn_reset_hwid") {
+        const wl = getWhitelistForGuild(guildId, effectiveOwnerId);
+        const keys = getKeysForGuild(guildId, effectiveOwnerId);
+        const userWlEntries = wl.filter(
+          (w) =>
+            String(w.discordId) === actorId &&
+            doesRecordMatchTargetScript(w.scriptId, boundScriptId)
+        );
+        const userKeyEntries = keys.filter(
+          (k) =>
+            !k.revoked &&
+            String(k.claimedBy || "") === actorId &&
+            doesRecordMatchTargetScript(k.scriptId, boundScriptId)
+        );
+
+        if (userWlEntries.length === 0 && userKeyEntries.length === 0) {
+          await respondToDiscordInteraction(interactionId, interactionToken, {
+            type: 4,
+            data: {
+              content: "❌ No active key or whitelist found for this script to reset HWID.",
+              flags: 64
+            }
+          });
+          return;
+        }
+
+        for (const item of userWlEntries) {
+          item.hwid = "";
+          item.lockedHwid = "";
+          item.resetCount = Number(item.resetCount || 0) + 1;
+        }
+        for (const item of userKeyEntries) {
+          item.hwid = "";
+          item.lockedHwid = "";
+          item.resetCount = Number(item.resetCount || 0) + 1;
+        }
+
+        syncAccountAndTenant(effectiveOwnerId, guildId);
+        saveAppStateToDisk();
+        appendAuditLog(
+          "BTN_RESET_HWID",
+          `ID=${actorId} Script=${boundScriptId || "All"}`,
+          guildId,
+          effectiveOwnerId
+        );
+
+        await respondToDiscordInteraction(interactionId, interactionToken, {
+          type: 4,
+          data: {
+            content: `⚙️ **HWID has been reset!** (ID: \`${actorId}\`)`,
+            flags: 64
+          }
+        });
+        return;
+      }
+
+      if (baseId === "btn_stats") {
+        const accessInfo = getUserAccessSummary(
+          guildId,
+          actorId,
+          effectiveOwnerId,
+          boundScriptId
+        );
+        const boundHwid = sanitizeText(
+          (accessInfo.userWl && (accessInfo.userWl.lockedHwid || accessInfo.userWl.hwid)) ||
+            (accessInfo.userKeyObj && (accessInfo.userKeyObj.lockedHwid || accessInfo.userKeyObj.hwid)) ||
+            "",
+          ""
+        );
+        await respondToDiscordInteraction(interactionId, interactionToken, {
+          type: 4,
+          data: {
+            content:
+              `📊 **Your Statistics**\n` +
+              `• **Discord ID:** \`${actorId}\`\n` +
+              `• **Status:** ${accessInfo.hasAccess ? "Active ✅" : "Inactive ❌"}\n` +
+              `• **Key:** \`${accessInfo.activeKeyCode || "None"}\`\n` +
+              `• **Duration:** ${accessInfo.durationLabel}\n` +
+              `• **HWID:** \`${boundHwid ? `${boundHwid.slice(0, 14)}...` : "Unbound"}\`\n` +
+              `• **Reset Count:** \`${accessInfo.resetCount}\``,
+            flags: 64
+          }
+        });
+        return;
+      }
+    }
+
+    if (interactionType === 5) {
+      const rawModalId = sanitizeText(interaction.data && interaction.data.custom_id, "");
+      const { baseId, boundScriptId } = parseCustomIdAndScript(rawModalId);
+
+      if (baseId === "modal_redeem_key") {
+        let enteredKey = "";
+        const rows = Array.isArray(interaction.data && interaction.data.components)
+          ? interaction.data.components
+          : [];
+        for (const r of rows) {
+          const comps = Array.isArray(r && r.components) ? r.components : [];
+          for (const c of comps) {
+            if (c && c.custom_id === "input_license_key") {
+              enteredKey = sanitizeText(String(c.value || ""), "").toUpperCase();
+            }
+          }
+        }
+
+        const keys = getKeysForGuild(guildId, effectiveOwnerId);
+        const foundKey = keys.find(
+          (k) => String(k.code || "").toUpperCase() === enteredKey && !k.revoked
+        );
+
+        if (!foundKey) {
+          await respondToDiscordInteraction(interactionId, interactionToken, {
+            type: 4,
+            data: {
+              content: "❌ The entered key is invalid or has been revoked.",
+              flags: 64
+            }
+          });
+          return;
+        }
+
+        if (
+          boundScriptId &&
+          foundKey.scriptId &&
+          String(foundKey.scriptId) !== String(boundScriptId)
+        ) {
+          await respondToDiscordInteraction(interactionId, interactionToken, {
+            type: 4,
+            data: {
+              content:
+                "❌ This key belongs to a different script. Please enter a key for this panel's script.",
+              flags: 64
+            }
+          });
+          return;
+        }
+
+        if (foundKey.claimedBy && String(foundKey.claimedBy) !== actorId) {
+          await respondToDiscordInteraction(interactionId, interactionToken, {
+            type: 4,
+            data: {
+              content: `❌ This key is already bound to another Discord ID (\`${foundKey.claimedBy}\`).`,
+              flags: 64
+            }
+          });
+          return;
+        }
+
+        const scopedScripts = getScriptsForGuild(guildId, effectiveOwnerId);
+        const resolvedTargetScriptId =
+          sanitizeText(foundKey.scriptId, "") ||
+          sanitizeText(boundScriptId, "") ||
+          (scopedScripts[0] ? sanitizeText(scopedScripts[0].id, "") : "");
+
+        foundKey.scriptId = resolvedTargetScriptId;
+        foundKey.claimedBy = actorId;
+        foundKey.claimedByTag = actorTag;
+        foundKey.claimedAt = new Date().toISOString();
+
+        const wl = getWhitelistForGuild(guildId, effectiveOwnerId);
+        const idx = wl.findIndex(
+          (w) =>
+            String(w.discordId) === actorId &&
+            sanitizeText(w.scriptId, "") === resolvedTargetScriptId
+        );
+        const wlEntry = {
+          discordId: actorId,
+          tag: actorTag,
+          keyCode: foundKey.code,
+          scriptId: resolvedTargetScriptId,
+          hwid: idx >= 0 ? wl[idx].hwid || "" : "",
+          lockedHwid: idx >= 0 ? wl[idx].lockedHwid || "" : "",
+          resetCount: idx >= 0 ? Number(wl[idx].resetCount || 0) : 0,
+          addedAt: new Date().toISOString()
+        };
+        if (idx >= 0) wl[idx] = wlEntry;
+        else wl.push(wlEntry);
+
+        syncAccountAndTenant(effectiveOwnerId, guildId);
+        saveAppStateToDisk();
+        appendAuditLog(
+          "MODAL_KEY_REDEEM",
+          `ID=${actorId} Key=${foundKey.code}`,
+          guildId,
+          effectiveOwnerId
+        );
+
+        const targetScriptObj = scopedScripts.find((s) => s.id === resolvedTargetScriptId) || null;
+        await respondToDiscordInteraction(interactionId, interactionToken, {
+          type: 4,
+          data: {
+            content:
+              `✅ **Key Successfully Activated!**\n` +
+              `• **Discord ID:** \`${actorId}\`\n` +
+              `• **Key:** \`${foundKey.code}\`\n` +
+              `• **Script:** \`${targetScriptObj ? targetScriptObj.name : resolvedTargetScriptId || "-"}\`\n` +
+              `You can now click **Get Script** to retrieve your protected script.`,
+            flags: 64
+          }
+        });
+        return;
+      }
+    }
+  } catch (err) {
+    try {
+      await respondToDiscordInteraction(interactionId, interactionToken, {
+        type: 4,
+        data: {
+          content: `❌ Error: ${err.message}`,
+          flags: 64
+        }
+      });
+    } catch (_e) {}
+  }
+};
+
+const buildSlashCommandsPayload = (_guildId = "", _ownerDiscordId = "") => {
+  const scriptOption = (required) => ({
+    name: "script",
+    description: "Select a script from your dashboard",
+    type: 3,
+    required,
+    autocomplete: true
+  });
+
+  const whitelistOptions = [
+    scriptOption(true),
+    { name: "user", description: "Select user (optional)", type: 6, required: false },
+    { name: "role", description: "Select role (optional)", type: 8, required: false }
+  ];
+
+  const unwhitelistOptions = [
+    { name: "user", description: "User to remove (optional)", type: 6, required: false },
+    { name: "role", description: "Role to remove (optional)", type: 8, required: false },
+    scriptOption(false)
+  ];
+
+  const panelOptions = [scriptOption(false)];
+
+  return [
+    {
+      name: "panel",
+      description: "Send the license and script panel to the current channel",
+      type: 1,
+      options: panelOptions
+    },
+    {
+      name: "key",
+      description: "Redeem and activate a license key",
+      type: 1,
+      options: [
+        {
+          name: "key",
+          description: "License key code to activate",
+          type: 3,
+          required: true
+        }
+      ]
+    },
+    {
+      name: "whitelist",
+      description: "Whitelist a user or role members for a specific script",
+      type: 1,
+      options: whitelistOptions
+    },
+    {
+      name: "unwhitelist",
+      description: "Remove a user or role members from whitelist",
+      type: 1,
+      options: unwhitelistOptions
+    },
+    {
+      name: "resethwid",
+      description: "Reset your bound HWID",
+      type: 1,
+      options: []
+    }
+  ];
+};
+
+const syncSlashCommandsWithDiscord = async (guildId = "", ownerDiscordId = "") => {
+  const token = resolveDiscordBotToken();
+  if (!token) return;
+  if (!BOT_RUNTIME.botUserId) await fetchBotUserIdentity();
+  if (!BOT_RUNTIME.botUserId) return;
+
+  const commands = buildSlashCommandsPayload(guildId, ownerDiscordId);
+  try {
+    await discordApiRequest(`/applications/${BOT_RUNTIME.botUserId}/commands`, "PUT", commands);
+  } catch (err) {
+    console.error("Slash sync error:", err.message);
+    BOT_RUNTIME.lastError = err.message;
+    return;
+  }
+
+  const gids = new Set(
+    Object.keys(APP_STATE.tenants || {})
+      .map(sanitizeSnowflakeId)
+      .filter(Boolean)
+  );
+  if (guildId) gids.add(sanitizeSnowflakeId(guildId));
+  for (const gid of gids) {
+    await discordApiRequest(
+      `/applications/${BOT_RUNTIME.botUserId}/guilds/${gid}/commands`,
+      "PUT",
+      []
+    ).catch(() => {});
+  }
+};
+
+const startDiscordGatewayListener = () => {
+  const token = resolveDiscordBotToken();
+  if (!token) {
+    BOT_RUNTIME.connected = false;
+    return;
+  }
+
+  BOT_RUNTIME.connected = true;
+
+  let WebSocketCtor = null;
+  try {
+    WebSocketCtor = require("ws");
+  } catch (_err) {
+    return;
+  }
+
+  if (BOT_RUNTIME.ws) {
+    try {
+      BOT_RUNTIME.ws.terminate();
+    } catch (_err) {}
+    BOT_RUNTIME.ws = null;
+  }
+
+  const gatewayEndpoint = BOT_RUNTIME.resumeGatewayUrl || DISCORD_GATEWAY_URL;
+  const socket = new WebSocketCtor(gatewayEndpoint);
+  BOT_RUNTIME.ws = socket;
+
+  const clearHeartbeat = () => {
+    if (BOT_RUNTIME.heartbeatTimer) {
+      clearInterval(BOT_RUNTIME.heartbeatTimer);
+      BOT_RUNTIME.heartbeatTimer = null;
+    }
+  };
+
+  socket.on("open", () => {
+    BOT_RUNTIME.connected = true;
+    BOT_RUNTIME.lastError = "";
+  });
+
+  socket.on("message", async (rawData) => {
+    let payload = null;
+    try {
+      payload = JSON.parse(String(rawData));
+    } catch (_err) {
+      return;
+    }
+
+    if (!payload || typeof payload !== "object") return;
+    if (typeof payload.s === "number") {
+      BOT_RUNTIME.seq = payload.s;
+    }
+
+    const op = Number(payload.op);
+    if (op === 10) {
+      const intervalMs = Number(payload.d && payload.d.heartbeat_interval) || 41250;
+      clearHeartbeat();
+      BOT_RUNTIME.heartbeatTimer = setInterval(() => {
+        if (socket.readyState === 1) {
+          BOT_RUNTIME.lastHeartbeatAt = Date.now();
+          socket.send(JSON.stringify({ op: 1, d: BOT_RUNTIME.seq }));
+        }
+      }, intervalMs);
+
+      if (BOT_RUNTIME.sessionId && BOT_RUNTIME.resumeGatewayUrl && BOT_RUNTIME.seq !== null) {
+        socket.send(
+          JSON.stringify({
+            op: 6,
+            d: {
+              token,
+              session_id: BOT_RUNTIME.sessionId,
+              seq: BOT_RUNTIME.seq
+            }
+          })
+        );
+      } else {
+        socket.send(
+          JSON.stringify({
+            op: 2,
+            d: {
+              token,
+              intents: 1 | 2,
+              properties: {
+                os: "linux",
+                browser: "arx-auth",
+                device: "arx-auth"
+              }
+            }
+          })
+        );
+      }
+      return;
+    }
+
+    if (op === 11) {
+      BOT_RUNTIME.lastHeartbeatAt = Date.now();
+      return;
+    }
+
+    if (op === 7 || op === 9) {
+      if (op === 9) {
+        BOT_RUNTIME.sessionId = "";
+        BOT_RUNTIME.resumeGatewayUrl = "";
+      }
+      try {
+        socket.close(4000);
+      } catch (_err) {}
+      return;
+    }
+
+    if (op === 0) {
+      const eventName = String(payload.t || "");
+      const eventData = payload.d || {};
+
+      if (eventName === "READY") {
+        BOT_RUNTIME.connected = true;
+        BOT_RUNTIME.sessionId = String(eventData.session_id || "");
+        BOT_RUNTIME.resumeGatewayUrl = eventData.resume_gateway_url
+          ? `${eventData.resume_gateway_url}?v=10&encoding=json`
+          : "";
+        if (eventData.user && eventData.user.id) {
+          BOT_RUNTIME.botUserId = String(eventData.user.id);
+          BOT_RUNTIME.botUsername = sanitizeText(
+            eventData.user.global_name || eventData.user.username,
+            "ARX AUTH"
+          );
+        }
+
+        const guildsArr = Array.isArray(eventData.guilds) ? eventData.guilds : [];
+        const guildIdsToSync = [];
+        let firstGid = "";
+        let firstOwnerId = "";
+        if (guildsArr.length > 0) {
+          for (const g of guildsArr) {
+            const gid = sanitizeSnowflakeId(g && g.id);
+            if (gid) {
+              guildIdsToSync.push(gid);
+              if (!firstGid) firstGid = gid;
+              const tRec = getTenantRecordByGuildId(gid, true, "");
+              if (!firstOwnerId && tRec && tRec.ownerDiscordId) {
+                firstOwnerId = sanitizeSnowflakeId(tRec.ownerDiscordId);
+              }
+              const gInfo = await fetchGuildInfoFromDiscord(gid);
+              if (tRec && gInfo && gInfo.name) {
+                tRec.guildName = gInfo.name;
+                if (tRec.ownerDiscordId) {
+                  const acc = getAccountWorkspace(tRec.ownerDiscordId, gid, false);
+                  if (acc) acc.guildName = gInfo.name;
+                }
+              }
+            }
+          }
+          saveAppStateToDisk();
+        }
+
+        await syncSlashCommandsWithDiscord(firstGid, firstOwnerId);
+        for (const gIdItem of guildIdsToSync) {
+          const tRecItem = getTenantRecordByGuildId(gIdItem, false, "");
+          await syncSlashCommandsWithDiscord(
+            gIdItem,
+            (tRecItem && tRecItem.ownerDiscordId) || firstOwnerId
+          );
+        }
+        return;
+      }
+
+      if (eventName === "INTERACTION_CREATE") {
+        await handleDiscordInteraction(eventData);
+      }
+    }
+  });
+
+  socket.on("close", () => {
+    clearHeartbeat();
+    BOT_RUNTIME.connected = Boolean(resolveDiscordBotToken());
+    if (BOT_RUNTIME.reconnectTimer) {
+      clearTimeout(BOT_RUNTIME.reconnectTimer);
+    }
+    BOT_RUNTIME.reconnectTimer = setTimeout(() => {
+      startDiscordGatewayListener();
+    }, 3000);
+  });
+
+  socket.on("error", (err) => {
+    BOT_RUNTIME.lastError = err ? err.message : "Gateway error";
+  });
+};
+
+const getBaseUrlFromRequest = (req) => {
+  const proto = sanitizeText(req.headers["x-forwarded-proto"], "https");
+  const host = sanitizeText(
+    req.headers["x-forwarded-host"] || req.headers.host,
+    `localhost:${PORT}`
+  );
+  const computed = `${proto}://${host}`;
+  if (
+    host &&
+    !host.startsWith("localhost") &&
+    !host.startsWith("127.0.0.1") &&
+    APP_STATE.detectedBaseUrl !== computed
+  ) {
+    APP_STATE.detectedBaseUrl = computed;
+    saveAppStateToDisk();
+  }
+  return computed;
+};
+
+const buildDiscordLoginUrl = (redirectUri = "") => {
+  const clientId = sanitizeText(process.env.DISCORD_CLIENT_ID || DEFAULT_CLIENT_ID, "");
+  if (!clientId) return "";
+  const params = new URLSearchParams({
+    client_id: clientId,
+    response_type: "code",
+    scope: "identify",
+    prompt: "consent"
+  });
+  if (redirectUri) {
+    params.set("redirect_uri", redirectUri);
+  }
+  return `https://discord.com/oauth2/authorize?${params.toString()}`;
+};
+
+const buildDiscordAuthorizeUrl = () => {
+  return DISCORD_INVITE_URL;
+};
+
+const resolveRequestGuildId = (req, reqUrl, bodyObj = null, sessionUser = null) => {
+  const uid = sanitizeSnowflakeId(sessionUser && sessionUser.userId);
+  const rawCandidate =
+    (bodyObj && bodyObj.guildId ? String(bodyObj.guildId).trim() : "") ||
+    (reqUrl && reqUrl.searchParams
+      ? String(reqUrl.searchParams.get("guildId") || "").trim()
+      : "") ||
+    (req && req.headers ? String(req.headers["x-guild-id"] || "").trim() : "");
+
+  const cleanCandidate = sanitizeSnowflakeId(rawCandidate);
+  if (cleanCandidate) {
+    const ownerOfCandidate = resolveOwnerDiscordIdForGuild(cleanCandidate);
+    if (!uid || !ownerOfCandidate || ownerOfCandidate === uid) {
+      return cleanCandidate;
+    }
+    return "";
+  }
+
+  if (uid && APP_STATE.accounts && APP_STATE.accounts[uid]) {
+    const accGid = sanitizeSnowflakeId(APP_STATE.accounts[uid].guildId || "");
+    if (accGid) return accGid;
+  }
+
+  return "";
+};
+
+const buildPublicSnapshotPayload = async (
+  requestedGuildId = "",
+  isAdminView = false,
+  baseUrl = "",
+  sessionUser = null
+) => {
+  const tokenPresent = Boolean(resolveDiscordBotToken());
+  const sessionUid = sanitizeSnowflakeId(sessionUser && sessionUser.userId);
+
+  const apiKeysSanitized = (APP_STATE.apiKeys || []).map((k) => ({
+    id: k.id,
+    code: k.code,
+    planId: normalizePlanId(k.planId),
+    planName: getPlanMeta(k.planId).name,
+    label: sanitizeText(k.label, ""),
+    revoked: Boolean(k.revoked),
+    createdAt: k.createdAt || "",
+    usedByUser: k.usedByUser || null,
+    usedByGuildId: k.usedByGuildId || "",
+    usedAt: k.usedAt || ""
+  }));
+
+  if (!sessionUid) {
+    return {
+      bot: {
+        connected: Boolean(BOT_RUNTIME.connected || tokenPresent),
+        tokenConfigured: tokenPresent,
+        botUserId: BOT_RUNTIME.botUserId,
+        botUsername: BOT_RUNTIME.botUsername,
+        lastError: BOT_RUNTIME.lastError || ""
+      },
+      guild: {
+        guildId: "",
+        guildName: "",
+        displayName: "Not Signed In",
+        ownerDiscordId: "",
+        panelChannelId: ""
+      },
+      discordAccount: {
+        connected: false,
+        user: null,
+        loginUrl: buildDiscordLoginUrl(baseUrl ? `${baseUrl}/auth/discord/callback` : "")
+      },
+      oauth: {
+        authorizeUrl: buildDiscordAuthorizeUrl()
+      },
+      plan: {
+        id: "free",
+        name: "Free",
+        priceLabel: "Free",
+        scriptLimit: 1,
+        scriptCount: 0,
+        activeApiKeyCode: ""
+      },
+      plansCatalog: Object.values(PLAN_CONFIGS),
+      scripts: [],
+      keys: [],
+      whitelist: [],
+      blacklist: [],
+      panelDesign: normalizePanelDesign(DEFAULT_PANEL_DESIGN),
+      isAdminView: Boolean(isAdminView),
+      apiKeys: isAdminView ? apiKeysSanitized : [],
+      auditLogs: []
+    };
+  }
+
+  const acc = getAccountWorkspace(sessionUid, requestedGuildId, true);
+
+  const cleanGuildId = sanitizeSnowflakeId(
+    requestedGuildId || (acc ? acc.guildId : "") || ""
+  );
+  const tenant = cleanGuildId ? getTenantRecordByGuildId(cleanGuildId, true, sessionUid) : null;
+
+  if (cleanGuildId && acc) {
+    acc.guildId = cleanGuildId;
+    if (tenant && !tenant.ownerDiscordId) {
+      tenant.ownerDiscordId = sessionUid;
+    }
+    syncAccountAndTenant(sessionUid, cleanGuildId);
+  }
+
+  let resolvedGuildName =
+    (acc && sanitizeText(acc.guildName, "")) ||
+    (tenant && sanitizeText(tenant.guildName, "")) ||
+    "";
+  if (
+    resolvedGuildName &&
+    (/^Server\s*\(/i.test(resolvedGuildName) ||
+      /^Sunucu\s*\(/i.test(resolvedGuildName) ||
+      /^Sunucu\s*#/i.test(resolvedGuildName) ||
+      /^Sunucu$/i.test(resolvedGuildName) ||
+      /^Discord Sunucusu/i.test(resolvedGuildName))
+  ) {
+    resolvedGuildName = "";
+  }
+  if (cleanGuildId) {
+    const info = await fetchGuildInfoFromDiscord(cleanGuildId);
+    if (info && info.name) {
+      resolvedGuildName = info.name;
+      if (tenant) tenant.guildName = info.name;
+      if (acc) acc.guildName = info.name;
+      saveAppStateToDisk();
+    }
+  }
+
+  const planId = getEffectivePlanForGuild(cleanGuildId, sessionUid);
+  const planMeta = getPlanMeta(planId);
+  const scriptsList = getScriptsForGuild(cleanGuildId, sessionUid);
+  const keysList = getKeysForGuild(cleanGuildId, sessionUid);
+  const wlList = getWhitelistForGuild(cleanGuildId, sessionUid);
+  const blList = getBlacklistForGuild(cleanGuildId, sessionUid);
+  const panelDesign = getPanelDesignForGuild(cleanGuildId, sessionUid);
+
+  const logsList = acc ? acc.auditLogs || [] : [];
+
+  const resolvedChannelId = sanitizeSnowflakeId(
+    (acc && acc.panelChannelId) || (tenant && tenant.panelChannelId) || ""
+  );
+
+  return {
+    bot: {
+      connected: Boolean(BOT_RUNTIME.connected || tokenPresent),
+      tokenConfigured: tokenPresent,
+      botUserId: BOT_RUNTIME.botUserId,
+      botUsername: BOT_RUNTIME.botUsername,
+      lastError: BOT_RUNTIME.lastError || ""
+    },
+    guild: {
+      guildId: cleanGuildId,
+      guildName: resolvedGuildName,
+      displayName: resolvedGuildName || "No Server Linked",
+      ownerDiscordId: sessionUid,
+      panelChannelId: resolvedChannelId
+    },
+    discordAccount: {
+      connected: true,
+      user: sessionUser,
+      loginUrl: buildDiscordLoginUrl(baseUrl ? `${baseUrl}/auth/discord/callback` : "")
+    },
+    oauth: {
+      authorizeUrl: buildDiscordAuthorizeUrl()
+    },
+    plan: {
+      id: planMeta.id,
+      name: planMeta.name,
+      priceLabel: planMeta.priceLabel,
+      scriptLimit: planMeta.scriptLimit,
+      scriptCount: scriptsList.length,
+      activeApiKeyCode:
+        (acc && acc.activeApiKeyCode) || (tenant && tenant.activeApiKeyCode) || ""
+    },
+    plansCatalog: Object.values(PLAN_CONFIGS),
+    scripts: scriptsList,
+    keys: keysList,
+    whitelist: wlList,
+    blacklist: blList,
+    panelDesign,
+    isAdminView: Boolean(isAdminView),
+    apiKeys: isAdminView ? apiKeysSanitized : [],
+    auditLogs: logsList.slice(0, 40)
+  };
+};
+
+const sendJsonResponse = (res, statusCode, payload) => {
+  const body = JSON.stringify(payload);
+  res.writeHead(statusCode, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store"
+  });
+  res.end(body);
+};
+
+const readJsonBody = (req) => {
+  return new Promise((resolve, reject) => {
+    let raw = "";
+    req.on("data", (chunk) => {
+      raw += chunk;
+      if (raw.length > 2 * 1024 * 1024) {
+        reject(new Error("Request payload too large."));
+      }
+    });
+    req.on("end", () => {
+      if (!raw) {
+        resolve({});
+        return;
+      }
+      try {
+        resolve(JSON.parse(raw));
+      } catch (_err) {
+        reject(new Error("Invalid JSON format."));
+      }
+    });
+    req.on("error", reject);
+  });
+};
+
+const renderDashboardHtml = () => {
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ARX AUTH — Control Panel</title>
+  <title>ARX AUTH • License & Script Guard</title>
   <style>
     :root {
-      --bg: #07050d;
-      --surface: #100b1e;
-      --surface-2: #17102b;
-      --border: rgba(168, 85, 247, 0.25);
-      --border-hi: rgba(192, 132, 252, 0.55);
-      --text: #f5f3ff;
-      --muted: #b5aad6;
-      --accent: #8b5cf6;
-      --accent-2: #a855f7;
+      --bg: #070b14;
+      --surface: #0f172a;
+      --surface-2: #162033;
+      --border: rgba(148, 163, 184, 0.16);
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --primary: #6366f1;
+      --primary-2: #4f46e5;
+      --success: #10b981;
       --danger: #ef4444;
-      --ok: #22c55e;
+      --warning: #f59e0b;
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
-      font-family: Inter, system-ui, -apple-system, sans-serif;
-      background: radial-gradient(circle at 20% 0%, rgba(139, 92, 246, 0.18), transparent 45%), var(--bg);
+      font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: radial-gradient(circle at top right, rgba(99, 102, 241, 0.14), transparent 45%), var(--bg);
       color: var(--text);
       min-height: 100vh;
+      display: flex;
     }
-    .layout { display: flex; min-height: 100vh; }
     .sidebar {
-      width: 255px;
-      background: var(--surface);
+      width: 260px;
+      background: rgba(15, 23, 42, 0.94);
       border-right: 1px solid var(--border);
       padding: 18px 14px;
       display: flex;
       flex-direction: column;
-      gap: 14px;
+      gap: 18px;
+      position: sticky;
+      top: 0;
+      height: 100vh;
+    }
+    .sidebar-top-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .corner-profile-btn {
+      width: 38px;
+      height: 38px;
+      border-radius: 50%;
+      border: 1px solid rgba(99, 102, 241, 0.45);
+      background: rgba(30, 41, 59, 0.95);
+      color: #f8fafc;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      font-size: 15px;
+      font-weight: 700;
+      overflow: hidden;
+      flex-shrink: 0;
+      padding: 0;
+    }
+    .corner-profile-btn img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+    }
+    .account-popover {
+      position: fixed;
+      top: 64px;
+      right: 18px;
+      width: 265px;
+      background: #111827;
+      border: 1px solid rgba(148, 163, 184, 0.25);
+      border-radius: 14px;
+      padding: 14px;
+      box-shadow: 0 16px 36px rgba(0, 0, 0, 0.55);
+      z-index: 9500;
+      display: none;
+    }
+    .account-popover.open {
+      display: block;
+    }
+    .brand-box {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 8px 10px;
+      border-radius: 14px;
+      background: rgba(99, 102, 241, 0.12);
+      border: 1px solid rgba(99, 102, 241, 0.28);
+      flex: 1;
+    }
+    .brand-icon {
+      width: 38px;
+      height: 38px;
+      border-radius: 11px;
+      background: linear-gradient(135deg, #6366f1, #8b5cf6);
+      display: grid;
+      place-items: center;
+      font-weight: 800;
+      font-size: 15px;
       flex-shrink: 0;
     }
-    .logo {
+    .brand-title { font-weight: 700; font-size: 14px; }
+    .brand-sub { font-size: 11px; color: var(--muted); }
+    .nav-list { display: flex; flex-direction: column; gap: 6px; }
+    .nav-btn {
+      width: 100%;
+      text-align: left;
+      background: transparent;
+      border: 1px solid transparent;
+      color: var(--muted);
+      padding: 10px 12px;
+      border-radius: 11px;
+      font-size: 13.5px;
+      font-weight: 500;
+      cursor: pointer;
       display: flex;
       align-items: center;
       gap: 10px;
-      padding: 10px;
-      border-radius: 12px;
-      background: rgba(139, 92, 246, 0.16);
-      border: 1px solid var(--border-hi);
+      transition: 0.15s ease;
     }
-    .logo-mark {
-      width: 34px; height: 34px; border-radius: 9px;
-      background: linear-gradient(135deg, var(--accent-2), #5b21b6);
-      display: flex; align-items: center; justify-content: center;
-      font-weight: 800; font-size: 13px; color: #fff;
-    }
-    .menu { display: flex; flex-direction: column; gap: 5px; }
-    .menu-btn {
-      width: 100%; text-align: left; padding: 10px 12px; border-radius: 10px;
-      background: transparent; border: 1px solid transparent; color: var(--muted);
-      font-weight: 600; font-size: 13.5px; cursor: pointer;
-    }
-    .menu-btn:hover { background: rgba(139, 92, 246, 0.12); color: var(--text); }
-    .menu-btn.active {
-      background: rgba(139, 92, 246, 0.25);
-      border-color: var(--border-hi);
+    .nav-btn:hover { background: rgba(255,255,255,0.04); color: var(--text); }
+    .nav-btn.active {
+      background: rgba(99, 102, 241, 0.16);
+      border-color: rgba(99, 102, 241, 0.35);
       color: #fff;
     }
-    .user-box {
-      margin-top: auto;
+    .main-area {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+    }
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 14px 22px;
+      border-bottom: 1px solid var(--border);
+      background: rgba(15, 23, 42, 0.72);
+      backdrop-filter: blur(10px);
+    }
+    .topbar-left { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+    .topbar-right { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 11px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
       background: var(--surface-2);
       border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 12px;
-      display: flex;
+    }
+    .pill-ok { background: rgba(16, 185, 129, 0.15); border-color: rgba(16, 185, 129, 0.35); color: #6ee7b7; }
+    .btn {
+      display: inline-flex;
       align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 9px 14px;
+      border-radius: 10px;
+      border: 1px solid transparent;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      text-decoration: none;
+      transition: 0.15s ease;
+    }
+    .btn-sm { padding: 6px 11px; font-size: 12px; border-radius: 8px; }
+    .btn-primary { background: var(--primary); color: #fff; }
+    .btn-primary:hover { background: var(--primary-2); }
+    .btn-success { background: var(--success); color: #04130d; }
+    .btn-danger { background: rgba(239, 68, 68, 0.16); color: #fca5a5; border-color: rgba(239, 68, 68, 0.35); }
+    .btn-ghost { background: var(--surface-2); color: var(--text); border-color: var(--border); }
+    .content { padding: 22px; display: flex; flex-direction: column; gap: 18px; max-width: 1280px; width: 100%; margin: 0 auto; }
+    .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 14px; }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .card-title { font-size: 15px; font-weight: 700; }
+    .stat-label { font-size: 12px; color: var(--muted); }
+    .stat-value { font-size: 24px; font-weight: 800; }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; }
+    .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px; }
+    .field-group { display: flex; flex-direction: column; gap: 6px; }
+    label { font-size: 12px; color: var(--muted); font-weight: 600; }
+    input, select, textarea {
+      width: 100%;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-radius: 10px;
+      padding: 9px 11px;
+      font-size: 13px;
+      font-family: inherit;
+    }
+    textarea { min-height: 92px; resize: vertical; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-size: 12px; font-weight: 600; }
+    .tab-pane { display: none; flex-direction: column; gap: 16px; }
+    .tab-pane.active { display: flex; }
+    .design-btn-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      padding: 10px;
+      border-radius: 12px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+    }
+    .preview-box {
+      background: #1e1f22;
+      border-left: 4px solid #6366f1;
+      border-radius: 10px;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
       gap: 10px;
     }
-    .avatar {
-      width: 40px; height: 40px; border-radius: 50%;
-      object-fit: cover; border: 2px solid var(--accent-2); flex-shrink: 0;
+    .preview-btns { display: flex; flex-wrap: wrap; gap: 8px; }
+    .preview-btn-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 12px;
+      border-radius: 8px;
+      font-size: 12px;
+      font-weight: 600;
+      color: #ffffff;
+      border: 1px solid rgba(255, 255, 255, 0.14);
     }
-    .user-meta { min-width: 0; }
-    .user-name { font-size: 13px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-    .user-id { font-size: 11px; color: var(--muted); font-family: monospace; }
-    .user-plan {
-      display: inline-block; margin-top: 4px; padding: 2px 8px; border-radius: 999px;
-      font-size: 10.5px; font-weight: 700; background: rgba(168, 85, 247, 0.22); color: #e9d5ff;
-    }
-    .content { flex: 1; padding: 24px; max-width: 1240px; margin: 0 auto; width: 100%; }
-    .header {
-      display: flex; justify-content: space-between; align-items: center;
-      flex-wrap: wrap; gap: 12px; margin-bottom: 20px;
-    }
-    .title { font-size: 21px; font-weight: 800; }
-    .sub { font-size: 12.5px; color: var(--muted); }
-    .row-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-    .btn {
-      padding: 8px 14px; border-radius: 9px; border: 1px solid var(--border-hi);
-      background: var(--surface-2); color: var(--text); font-size: 12.5px; font-weight: 600;
-      cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; gap: 6px;
-    }
-    .btn:hover { background: rgba(139, 92, 246, 0.26); }
-    .btn-primary { background: linear-gradient(135deg, #8b5cf6, #6d28d9); color: #fff; }
-    .btn-danger { background: rgba(239, 68, 68, 0.16); border-color: rgba(239, 68, 68, 0.5); color: #fca5a5; }
-    .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 14px; margin-bottom: 18px; }
-    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(330px, 1fr)); gap: 16px; }
-    .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; }
-    .card {
-      background: var(--surface); border: 1px solid var(--border);
-      border-radius: 14px; padding: 16px; margin-bottom: 16px;
-    }
-    .card-h { font-size: 14.5px; font-weight: 700; margin-bottom: 12px; }
-    .stat-num { font-size: 24px; font-weight: 800; color: #e9d5ff; }
-    .stat-txt { font-size: 12px; color: var(--muted); }
-    .field { margin-bottom: 11px; }
-    label { display: block; font-size: 12px; color: var(--muted); font-weight: 600; margin-bottom: 4px; }
-    input, select, textarea {
-      width: 100%; padding: 9px 11px; border-radius: 9px;
-      border: 1px solid var(--border); background: var(--surface-2);
-      color: var(--text); font-size: 13px;
-    }
-    textarea { min-height: 110px; font-family: monospace; resize: vertical; }
-    .chk { display: flex; align-items: center; gap: 8px; margin-bottom: 9px; font-size: 12.5px; }
-    .chk input { width: auto; }
-    .item {
-      background: var(--surface-2); border: 1px solid var(--border);
-      border-radius: 11px; padding: 12px; margin-bottom: 10px;
-      display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; flex-wrap: wrap;
-    }
-    .meta { font-size: 12px; color: var(--muted); margin-top: 3px; }
-    .snippet {
-      margin-top: 7px; background: #07050d; border: 1px solid var(--border);
-      border-radius: 8px; padding: 8px; font-family: monospace; font-size: 11.5px; color: #ddd6fe;
-      word-break: break-all;
-    }
-    .hidden { display: none !important; }
     .toast {
-      position: fixed; right: 18px; bottom: 18px; z-index: 1000;
-      background: #221442; border: 1px solid #c084fc; color: #fff;
-      padding: 10px 15px; border-radius: 10px; font-size: 12.5px; display: none;
+      position: fixed;
+      bottom: 20px;
+      right: 20px;
+      background: #1e293b;
+      color: #fff;
+      border: 1px solid rgba(99, 102, 241, 0.45);
+      padding: 11px 16px;
+      border-radius: 12px;
+      font-size: 13px;
+      font-weight: 600;
+      box-shadow: 0 12px 28px rgba(0, 0, 0, 0.45);
+      opacity: 0;
+      transform: translateY(10px);
+      transition: 0.2s ease;
+      z-index: 9999;
+      pointer-events: none;
     }
+    .toast.show { opacity: 1; transform: translateY(0); }
     @media (max-width: 820px) {
-      .layout { flex-direction: column; }
-      .sidebar { width: 100%; }
+      body { flex-direction: column; }
+      .sidebar { width: 100%; height: auto; position: static; }
     }
   </style>
 </head>
 <body>
-  <div class="layout">
-    <aside class="sidebar">
-      <div class="logo">
-        <div class="logo-mark">AX</div>
+  <aside class="sidebar">
+    <div class="sidebar-top-row">
+      <div class="brand-box">
+        <div class="brand-icon">AX</div>
         <div>
-          <div style="font-weight:800;font-size:15px;">ARX AUTH</div>
-          <div style="font-size:11px;color:var(--muted);">Lua VM & HWID Auth</div>
+          <div class="brand-title">ARX AUTH</div>
+          <div class="brand-sub">License & Script Guard</div>
         </div>
       </div>
+      <button id="cornerProfileBtn" type="button" class="corner-profile-btn" title="Discord Profile" aria-label="Discord Profile">
+        👤
+      </button>
+    </div>
 
-      <nav class="menu" id="sidebarMenu">
-        <button type="button" class="menu-btn active" data-tab="overview">Dashboard</button>
-        <button type="button" class="menu-btn" data-tab="scripts">Scripts & Update</button>
-        <button type="button" class="menu-btn" data-tab="keys">Keys & HWID</button>
-        <button type="button" class="menu-btn" data-tab="panel">Discord Panel</button>
-        <button type="button" class="menu-btn" data-tab="plans">Plans & Profile</button>
-        <button type="button" class="menu-btn" data-tab="idcontrol">ID Control</button>
-      </nav>
-
-      <div class="user-box">
-        <img id="sidebarAvatar" class="avatar" src="" alt="Avatar" />
-        <div class="user-meta">
-          <div class="user-name" id="sidebarName">Guest User</div>
-          <div class="user-id" id="sidebarId">ID: GUEST_ID</div>
-          <span class="user-plan" id="sidebarPlan">Starter</span>
+    <div id="discordAccountPopover" class="account-popover">
+      <div id="accountPopoverConnected" style="display:none;">
+        <div style="display:flex;align-items:center;gap:10px;margin-bottom:10px;">
+          <img id="popoverUserAvatar" src="" alt="" style="width:38px;height:38px;border-radius:50%;display:none;object-fit:cover;" />
+          <div>
+            <div id="popoverUserName" style="font-size:14px;font-weight:700;color:#f8fafc;"></div>
+            <div id="popoverUserId" style="font-size:11px;color:#94a3b8;"></div>
+          </div>
         </div>
+        <button id="disconnectDiscordBtn" type="button" class="btn btn-ghost btn-sm" style="width:100%;">Disconnect Account</button>
       </div>
-    </aside>
+      <div id="accountPopoverGuest">
+        <div style="font-size:13px;font-weight:700;color:#f8fafc;margin-bottom:4px;">Discord to continue</div>
+        <div style="font-size:12px;color:#94a3b8;margin-bottom:10px;">Sign in with Discord to manage your scripts and keys.</div>
+        <a id="discordLoginContinueBtn" href="/auth/discord" class="btn btn-primary btn-sm" style="width:100%;">Continue with Discord</a>
+      </div>
+    </div>
+
+    <nav class="nav-list">
+      <button class="nav-btn active" data-tab="overview">📊 Dashboard</button>
+      <button class="nav-btn" data-tab="plans">💎 Plans & API</button>
+      <button class="nav-btn" data-tab="scripts">📜 Scripts</button>
+      <button class="nav-btn" data-tab="obfuscation">🛡️ Obfuscation</button>
+      <button class="nav-btn" data-tab="keys">🔑 Keys</button>
+      <button class="nav-btn" data-tab="design">🎨 Panel Design</button>
+      <button class="nav-btn" data-tab="access">🔒 Whitelist / Blacklist</button>
+    </nav>
+  </aside>
+
+  <div class="main-area">
+    <header class="topbar">
+      <div class="topbar-left">
+        <span id="botStatusPill" class="pill pill-ok">● Bot: Online</span>
+        <span class="pill">🏰 Server: <strong id="headerGuildName">No Server Linked</strong></span>
+        <span class="pill">💎 Plan: <strong id="headerPlanName">Free</strong></span>
+      </div>
+      <div class="topbar-right">
+        <a id="topJoinDiscordLink" class="btn btn-primary btn-sm" href="https://discord.com/oauth2/authorize?client_id=1562080654282199121&permissions=8&scope=bot%20applications.commands" target="_blank" rel="noopener noreferrer">
+          ➕ Invite Bot
+        </a>
+        <button id="refreshSnapshotBtn" class="btn btn-ghost btn-sm">🔄 Refresh</button>
+      </div>
+    </header>
 
     <main class="content">
-      <div class="header">
+      <div id="loginRequiredBanner" class="card" style="display:none;border-color:rgba(245,158,11,0.5);background:rgba(245,158,11,0.1);flex-direction:row;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;">
         <div>
-          <h1 class="title">ARX AUTH</h1>
-          <div class="sub">Protected scripts, HWID device lock, Discord ID check, and plan controls.</div>
+          <div style="font-weight:700;font-size:14px;color:#fbbf24;">🔒 Please log in with Discord first!</div>
+          <div style="font-size:12.5px;color:#e2e8f0;margin-top:3px;">Scripts, keys, plans, and whitelist records are hidden and locked until you sign in with Discord (ID verification active).</div>
         </div>
-        <div class="row-actions">
-          <a href="/auth/discord" class="btn btn-primary" id="loginBtn">Discord Login</a>
-          <a href="/auth/logout" class="btn hidden" id="logoutBtn">Logout</a>
-        </div>
+        <a href="/auth/discord" class="btn btn-primary btn-sm">Log in with Discord</a>
       </div>
 
-      <!-- OVERVIEW -->
-      <section id="sec-overview">
-        <div class="stats">
-          <div class="card" style="margin-bottom:0;"><div class="stat-txt">Scripts</div><div class="stat-num" id="stScripts">0</div></div>
-          <div class="card" style="margin-bottom:0;"><div class="stat-txt">Keys</div><div class="stat-num" id="stKeys">0</div></div>
-          <div class="card" style="margin-bottom:0;"><div class="stat-txt">HWID Bound</div><div class="stat-num" id="stHwid">0</div></div>
-          <div class="card" style="margin-bottom:0;"><div class="stat-txt">Your Plan</div><div class="stat-num" id="stPlan">Starter</div></div>
+      <section id="tab-overview" class="tab-pane active">
+        <div class="stats-grid">
+          <div class="card">
+            <div class="stat-label">Scripts</div>
+            <div class="stat-value" id="statScriptsCount">0</div>
+          </div>
+          <div class="card">
+            <div class="stat-label">License Keys</div>
+            <div class="stat-value" id="statKeysCount">0</div>
+          </div>
+          <div class="card">
+            <div class="stat-label">Whitelist</div>
+            <div class="stat-value" id="statWlCount">0</div>
+          </div>
+          <div class="card">
+            <div class="stat-label">Blacklist</div>
+            <div class="stat-value" id="statBlCount">0</div>
+          </div>
         </div>
-        <div class="card">
-          <div class="card-h">Recent Logs</div>
-          <div id="logsBox"></div>
-        </div>
-      </section>
 
-      <!-- SCRIPTS -->
-      <section id="sec-scripts" class="hidden">
         <div class="grid-2">
           <div class="card">
-            <div class="card-h">Create Script</div>
-            <form id="createScriptForm">
-              <div class="field"><label>Name</label><input type="text" id="cName" placeholder="ARX Script" required /></div>
-              <div class="field"><label>Version</label><input type="text" id="cVersion" value="1.0.0" required /></div>
-              <div class="field"><label>Guild ID (Optional)</label><input type="text" id="cGuildId" placeholder="Server ID" /></div>
-              <div class="field">
-                <label>Protection Level</label>
-                <select id="cLevel">
-                  <option value="Standard VM">Standard VM</option>
-                  <option value="Heavy Multi-Layer VM" selected>Heavy Multi-Layer VM</option>
-                  <option value="Maximum Polymorphic VM">Maximum Polymorphic VM</option>
-                </select>
-              </div>
-              <div class="field"><label>Lua Source</label><textarea id="cSource" placeholder='print("ARX AUTH Loaded")' required></textarea></div>
-              <div class="chk"><input type="checkbox" id="cKeyless" /><label for="cKeyless" style="margin:0;">Keyless</label></div>
-              <div class="chk"><input type="checkbox" id="cHwid" checked /><label for="cHwid" style="margin:0;">HWID Lock (First Device)</label></div>
-              <button type="submit" class="btn btn-primary">Create Script</button>
-            </form>
+            <div class="card-title">🏰 Server & Channel Configuration</div>
+            <div class="field-group">
+              <label for="guildIdInput">Server ID (Guild ID)</label>
+              <input id="guildIdInput" type="text" placeholder="e.g. 123456789012345678" />
+            </div>
+            <div class="field-group">
+              <label for="panelChannelInput">Panel Channel ID</label>
+              <input id="panelChannelInput" type="text" placeholder="e.g. 123456789012345679" />
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button id="saveGuildSettingsBtn" class="btn btn-primary">Save Settings</button>
+              <button id="sendPanelQuickBtn" class="btn btn-success">📤 Send Panel to Channel</button>
+            </div>
           </div>
 
           <div class="card">
-            <div class="card-h">Update Existing Script</div>
-            <form id="updateScriptForm">
-              <div class="field"><label>Select Existing Script</label><select id="uSelect"></select></div>
-              <div class="field"><label>Name</label><input type="text" id="uName" required /></div>
-              <div class="field"><label>Version</label><input type="text" id="uVersion" required /></div>
-              <div class="field">
-                <label>Protection Level</label>
-                <select id="uLevel">
-                  <option value="Standard VM">Standard VM</option>
-                  <option value="Heavy Multi-Layer VM">Heavy Multi-Layer VM</option>
-                  <option value="Maximum Polymorphic VM">Maximum Polymorphic VM</option>
-                </select>
-              </div>
-              <div class="field"><label>Updated Lua Source</label><textarea id="uSource" required></textarea></div>
-              <div class="chk"><input type="checkbox" id="uKeyless" /><label for="uKeyless" style="margin:0;">Keyless</label></div>
-              <div class="chk"><input type="checkbox" id="uHwid" /><label for="uHwid" style="margin:0;">HWID Lock (First Device)</label></div>
-              <button type="submit" class="btn btn-primary">Update Script</button>
-            </form>
+            <div class="card-title">📋 Recent Activity Logs</div>
+            <div style="max-height:220px;overflow:auto;">
+              <table>
+                <thead>
+                  <tr><th>Action</th><th>Details</th><th>Time</th></tr>
+                </thead>
+                <tbody id="auditLogsBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="tab-plans" class="tab-pane">
+        <div class="grid-3">
+          <div class="card">
+            <div class="stat-label">Free</div>
+            <div class="stat-value">1 Script</div>
+            <div class="stat-label">Starter plan</div>
+          </div>
+          <div class="card">
+            <div class="stat-label">Pro (1$)</div>
+            <div class="stat-value">5 Scripts</div>
+            <div class="stat-label">Activated via API key</div>
+          </div>
+          <div class="card">
+            <div class="stat-label">Premium (2$)</div>
+            <div class="stat-value">Unlimited Scripts</div>
+            <div class="stat-label">Activated via API key</div>
           </div>
         </div>
 
         <div class="card">
-          <div class="card-h">Saved Scripts</div>
-          <div id="scriptsBox"></div>
+          <div class="card-title">🔑 Activate Plan via API Key</div>
+          <div class="field-group">
+            <label for="userApiKeyInput">Your API Key</label>
+            <input id="userApiKeyInput" type="text" placeholder="ARX-API-XXXX-XXXX-XXXX" />
+          </div>
+          <div class="field-group">
+            <label for="apiUserDiscordNameInput">Discord Username / ID (optional)</label>
+            <input id="apiUserDiscordNameInput" type="text" placeholder="e.g. arx / ID" />
+          </div>
+          <div>
+            <button id="activateUserApiKeyBtn" class="btn btn-primary">Activate Plan</button>
+          </div>
+        </div>
+
+        <div id="adminApiKeySection" class="card" style="display:none;">
+          <div class="card-title">👑 Admin API Key Generator</div>
+          <div class="grid-2">
+            <div class="field-group">
+              <label for="adminApiPlanSelect">Select Plan</label>
+              <select id="adminApiPlanSelect">
+                <option value="free">Free (1 Script)</option>
+                <option value="premium_1" selected>Pro (1$) (5 Scripts)</option>
+                <option value="premium_2">Premium (2$) (Unlimited Scripts)</option>
+              </select>
+            </div>
+            <div class="field-group">
+              <label for="adminApiLabelInput">Label / Note</label>
+              <input id="adminApiLabelInput" type="text" placeholder="e.g. Customer 1" />
+            </div>
+          </div>
+          <div>
+            <button id="createAdminApiKeyBtn" class="btn btn-success">➕ Generate New API Key</button>
+          </div>
+          <div style="overflow:auto;">
+            <table>
+              <thead>
+                <tr>
+                  <th>API Key</th>
+                  <th>Plan</th>
+                  <th>Label</th>
+                  <th>Redeemed By</th>
+                  <th>Status</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody id="adminApiKeysBody"></tbody>
+            </table>
+          </div>
         </div>
       </section>
 
-      <!-- KEYS -->
-      <section id="sec-keys" class="hidden">
+      <section id="tab-scripts" class="tab-pane">
         <div class="card">
-          <div class="card-h">Create Key</div>
-          <form id="createKeyForm" class="grid-3">
-            <div class="field"><label>Script</label><select id="kScript"></select></div>
-            <div class="field"><label>Discord User ID</label><input type="text" id="kOwnerId" placeholder="Discord ID" required /></div>
-            <div class="field"><label>Days (0 = Lifetime)</label><input type="number" id="kDays" value="30" min="0" /></div>
-            <div class="field"><button type="submit" class="btn btn-primary">Generate Key</button></div>
-          </form>
+          <div class="card-title">📜 Add New Protected Script</div>
+          <div class="grid-2">
+            <div class="field-group">
+              <label for="scriptNameInput">Script Name</label>
+              <input id="scriptNameInput" type="text" placeholder="e.g. ARX HUB" />
+            </div>
+            <div class="field-group">
+              <label for="scriptModeSelect">Source Type</label>
+              <select id="scriptModeSelect">
+                <option value="code">Lua Code</option>
+                <option value="url">Raw URL</option>
+                <option value="file">Upload File (.lua / .txt)</option>
+              </select>
+            </div>
+          </div>
+          <div id="scriptFileRow" class="field-group" style="display:none;">
+            <label for="scriptFileInput">Select File</label>
+            <input id="scriptFileInput" type="file" accept=".lua,.txt,.js,.json,text/*" />
+          </div>
+          <div class="field-group">
+            <label for="scriptUrlInput">Raw URL (if URL selected)</label>
+            <input id="scriptUrlInput" type="text" placeholder="https://..." />
+          </div>
+          <div class="field-group">
+            <label for="scriptCodeInput">Lua Script Source / File Content</label>
+            <textarea id="scriptCodeInput" placeholder="-- Paste your Lua script here or upload a file"></textarea>
+          </div>
+          <div class="grid-2" style="align-items:center;">
+            <div class="field-group">
+              <label for="scriptObfuscationToggle" style="display:flex;align-items:center;gap:8px;cursor:pointer;color:var(--text);">
+                <input id="scriptObfuscationToggle" type="checkbox" checked style="width:16px;height:16px;accent-color:var(--primary);" />
+                <span>Enable Obfuscation (VM & Anti-Hook Protection)</span>
+              </label>
+            </div>
+            <div class="field-group" id="scriptObfPresetRow">
+              <label for="scriptObfPresetSelect">Obfuscation Level</label>
+              <select id="scriptObfPresetSelect">
+                <option value="Light">Light (Fast)</option>
+                <option value="Strong" selected>Strong (Recommended)</option>
+                <option value="Maximum">Maximum (Heavy VM)</option>
+              </select>
+            </div>
+          </div>
+          <div>
+            <button id="createScriptBtn" class="btn btn-primary">Create Script</button>
+          </div>
         </div>
+
         <div class="card">
-          <div class="card-h">Keys & HWID Status</div>
-          <div id="keysBox"></div>
+          <div class="card-title">Existing Scripts</div>
+          <div id="editScriptModalBox" style="display:none;padding:12px;border:1px solid rgba(99,102,241,0.4);border-radius:12px;background:rgba(22,32,51,0.85);flex-direction:column;gap:10px;">
+            <div style="font-size:13px;font-weight:700;">✏️ Update Script</div>
+            <input id="editScriptIdInput" type="hidden" />
+            <div class="grid-2">
+              <div class="field-group">
+                <label for="editScriptNameInput">Script Name</label>
+                <input id="editScriptNameInput" type="text" />
+              </div>
+              <div class="field-group">
+                <label for="editScriptModeSelect">Source Type</label>
+                <select id="editScriptModeSelect">
+                  <option value="code">Lua Code</option>
+                  <option value="url">Raw URL</option>
+                  <option value="file">File (.lua / .txt)</option>
+                </select>
+              </div>
+            </div>
+            <div class="field-group">
+              <label for="editScriptFileInput">Load from File (.lua / .txt)</label>
+              <input id="editScriptFileInput" type="file" accept=".lua,.txt,.js,.json,text/*" />
+            </div>
+            <div class="field-group">
+              <label for="editScriptUrlInput">Raw URL</label>
+              <input id="editScriptUrlInput" type="text" placeholder="https://..." />
+            </div>
+            <div class="field-group">
+              <label for="editScriptCodeInput">Lua Script Source</label>
+              <textarea id="editScriptCodeInput"></textarea>
+            </div>
+            <div class="grid-2" style="align-items:center;">
+              <div class="field-group">
+                <label for="editScriptObfToggle" style="display:flex;align-items:center;gap:8px;cursor:pointer;color:var(--text);">
+                  <input id="editScriptObfToggle" type="checkbox" checked style="width:16px;height:16px;accent-color:var(--primary);" />
+                  <span>Obfuscation Enabled</span>
+                </label>
+              </div>
+              <div class="field-group" id="editScriptObfPresetRow">
+                <label for="editScriptObfPresetSelect">Obfuscation Level</label>
+                <select id="editScriptObfPresetSelect">
+                  <option value="Light">Light (Fast)</option>
+                  <option value="Strong" selected>Strong (Recommended)</option>
+                  <option value="Maximum">Maximum (Heavy VM)</option>
+                </select>
+              </div>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button id="saveUpdatedScriptBtn" type="button" class="btn btn-success btn-sm">💾 Save Update</button>
+              <button id="cancelEditScriptBtn" type="button" class="btn btn-ghost btn-sm">Cancel</button>
+            </div>
+          </div>
+          <div style="overflow:auto;">
+            <table>
+              <thead>
+                <tr><th>Name</th><th>Type</th><th>Obfuscation</th><th>Actions</th></tr>
+              </thead>
+              <tbody id="scriptsTableBody"></tbody>
+            </table>
+          </div>
         </div>
       </section>
 
-      <!-- DISCORD PANEL -->
-      <section id="sec-panel" class="hidden">
+      <section id="tab-obfuscation" class="tab-pane">
+        <div class="card">
+          <div class="card-title">🛡️ Lua Script Obfuscator</div>
+          <div class="stat-label">Protect any Lua script with multi-layer bytecode encryption, variable randomization, and anti-loadstring hook guards.</div>
+          <div class="grid-2">
+            <div class="field-group">
+              <label for="obfPresetSelect">Protection Preset</label>
+              <select id="obfPresetSelect">
+                <option value="Light">Light (Fast Execution)</option>
+                <option value="Strong" selected>Strong (VM + Rolling XOR + Anti-Hook)</option>
+                <option value="Maximum">Maximum (Polymorphic VM + Heavy Layers)</option>
+              </select>
+            </div>
+            <div class="field-group">
+              <label for="obfFileInput">Upload Lua File (.lua / .txt)</label>
+              <input id="obfFileInput" type="file" accept=".lua,.txt,text/*" />
+            </div>
+          </div>
+          <div class="field-group">
+            <label for="obfSourceInput">Raw Lua Source Code</label>
+            <textarea id="obfSourceInput" style="min-height:150px;" placeholder="print('Hello from ARX AUTH!')"></textarea>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button id="runObfuscateBtn" type="button" class="btn btn-primary">⚡ Obfuscate Script</button>
+            <button id="copyObfuscatedBtn" type="button" class="btn btn-success">📋 Copy Result</button>
+            <button id="downloadObfuscatedBtn" type="button" class="btn btn-ghost">⬇️ Download .lua</button>
+          </div>
+          <div class="field-group">
+            <label for="obfOutputCode">Obfuscated Output <span id="obfEngineBadge" style="color:#6ee7b7;"></span></label>
+            <textarea id="obfOutputCode" readonly style="min-height:160px;font-family:monospace;" placeholder="Obfuscated Lua output will appear here..."></textarea>
+          </div>
+        </div>
+      </section>
+
+      <section id="tab-keys" class="tab-pane">
+        <div class="card">
+          <div class="card-title">🔑 Generate New License Key</div>
+          <div class="grid-2">
+            <div class="field-group">
+              <label for="keyCustomCodeInput">Custom Key (leave empty to auto-generate)</label>
+              <input id="keyCustomCodeInput" type="text" placeholder="ARX-XXXX-XXXX-XXXX" />
+            </div>
+            <div class="field-group">
+              <label for="keyScriptSelect">Assigned Script</label>
+              <select id="keyScriptSelect"></select>
+            </div>
+          </div>
+          <div>
+            <button id="createLicenseKeyBtn" class="btn btn-success">Generate Key</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">License Keys</div>
+          <div style="overflow:auto;">
+            <table>
+              <thead>
+                <tr><th>Key</th><th>Script</th><th>Claimed By</th><th>Action</th></tr>
+              </thead>
+              <tbody id="keysTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section id="tab-design" class="tab-pane">
         <div class="grid-2">
           <div class="card">
-            <div class="card-h">Panel Design & Buttons</div>
-            <form id="panelForm">
-              <div class="field"><label>Title</label><input type="text" id="pTitle" /></div>
-              <div class="field"><label>Description</label><textarea id="pDesc" style="min-height:70px;"></textarea></div>
-              <div class="field"><label>Image URL</label><input type="text" id="pImg" /></div>
-              <div class="field"><label>Footer</label><input type="text" id="pFooter" /></div>
-              <div class="field"><label>Get Key Button</label><input type="text" id="bGetKeyLbl" /><div class="chk" style="margin-top:4px;"><input type="checkbox" id="bGetKeyEn" /><label for="bGetKeyEn" style="margin:0;">Enabled</label></div></div>
-              <div class="field"><label>Redeem Key Button</label><input type="text" id="bRedeemLbl" /><div class="chk" style="margin-top:4px;"><input type="checkbox" id="bRedeemEn" /><label for="bRedeemEn" style="margin:0;">Enabled</label></div></div>
-              <div class="field"><label>Reset HWID Button</label><input type="text" id="bResetLbl" /><div class="chk" style="margin-top:4px;"><input type="checkbox" id="bResetEn" /><label for="bResetEn" style="margin:0;">Enabled</label></div></div>
-              <div class="field"><label>Get Script Button</label><input type="text" id="bScriptLbl" /><div class="chk" style="margin-top:4px;"><input type="checkbox" id="bScriptEn" /><label for="bScriptEn" style="margin:0;">Enabled</label></div></div>
-              <div class="field"><label>My ID Button</label><input type="text" id="bIdLbl" /><div class="chk" style="margin-top:4px;"><input type="checkbox" id="bIdEn" /><label for="bIdEn" style="margin:0;">Enabled</label></div></div>
-              <button type="submit" class="btn btn-primary">Save Panel</button>
-            </form>
+            <div class="card-title">🎨 Panel Design & Button Order</div>
+            <div class="field-group">
+              <label for="designTitleInput">Embed Title</label>
+              <input id="designTitleInput" type="text" />
+            </div>
+            <div class="field-group">
+              <label for="designDescInput">Description</label>
+              <textarea id="designDescInput"></textarea>
+            </div>
+            <div class="field-group">
+              <label for="designFooterInput">Footer Text</label>
+              <input id="designFooterInput" type="text" />
+            </div>
+            <div id="designButtonsEditor" style="display:flex;flex-direction:column;gap:8px;"></div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button id="savePanelDesignBtn" class="btn btn-primary">Save Design</button>
+              <button id="sendDesignedPanelBtn" class="btn btn-success">📤 Send Panel</button>
+            </div>
           </div>
+
           <div class="card">
-            <div class="card-h">Send Panel to Channel</div>
-            <form id="sendPanelForm">
-              <div class="field"><label>Channel ID</label><input type="text" id="spChannel" placeholder="Discord Channel ID" required /></div>
-              <div class="field"><label>Script</label><select id="spScript"></select></div>
-              <button type="submit" class="btn btn-primary">Send Panel</button>
-            </form>
+            <div class="card-title">👁️ Live Preview</div>
+            <div id="panelLivePreview" class="preview-box"></div>
           </div>
         </div>
       </section>
 
-      <!-- PLANS & PROFILE -->
-      <section id="sec-plans" class="hidden">
-        <div class="card">
-          <div class="card-h">Profile</div>
-          <div id="profileBox"></div>
-        </div>
-        <div class="card">
-          <div class="card-h">Plans</div>
-          <div class="grid-3" id="plansBox"></div>
-        </div>
-        <div class="card hidden" id="adminPlanBox">
-          <div class="card-h">Plan Manager (?admin=1)</div>
-          <form id="newPlanForm" class="grid-2">
-            <div class="field"><label>Plan Name</label><input type="text" id="plName" required /></div>
-            <div class="field"><label>Price</label><input type="text" id="plPrice" value="19.99" required /></div>
-            <div class="field"><label>Billing</label><input type="text" id="plBilling" value="Monthly" required /></div>
-            <div class="field"><label>Max Scripts</label><input type="number" id="plScripts" value="20" min="1" /></div>
-            <div class="field"><label>Max Keys</label><input type="number" id="plKeys" value="500" min="1" /></div>
-            <div class="field"><label>Description</label><input type="text" id="plDesc" value="Custom plan" /></div>
-            <div class="field"><button type="submit" class="btn btn-primary">Create Plan</button></div>
-          </form>
-          <form id="assignPlanForm" class="grid-2" style="margin-top:12px;">
-            <div class="field"><label>Discord User ID</label><input type="text" id="asUid" required /></div>
-            <div class="field"><label>Plan</label><select id="asPlan"></select></div>
-            <div class="field"><button type="submit" class="btn btn-primary">Assign Plan</button></div>
-          </form>
-        </div>
-      </section>
+      <section id="tab-access" class="tab-pane">
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-title">🛡️ Add to Whitelist</div>
+            <div class="field-group">
+              <label for="wlDiscordIdInput">Discord User ID</label>
+              <input id="wlDiscordIdInput" type="text" placeholder="123456789012345678" />
+            </div>
+            <div class="field-group">
+              <label for="wlScriptSelect">Select Script</label>
+              <select id="wlScriptSelect"></select>
+            </div>
+            <div>
+              <button id="addWhitelistBtn" class="btn btn-success">Add to Whitelist</button>
+            </div>
+            <div style="overflow:auto;">
+              <table>
+                <thead><tr><th>Discord ID</th><th>Script</th><th>Action</th></tr></thead>
+                <tbody id="whitelistTableBody"></tbody>
+              </table>
+            </div>
+          </div>
 
-      <!-- ID CONTROL -->
-      <section id="sec-idcontrol" class="hidden">
-        <div class="card">
-          <div class="card-h">Authorized Discord IDs</div>
-          <form id="addIdForm" class="row-actions" style="margin-bottom:12px;">
-            <input type="text" id="newIdInput" placeholder="Discord User ID" style="max-width:280px;" required />
-            <button type="submit" class="btn btn-primary">Add ID</button>
-          </form>
-          <div id="idsBox"></div>
+          <div class="card">
+            <div class="card-title">⛔ Add to Blacklist</div>
+            <div class="field-group">
+              <label for="blDiscordIdInput">Discord User ID</label>
+              <input id="blDiscordIdInput" type="text" placeholder="123456789012345678" />
+            </div>
+            <div>
+              <button id="addBlacklistBtn" class="btn btn-danger">Add to Blacklist</button>
+            </div>
+            <div style="overflow:auto;">
+              <table>
+                <thead><tr><th>Discord ID</th><th>Action</th></tr></thead>
+                <tbody id="blacklistTableBody"></tbody>
+              </table>
+            </div>
+          </div>
         </div>
       </section>
     </main>
   </div>
 
-  <div class="toast" id="toast"></div>
+  <div id="toastEl" class="toast"></div>
 
   <script>
-    (function () {
-      const APP = ${initialPayload};
+    const CLIENT_GUILD_STORAGE_KEY = "arx_auth_active_guild_id";
+    const urlParams = new URLSearchParams(window.location.search);
+    const isAdminQuery = urlParams.get("admin") === "1";
 
-      const toast = (msg) => {
-        const el = document.getElementById("toast");
-        el.textContent = msg;
-        el.style.display = "block";
-        clearTimeout(window.__t);
-        window.__t = setTimeout(() => { el.style.display = "none"; }, 3000);
-      };
+    const clientState = {
+      deviceGuildId: localStorage.getItem(CLIENT_GUILD_STORAGE_KEY) || "",
+      snapshot: null,
+      draftDesign: null
+    };
 
-      const reqApi = async (url, method = "GET", body = null) => {
-        const opts = { method, headers: { "Content-Type": "application/json" } };
-        if (body !== null) opts.body = JSON.stringify(body);
-        const r = await fetch(url, opts);
-        const d = await r.json();
-        if (!r.ok || d.ok === false) throw new Error(d.error || "Error");
-        return d;
-      };
+    const escapeHtmlClient = (str) => {
+      return String(str || "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    };
 
-      const setTab = (tab) => {
-        document.querySelectorAll("#sidebarMenu .menu-btn").forEach((b) => {
-          b.classList.toggle("active", b.dataset.tab === tab);
-        });
-        ["overview", "scripts", "keys", "panel", "plans", "idcontrol"].forEach((k) => {
-          const sec = document.getElementById("sec-" + k);
-          if (sec) sec.classList.toggle("hidden", k !== tab);
-        });
-      };
+    const showToast = (msg) => {
+      const el = document.getElementById("toastEl");
+      if (!el) return;
+      el.textContent = msg;
+      el.classList.add("show");
+      setTimeout(() => el.classList.remove("show"), 2600);
+    };
 
-      document.getElementById("sidebarMenu").addEventListener("click", (e) => {
-        const btn = e.target.closest(".menu-btn");
-        if (btn && btn.dataset.tab) setTab(btn.dataset.tab);
+    const apiRequest = async (endpoint, method = "GET", payload = null) => {
+      const headers = { "Content-Type": "application/json" };
+      if (clientState.deviceGuildId) {
+        headers["x-guild-id"] = clientState.deviceGuildId;
+      }
+      const opts = { method, headers };
+      if (payload !== null) {
+        opts.body = JSON.stringify(payload);
+      }
+      const res = await fetch(endpoint, opts);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || "Request failed (" + res.status + ")");
+      }
+      return data;
+    };
+
+    const styleLabelMap = {
+      1: "Primary (Blue)",
+      2: "Secondary (Gray)",
+      3: "Success (Green)",
+      4: "Danger (Red)"
+    };
+
+    const renderDesignEditor = () => {
+      const editorEl = document.getElementById("designButtonsEditor");
+      const previewEl = document.getElementById("panelLivePreview");
+      if (!editorEl || !previewEl || !clientState.draftDesign) return;
+
+      const d = clientState.draftDesign;
+      document.getElementById("designTitleInput").value = d.title || "";
+      document.getElementById("designDescInput").value = d.description || "";
+      document.getElementById("designFooterInput").value = d.footerText || "";
+
+      editorEl.innerHTML = "";
+      (d.buttons || []).forEach((btn, idx) => {
+        const row = document.createElement("div");
+        row.className = "design-btn-row";
+        row.innerHTML =
+          "<span style='font-size:12px;color:#94a3b8;min-width:22px;'>#" +
+          (idx + 1) +
+          "</span>" +
+          "<input type='text' data-btn-idx='" +
+          idx +
+          "' data-field='emoji' value='" +
+          escapeHtmlClient(btn.emoji || "") +
+          "' placeholder='Emoji' style='width:62px;text-align:center;' />" +
+          "<input type='text' data-btn-idx='" +
+          idx +
+          "' data-field='label' value='" +
+          escapeHtmlClient(btn.label) +
+          "' placeholder='Button label' style='flex:1;min-width:120px;' />" +
+          "<select data-btn-idx='" +
+          idx +
+          "' data-field='style' style='width:155px;'>" +
+          "<option value='1' " +
+          (btn.style === 1 ? "selected" : "") +
+          ">" +
+          styleLabelMap[1] +
+          "</option>" +
+          "<option value='2' " +
+          (btn.style === 2 ? "selected" : "") +
+          ">" +
+          styleLabelMap[2] +
+          "</option>" +
+          "<option value='3' " +
+          (btn.style === 3 ? "selected" : "") +
+          ">" +
+          styleLabelMap[3] +
+          "</option>" +
+          "<option value='4' " +
+          (btn.style === 4 ? "selected" : "") +
+          ">" +
+          styleLabelMap[4] +
+          "</option>" +
+          "</select>" +
+          "<button type='button' class='btn btn-ghost btn-sm' data-move-up='" +
+          idx +
+          "' " +
+          (idx === 0 ? "disabled" : "") +
+          ">▲</button>" +
+          "<button type='button' class='btn btn-ghost btn-sm' data-move-down='" +
+          idx +
+          "' " +
+          (idx === d.buttons.length - 1 ? "disabled" : "") +
+          ">▼</button>";
+        editorEl.appendChild(row);
       });
 
-      const fillScriptSelects = () => {
-        const list = [
-          document.getElementById("uSelect"),
-          document.getElementById("kScript"),
-          document.getElementById("spScript")
-        ];
-        list.forEach((sel) => {
-          if (!sel) return;
-          const prev = sel.value;
-          sel.innerHTML = "";
-          if (!APP.scripts.length) {
-            const o = document.createElement("option");
-            o.value = "";
-            o.textContent = "No scripts";
-            sel.appendChild(o);
-            return;
+      editorEl.querySelectorAll("input, select").forEach((el) => {
+        el.addEventListener("input", () => {
+          const i = Number(el.getAttribute("data-btn-idx"));
+          const f = el.getAttribute("data-field");
+          if (clientState.draftDesign.buttons[i]) {
+            clientState.draftDesign.buttons[i][f] = f === "style" ? Number(el.value) : el.value;
+            renderLivePreview();
           }
-          APP.scripts.forEach((s) => {
-            const o = document.createElement("option");
-            o.value = s.id;
-            o.textContent = s.name + " (v" + s.version + ")";
-            sel.appendChild(o);
-          });
-          if (prev && APP.scripts.some((s) => s.id === prev)) sel.value = prev;
         });
-        syncUpdateForm();
+      });
+
+      editorEl.querySelectorAll("[data-move-up]").forEach((el) => {
+        el.addEventListener("click", () => {
+          const i = Number(el.getAttribute("data-move-up"));
+          if (i > 0) {
+            const arr = clientState.draftDesign.buttons;
+            const tmp = arr[i - 1];
+            arr[i - 1] = arr[i];
+            arr[i] = tmp;
+            renderDesignEditor();
+          }
+        });
+      });
+
+      editorEl.querySelectorAll("[data-move-down]").forEach((el) => {
+        el.addEventListener("click", () => {
+          const i = Number(el.getAttribute("data-move-down"));
+          const arr = clientState.draftDesign.buttons;
+          if (i < arr.length - 1) {
+            const tmp = arr[i + 1];
+            arr[i + 1] = arr[i];
+            arr[i] = tmp;
+            renderDesignEditor();
+          }
+        });
+      });
+
+      renderLivePreview();
+    };
+
+    const renderLivePreview = () => {
+      const previewEl = document.getElementById("panelLivePreview");
+      if (!previewEl || !clientState.draftDesign) return;
+      const d = clientState.draftDesign;
+      const styleColorMap = {
+        1: "#5865f2",
+        2: "#4e5058",
+        3: "#248046",
+        4: "#da373c"
       };
+      const btnsHtml = (d.buttons || [])
+        .map((b) => {
+          const stNum = Number(b.style || 1);
+          const bgVal = styleColorMap[stNum] || styleColorMap[1];
+          return (
+            "<span class='preview-btn-item' style='background:" +
+            bgVal +
+            ";'>" +
+            escapeHtmlClient(b.emoji || "") +
+            " " +
+            escapeHtmlClient(b.label) +
+            "</span>"
+          );
+        })
+        .join("");
 
-      const syncUpdateForm = () => {
-        const sel = document.getElementById("uSelect");
-        const s = APP.scripts.find((x) => x.id === sel.value);
-        if (!s) return;
-        document.getElementById("uName").value = s.name || "";
-        document.getElementById("uVersion").value = s.version || "1.0.0";
-        document.getElementById("uLevel").value = s.obfuscationLevel || "Heavy Multi-Layer VM";
-        document.getElementById("uSource").value = s.sourceCode || "";
-        document.getElementById("uKeyless").checked = Boolean(s.keyless);
-        document.getElementById("uHwid").checked = s.hwidLock !== false;
-      };
+      previewEl.innerHTML =
+        "<div style='font-weight:700;font-size:15px;'>" +
+        escapeHtmlClient(d.title) +
+        "</div>" +
+        "<div style='font-size:13px;color:#cbd5e1;'>" +
+        escapeHtmlClient(d.description) +
+        "</div>" +
+        "<div class='preview-btns'>" +
+        btnsHtml +
+        "</div>" +
+        "<div style='font-size:11px;color:#94a3b8;'>" +
+        escapeHtmlClient(d.footerText) +
+        "</div>";
+    };
 
-      document.getElementById("uSelect").addEventListener("change", syncUpdateForm);
+    const applySnapshotToUi = (snap) => {
+      const prevOwnerId =
+        clientState.snapshot &&
+        clientState.snapshot.discordAccount &&
+        clientState.snapshot.discordAccount.user
+          ? clientState.snapshot.discordAccount.user.userId
+          : "";
+      const nextOwnerId =
+        snap && snap.discordAccount && snap.discordAccount.user
+          ? snap.discordAccount.user.userId
+          : "";
 
-      const render = () => {
-        const u = APP.sessionUser;
-        const isLogged = u && u.discordId !== "GUEST_ID";
-        document.getElementById("loginBtn").classList.toggle("hidden", isLogged);
-        document.getElementById("logoutBtn").classList.toggle("hidden", !isLogged);
+      clientState.snapshot = snap;
+      const guild = snap.guild || {};
+      const plan = snap.plan || {};
 
-        document.getElementById("sidebarAvatar").src = u.avatarUrl;
-        document.getElementById("sidebarName").textContent = u.globalName;
-        document.getElementById("sidebarId").textContent = "ID: " + u.discordId;
+      if (guild.guildId) {
+        clientState.deviceGuildId = guild.guildId;
+        localStorage.setItem(CLIENT_GUILD_STORAGE_KEY, guild.guildId);
+      } else if (prevOwnerId !== nextOwnerId) {
+        clientState.deviceGuildId = "";
+        localStorage.removeItem(CLIENT_GUILD_STORAGE_KEY);
+      }
 
-        const plan = APP.plans.find((p) => p.id === u.planId) || APP.plans[0];
-        document.getElementById("sidebarPlan").textContent = plan ? plan.name : "Starter";
-        document.getElementById("stPlan").textContent = plan ? plan.name : "Starter";
+      const botPill = document.getElementById("botStatusPill");
+      if (botPill) {
+        botPill.className = "pill pill-ok";
+        botPill.textContent = "● Bot: Online";
+      }
 
-        if (isLogged && !document.getElementById("kOwnerId").value) {
-          document.getElementById("kOwnerId").value = u.discordId;
+      if (document.getElementById("headerGuildName")) {
+        const gText =
+          guild.guildName &&
+          !/^Discord Sunucusu/i.test(guild.guildName) &&
+          !/^Sunucu\\s*#/i.test(guild.guildName) &&
+          !/^Sunucu$/i.test(guild.guildName)
+            ? guild.guildName
+            : guild.guildId
+              ? "Server (" + String(guild.guildId).slice(-4) + ")"
+              : "No Server Linked";
+        document.getElementById("headerGuildName").textContent = gText;
+      }
+      if (document.getElementById("headerPlanName")) {
+        document.getElementById("headerPlanName").textContent = plan.name || "Free";
+      }
+
+      const accInfo = snap.discordAccount || {};
+      const loginBanner = document.getElementById("loginRequiredBanner");
+      if (loginBanner) {
+        loginBanner.style.display = accInfo.connected && accInfo.user ? "none" : "flex";
+      }
+      const cornerBtn = document.getElementById("cornerProfileBtn");
+      const connBox = document.getElementById("accountPopoverConnected");
+      const guestBox = document.getElementById("accountPopoverGuest");
+      const loginLink = document.getElementById("discordLoginContinueBtn");
+      if (loginLink) {
+        loginLink.href = "/auth/discord";
+      }
+
+      if (accInfo.connected && accInfo.user) {
+        if (cornerBtn) {
+          if (accInfo.user.avatarUrl) {
+            cornerBtn.innerHTML = "<img src='" + escapeHtmlClient(accInfo.user.avatarUrl) + "' alt='Avatar' />";
+          } else {
+            const ch = (accInfo.user.displayName || accInfo.user.username || "D")
+              .charAt(0)
+              .toUpperCase();
+            cornerBtn.textContent = ch;
+          }
         }
+        if (connBox) connBox.style.display = "block";
+        if (guestBox) guestBox.style.display = "none";
+        const displayAcctName =
+          accInfo.user.displayName ||
+          accInfo.user.username ||
+          accInfo.user.userId ||
+          "Discord User";
+        if (document.getElementById("popoverUserName")) {
+          document.getElementById("popoverUserName").textContent = displayAcctName;
+        }
+        if (document.getElementById("popoverUserId")) {
+          document.getElementById("popoverUserId").textContent =
+            "ID: " +
+            accInfo.user.userId +
+            (accInfo.user.username ? " (@" + accInfo.user.username + ")" : "");
+        }
+        const avImg = document.getElementById("popoverUserAvatar");
+        if (avImg) {
+          if (accInfo.user.avatarUrl) {
+            avImg.src = accInfo.user.avatarUrl;
+            avImg.style.display = "block";
+          } else {
+            avImg.style.display = "none";
+          }
+        }
+      } else {
+        if (cornerBtn) cornerBtn.innerHTML = "👤";
+        if (connBox) connBox.style.display = "none";
+        if (guestBox) guestBox.style.display = "block";
+      }
 
-        document.getElementById("stScripts").textContent = String(APP.scripts.length);
-        document.getElementById("stKeys").textContent = String(APP.keys.length);
-        document.getElementById("stHwid").textContent = String(APP.keys.filter((k) => Boolean(k.hwid)).length);
+      const guildInp = document.getElementById("guildIdInput");
+      if (guildInp && document.activeElement !== guildInp) {
+        guildInp.value = guild.guildId || "";
+      }
+      const chInp = document.getElementById("panelChannelInput");
+      if (chInp && document.activeElement !== chInp) {
+        chInp.value = guild.panelChannelId || "";
+      }
 
-        fillScriptSelects();
+      const scripts = snap.scripts || [];
+      const keys = snap.keys || [];
+      const wl = snap.whitelist || [];
+      const bl = snap.blacklist || [];
 
-        document.getElementById("logsBox").innerHTML = APP.auditLogs.length
-          ? APP.auditLogs
-              .slice(0, 10)
-              .map(
-                (l) =>
-                  '<div class="item"><div><strong>' +
-                  l.action +
-                  '</strong><div class="meta">' +
-                  l.actorId +
-                  " • " +
-                  l.details +
-                  '</div></div><div class="meta">' +
-                  new Date(l.timestamp).toLocaleString() +
-                  "</div></div>"
-              )
-              .join("")
-          : '<div class="meta">No logs yet.</div>';
+      document.getElementById("statScriptsCount").textContent = String(scripts.length);
+      document.getElementById("statKeysCount").textContent = String(keys.length);
+      document.getElementById("statWlCount").textContent = String(wl.length);
+      document.getElementById("statBlCount").textContent = String(bl.length);
 
-        document.getElementById("scriptsBox").innerHTML = APP.scripts.length
-          ? APP.scripts
+      const scriptOptionsHtml =
+        scripts.length > 0
+          ? scripts
               .map(
                 (s) =>
-                  '<div class="item"><div style="flex:1;"><strong>' +
-                  s.name +
-                  " (v" +
-                  s.version +
-                  ')</strong><div class="meta">' +
-                  s.obfuscationLevel +
-                  " • HWID: " +
-                  (s.hwidLock !== false ? "Locked" : "Off") +
-                  '</div><div class="snippet">loadstring(game:HttpGet("' +
-                  APP.baseUrl +
-                  "/loader/" +
-                  s.id +
-                  '?key=KEY&uid=' +
-                  u.discordId +
-                  '"))()</div></div><button type="button" class="btn btn-danger" data-del-script="' +
-                  s.id +
-                  '">Delete</button></div>'
+                  "<option value='" +
+                  escapeHtmlClient(s.id) +
+                  "'>" +
+                  escapeHtmlClient(s.name) +
+                  "</option>"
               )
               .join("")
-          : '<div class="meta">No scripts yet.</div>';
+          : "<option value=''>Create a script first</option>";
+      document.getElementById("keyScriptSelect").innerHTML = scriptOptionsHtml;
+      document.getElementById("wlScriptSelect").innerHTML = scriptOptionsHtml;
 
-        document.getElementById("keysBox").innerHTML = APP.keys.length
-          ? APP.keys
-              .map(
-                (k) =>
-                  '<div class="item"><div><strong>' +
-                  k.key +
-                  '</strong><div class="meta">ID: ' +
-                  (k.ownerId || "None") +
-                  " • HWID: " +
-                  (k.hwid || "Unbound (First Device)") +
-                  '</div></div><div class="row-actions"><button type="button" class="btn" data-reset-hwid="' +
-                  k.id +
-                  '">Reset HWID</button><button type="button" class="btn btn-danger" data-del-key="' +
-                  k.id +
-                  '">Delete</button></div></div>'
-              )
-              .join("")
-          : '<div class="meta">No keys yet.</div>';
+      document.getElementById("scriptsTableBody").innerHTML = scripts
+        .map(function (s) {
+          const modeLabel = s.mode === "url" ? "URL" : s.mode === "file" ? "File" : "Code";
+          const obfEnabled = s.obfuscationEnabled !== false;
+          const obfLabel = obfEnabled ? "ON (" + (s.obfuscationPreset || "Strong") + ")" : "OFF";
+          return (
+            "<tr>" +
+            "<td>" +
+            escapeHtmlClient(s.name) +
+            "</td>" +
+            "<td>" +
+            escapeHtmlClient(modeLabel) +
+            "</td>" +
+            "<td><span class='pill " +
+            (obfEnabled ? "pill-ok" : "") +
+            "'>" +
+            escapeHtmlClient(obfLabel) +
+            "</span></td>" +
+            "<td style='display:flex;gap:6px;flex-wrap:wrap;'>" +
+            "<button type='button' class='btn btn-primary btn-sm' data-edit-script='" +
+            escapeHtmlClient(s.id) +
+            "'>Update</button>" +
+            "<button type='button' class='btn btn-danger btn-sm' data-del-script='" +
+            escapeHtmlClient(s.id) +
+            "'>Delete</button>" +
+            "</td>" +
+            "</tr>"
+          );
+        })
+        .join("");
 
-        const pd = APP.panelDesign;
-        document.getElementById("pTitle").value = pd.title || "";
-        document.getElementById("pDesc").value = pd.description || "";
-        document.getElementById("pImg").value = pd.imageUrl || "";
-        document.getElementById("pFooter").value = pd.footerText || "";
-        document.getElementById("bGetKeyLbl").value = pd.buttons.getKey.label;
-        document.getElementById("bGetKeyEn").checked = pd.buttons.getKey.enabled !== false;
-        document.getElementById("bRedeemLbl").value = pd.buttons.redeemKey.label;
-        document.getElementById("bRedeemEn").checked = pd.buttons.redeemKey.enabled !== false;
-        document.getElementById("bResetLbl").value = pd.buttons.resetHwid.label;
-        document.getElementById("bResetEn").checked = pd.buttons.resetHwid.enabled !== false;
-        document.getElementById("bScriptLbl").value = pd.buttons.getScript.label;
-        document.getElementById("bScriptEn").checked = pd.buttons.getScript.enabled !== false;
-        document.getElementById("bIdLbl").value = pd.buttons.checkId.label;
-        document.getElementById("bIdEn").checked = pd.buttons.checkId.enabled !== false;
-
-        document.getElementById("profileBox").innerHTML =
-          '<div style="display:flex;align-items:center;gap:12px;"><img class="avatar" src="' +
-          u.avatarUrl +
-          '" alt="Avatar" /><div><div><strong>' +
-          u.globalName +
-          "</strong> (@" +
-          u.username +
-          ')</div><div class="meta">Discord ID: <code>' +
-          u.discordId +
-          "</code> • Plan: <strong>" +
-          (plan ? plan.name : "Starter") +
-          "</strong> • HWID Resets: " +
-          u.hwidResetsUsed +
-          "</div></div></div>";
-
-        document.getElementById("plansBox").innerHTML = APP.plans
-          .map(
-            (p) =>
-              '<div class="card" style="margin-bottom:0;"><div class="card-h">' +
-              p.name +
-              '</div><div class="stat-num">$' +
-              p.price +
-              '</div><div class="meta">' +
-              p.billing +
-              " • Scripts: " +
-              p.maxScripts +
-              " • Keys: " +
-              p.maxKeys +
-              '</div><div class="meta" style="margin-top:6px;">' +
-              p.description +
-              "</div></div>"
-          )
-          .join("");
-
-        document.getElementById("adminPlanBox").classList.toggle("hidden", !APP.isAdminMode);
-        document.getElementById("asPlan").innerHTML = APP.plans
-          .map((p) => '<option value="' + p.id + '">' + p.name + "</option>")
-          .join("");
-
-        document.getElementById("idsBox").innerHTML = APP.authorizedAdminIds.length
-          ? APP.authorizedAdminIds
-              .map(
-                (id) =>
-                  '<div class="item"><code>' +
-                  id +
-                  '</code><button type="button" class="btn btn-danger" data-del-id="' +
-                  id +
-                  '">Remove</button></div>'
-              )
-              .join("")
-          : '<div class="meta">No authorized IDs.</div>';
-      };
-
-      document.getElementById("scriptsBox").addEventListener("click", async (e) => {
-        const b = e.target.closest("[data-del-script]");
-        if (!b) return;
-        try {
-          const r = await reqApi("/api/scripts/" + encodeURIComponent(b.dataset.delScript), "DELETE");
-          APP.scripts = r.scripts;
-          render();
-          toast("Deleted.");
-        } catch (err) { toast(err.message); }
-      });
-
-      document.getElementById("keysBox").addEventListener("click", async (e) => {
-        const rBtn = e.target.closest("[data-reset-hwid]");
-        const dBtn = e.target.closest("[data-del-key]");
-        try {
-          if (rBtn) {
-            const r = await reqApi("/api/keys/" + encodeURIComponent(rBtn.dataset.resetHwid) + "/reset-hwid", "POST");
-            APP.keys = r.keys;
-            render();
-            toast("HWID reset.");
-          } else if (dBtn) {
-            const r = await reqApi("/api/keys/" + encodeURIComponent(dBtn.dataset.delKey), "DELETE");
-            APP.keys = r.keys;
-            render();
-            toast("Key deleted.");
+      document.querySelectorAll("[data-edit-script]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const targetId = btn.getAttribute("data-edit-script");
+          const foundScript = ((clientState.snapshot && clientState.snapshot.scripts) || []).find(
+            (item) => item.id === targetId
+          );
+          const box = document.getElementById("editScriptModalBox");
+          if (foundScript && box) {
+            document.getElementById("editScriptIdInput").value = foundScript.id;
+            document.getElementById("editScriptNameInput").value = foundScript.name || "";
+            document.getElementById("editScriptModeSelect").value = foundScript.mode || "code";
+            document.getElementById("editScriptUrlInput").value = foundScript.url || "";
+            document.getElementById("editScriptCodeInput").value = foundScript.code || "";
+            const editObfChk = document.getElementById("editScriptObfToggle");
+            const editObfPreset = document.getElementById("editScriptObfPresetSelect");
+            const editObfRow = document.getElementById("editScriptObfPresetRow");
+            if (editObfChk) {
+              editObfChk.checked = foundScript.obfuscationEnabled !== false;
+              if (editObfRow) editObfRow.style.display = editObfChk.checked ? "flex" : "none";
+            }
+            if (editObfPreset) {
+              editObfPreset.value = foundScript.obfuscationPreset || "Strong";
+            }
+            const editFileInp = document.getElementById("editScriptFileInput");
+            if (editFileInp) editFileInp.value = "";
+            box.style.display = "flex";
+            box.scrollIntoView({ behavior: "smooth", block: "nearest" });
           }
-        } catch (err) { toast(err.message); }
+        });
       });
 
-      document.getElementById("idsBox").addEventListener("click", async (e) => {
-        const b = e.target.closest("[data-del-id]");
-        if (!b) return;
-        try {
-          const r = await reqApi("/api/admin-ids/" + encodeURIComponent(b.dataset.delId), "DELETE");
-          APP.authorizedAdminIds = r.authorizedAdminIds;
-          render();
-          toast("ID removed.");
-        } catch (err) { toast(err.message); }
+      document.querySelectorAll("[data-del-script]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          try {
+            await apiRequest(
+              "/api/scripts/" + encodeURIComponent(btn.getAttribute("data-del-script")),
+              "DELETE"
+            );
+            showToast("Script deleted");
+            await refreshDashboardSnapshot();
+          } catch (err) {
+            showToast(err.message);
+          }
+        });
       });
 
-      document.getElementById("createScriptForm").addEventListener("submit", async (e) => {
-        e.preventDefault();
-        try {
-          const r = await reqApi("/api/scripts", "POST", {
-            name: document.getElementById("cName").value.trim(),
-            version: document.getElementById("cVersion").value.trim(),
-            guildId: document.getElementById("cGuildId").value.trim(),
-            obfuscationLevel: document.getElementById("cLevel").value,
-            sourceCode: document.getElementById("cSource").value,
-            keyless: document.getElementById("cKeyless").checked,
-            hwidLock: document.getElementById("cHwid").checked
-          });
-          APP.scripts = r.scripts;
-          APP.auditLogs = r.auditLogs;
-          render();
-          toast("Script created.");
-        } catch (err) { toast(err.message); }
+      document.getElementById("keysTableBody").innerHTML = keys
+        .map(function (k) {
+          const matchedSc = scripts.find((sc) => sc.id === k.scriptId);
+          const scName = matchedSc ? matchedSc.name : k.scriptId || "-";
+          return (
+            "<tr>" +
+            "<td><code>" +
+            escapeHtmlClient(k.code) +
+            "</code></td>" +
+            "<td>" +
+            escapeHtmlClient(scName) +
+            "</td>" +
+            "<td>" +
+            escapeHtmlClient(k.claimedByTag || "Unclaimed") +
+            "</td>" +
+            "<td><button class='btn btn-danger btn-sm' data-del-key='" +
+            escapeHtmlClient(k.id) +
+            "'>Delete</button></td>" +
+            "</tr>"
+          );
+        })
+        .join("");
+
+      document.querySelectorAll("[data-del-key]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          try {
+            await apiRequest(
+              "/api/keys/" + encodeURIComponent(btn.getAttribute("data-del-key")),
+              "DELETE"
+            );
+            showToast("Key deleted");
+            await refreshDashboardSnapshot();
+          } catch (err) {
+            showToast(err.message);
+          }
+        });
       });
 
-      document.getElementById("updateScriptForm").addEventListener("submit", async (e) => {
-        e.preventDefault();
-        const id = document.getElementById("uSelect").value;
-        if (!id) return toast("Select a script.");
-        try {
-          const r = await reqApi("/api/scripts/" + encodeURIComponent(id), "PUT", {
-            name: document.getElementById("uName").value.trim(),
-            version: document.getElementById("uVersion").value.trim(),
-            obfuscationLevel: document.getElementById("uLevel").value,
-            sourceCode: document.getElementById("uSource").value,
-            keyless: document.getElementById("uKeyless").checked,
-            hwidLock: document.getElementById("uHwid").checked
-          });
-          APP.scripts = r.scripts;
-          APP.auditLogs = r.auditLogs;
-          render();
-          toast("Script updated.");
-        } catch (err) { toast(err.message); }
+      document.getElementById("whitelistTableBody").innerHTML = wl
+        .map(function (w) {
+          const matchedScript = scripts.find((sc) => sc.id === w.scriptId);
+          const scriptLabel = matchedScript ? matchedScript.name : w.scriptId || "-";
+          return (
+            "<tr>" +
+            "<td>" +
+            escapeHtmlClient(w.discordId) +
+            "</td>" +
+            "<td>" +
+            escapeHtmlClient(scriptLabel) +
+            "</td>" +
+            "<td><button class='btn btn-danger btn-sm' data-del-wl='" +
+            escapeHtmlClient(w.discordId) +
+            "' data-del-wl-script='" +
+            escapeHtmlClient(w.scriptId || "") +
+            "'>Remove</button></td>" +
+            "</tr>"
+          );
+        })
+        .join("");
+
+      document.querySelectorAll("[data-del-wl]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          try {
+            const uidVal = encodeURIComponent(btn.getAttribute("data-del-wl"));
+            const sidVal = btn.getAttribute("data-del-wl-script") || "";
+            const q = sidVal ? "?scriptId=" + encodeURIComponent(sidVal) : "";
+            await apiRequest("/api/whitelist/" + uidVal + q, "DELETE");
+            showToast("Removed from whitelist");
+            await refreshDashboardSnapshot();
+          } catch (err) {
+            showToast(err.message);
+          }
+        });
       });
 
-      document.getElementById("createKeyForm").addEventListener("submit", async (e) => {
-        e.preventDefault();
-        try {
-          const r = await reqApi("/api/keys", "POST", {
-            scriptId: document.getElementById("kScript").value,
-            ownerId: document.getElementById("kOwnerId").value.trim(),
-            daysValid: Number(document.getElementById("kDays").value || 30)
-          });
-          APP.keys = r.keys;
-          render();
-          toast("Key created.");
-        } catch (err) { toast(err.message); }
+      document.getElementById("blacklistTableBody").innerHTML = bl
+        .map(function (b) {
+          return (
+            "<tr>" +
+            "<td>" +
+            escapeHtmlClient(b.discordId) +
+            "</td>" +
+            "<td><button class='btn btn-danger btn-sm' data-del-bl='" +
+            escapeHtmlClient(b.discordId) +
+            "'>Remove</button></td>" +
+            "</tr>"
+          );
+        })
+        .join("");
+
+      document.querySelectorAll("[data-del-bl]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          try {
+            await apiRequest(
+              "/api/blacklist/" + encodeURIComponent(btn.getAttribute("data-del-bl")),
+              "DELETE"
+            );
+            showToast("Removed from blacklist");
+            await refreshDashboardSnapshot();
+          } catch (err) {
+            showToast(err.message);
+          }
+        });
       });
 
-      document.getElementById("panelForm").addEventListener("submit", async (e) => {
-        e.preventDefault();
-        try {
-          const r = await reqApi("/api/panel-design", "POST", {
-            title: document.getElementById("pTitle").value.trim(),
-            description: document.getElementById("pDesc").value,
-            imageUrl: document.getElementById("pImg").value.trim(),
-            footerText: document.getElementById("pFooter").value.trim(),
-            buttons: {
-              getKey: { label: document.getElementById("bGetKeyLbl").value.trim() || "Get Key", enabled: document.getElementById("bGetKeyEn").checked },
-              redeemKey: { label: document.getElementById("bRedeemLbl").value.trim() || "Redeem Key", enabled: document.getElementById("bRedeemEn").checked },
-              resetHwid: { label: document.getElementById("bResetLbl").value.trim() || "Reset HWID", enabled: document.getElementById("bResetEn").checked },
-              getScript: { label: document.getElementById("bScriptLbl").value.trim() || "Get Script", enabled: document.getElementById("bScriptEn").checked },
-              checkId: { label: document.getElementById("bIdLbl").value.trim() || "My ID", enabled: document.getElementById("bIdEn").checked }
+      document.getElementById("auditLogsBody").innerHTML = (snap.auditLogs || [])
+        .slice(0, 12)
+        .map(function (l) {
+          return (
+            "<tr>" +
+            "<td>" +
+            escapeHtmlClient(l.action) +
+            "</td>" +
+            "<td>" +
+            escapeHtmlClient(l.details) +
+            "</td>" +
+            "<td>" +
+            escapeHtmlClient(l.timestamp ? new Date(l.timestamp).toLocaleTimeString() : "") +
+            "</td>" +
+            "</tr>"
+          );
+        })
+        .join("");
+
+      const adminSection = document.getElementById("adminApiKeySection");
+      if (adminSection) {
+        adminSection.style.display = snap.isAdminView ? "flex" : "none";
+      }
+      if (snap.isAdminView) {
+        document.getElementById("adminApiKeysBody").innerHTML = (snap.apiKeys || [])
+          .map(function (ak) {
+            const whoUsed = ak.usedByUser
+              ? ak.usedByUser.displayName || ak.usedByUser.username || ak.usedByUser.userId || ""
+              : "Unused";
+            return (
+              "<tr>" +
+              "<td><code>" +
+              escapeHtmlClient(ak.code) +
+              "</code></td>" +
+              "<td>" +
+              escapeHtmlClient(ak.planName) +
+              "</td>" +
+              "<td>" +
+              escapeHtmlClient(ak.label || "-") +
+              "</td>" +
+              "<td>" +
+              escapeHtmlClient(whoUsed) +
+              "</td>" +
+              "<td>" +
+              (ak.revoked ? "Revoked" : "Active") +
+              "</td>" +
+              "<td><button class='btn btn-danger btn-sm' data-revoke-api='" +
+              escapeHtmlClient(ak.id) +
+              "'>Delete</button></td>" +
+              "</tr>"
+            );
+          })
+          .join("");
+
+        document.querySelectorAll("[data-revoke-api]").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            try {
+              await apiRequest(
+                "/api/admin/api-keys/" + encodeURIComponent(btn.getAttribute("data-revoke-api")),
+                "DELETE"
+              );
+              showToast("API key deleted");
+              await refreshDashboardSnapshot();
+            } catch (err) {
+              showToast(err.message);
             }
           });
-          APP.panelDesign = r.panelDesign;
-          render();
-          toast("Panel saved.");
-        } catch (err) { toast(err.message); }
+        });
+      }
+
+      const defaultDesignFallback = {
+        title: "ARX AUTH • License & Script Panel",
+        description:
+          "Use the buttons below to redeem your license key, reset your HWID, or retrieve your protected script.",
+        color: 6323199,
+        footerText: "ARX AUTH • Premium Security System",
+        imageUrl: "",
+        buttons: [
+          { id: "btn_redeem_key", label: "Redeem Key", style: 1, emoji: "🔑" },
+          { id: "btn_get_script", label: "Get Script", style: 3, emoji: "📜" },
+          { id: "btn_reset_hwid", label: "Reset HWID", style: 4, emoji: "⚙️" },
+          { id: "btn_stats", label: "My Stats", style: 2, emoji: "📊" }
+        ]
+      };
+
+      const incomingDesign =
+        snap.panelDesign &&
+        typeof snap.panelDesign === "object" &&
+        Array.isArray(snap.panelDesign.buttons) &&
+        snap.panelDesign.buttons.length > 0
+          ? snap.panelDesign
+          : defaultDesignFallback;
+
+      if (
+        prevOwnerId !== nextOwnerId ||
+        !clientState.draftDesign ||
+        !Array.isArray(clientState.draftDesign.buttons) ||
+        clientState.draftDesign.buttons.length === 0
+      ) {
+        clientState.draftDesign = JSON.parse(JSON.stringify(incomingDesign));
+        renderDesignEditor();
+      }
+    };
+
+    const refreshDashboardSnapshot = async () => {
+      try {
+        const queryStr = isAdminQuery ? "?admin=1" : "";
+        const snap = await apiRequest("/api/snapshot" + queryStr, "GET");
+        applySnapshotToUi(snap);
+      } catch (err) {
+        showToast(err.message);
+      }
+    };
+
+    const bindDashboardEvents = () => {
+      document.querySelectorAll(".nav-btn").forEach((btn) => {
+        btn.onclick = () => {
+          document.querySelectorAll(".nav-btn").forEach((b) => b.classList.remove("active"));
+          btn.classList.add("active");
+          const tabName = btn.getAttribute("data-tab");
+          document.querySelectorAll(".tab-pane").forEach((p) => p.classList.remove("active"));
+          const pane = document.getElementById("tab-" + tabName);
+          if (pane) pane.classList.add("active");
+          if (pane && window.innerWidth <= 820) pane.scrollIntoView({ behavior: "smooth" });
+        };
       });
 
-      document.getElementById("sendPanelForm").addEventListener("submit", async (e) => {
-        e.preventDefault();
-        try {
-          await reqApi("/api/panel/send", "POST", {
-            channelId: document.getElementById("spChannel").value.trim(),
-            scriptId: document.getElementById("spScript").value
-          });
-          toast("Panel sent.");
-        } catch (err) { toast(err.message); }
-      });
-
-      document.getElementById("newPlanForm").addEventListener("submit", async (e) => {
-        e.preventDefault();
-        try {
-          const r = await reqApi("/api/plans", "POST", {
-            name: document.getElementById("plName").value.trim(),
-            price: document.getElementById("plPrice").value.trim(),
-            billing: document.getElementById("plBilling").value.trim(),
-            maxScripts: Number(document.getElementById("plScripts").value || 10),
-            maxKeys: Number(document.getElementById("plKeys").value || 250),
-            description: document.getElementById("plDesc").value.trim()
-          });
-          APP.plans = r.plans;
-          render();
-          toast("Plan created.");
-        } catch (err) { toast(err.message); }
-      });
-
-      document.getElementById("assignPlanForm").addEventListener("submit", async (e) => {
-        e.preventDefault();
-        try {
-          const r = await reqApi("/api/plans/assign", "POST", {
-            discordId: document.getElementById("asUid").value.trim(),
-            planId: document.getElementById("asPlan").value
-          });
-          if (APP.sessionUser && APP.sessionUser.discordId === r.discordId) {
-            APP.sessionUser.planId = r.planId;
+      const cornerProfileBtn = document.getElementById("cornerProfileBtn");
+      const accountPopover = document.getElementById("discordAccountPopover");
+      if (cornerProfileBtn && accountPopover) {
+        cornerProfileBtn.onclick = (ev) => {
+          ev.stopPropagation();
+          accountPopover.classList.toggle("open");
+        };
+        document.addEventListener("click", (ev) => {
+          if (!accountPopover.contains(ev.target) && ev.target !== cornerProfileBtn) {
+            accountPopover.classList.remove("open");
           }
-          render();
-          toast("Plan assigned.");
-        } catch (err) { toast(err.message); }
-      });
+        });
+      }
 
-      document.getElementById("addIdForm").addEventListener("submit", async (e) => {
-        e.preventDefault();
+      const disconnectBtn = document.getElementById("disconnectDiscordBtn");
+      if (disconnectBtn) {
+        disconnectBtn.onclick = async () => {
+          try {
+            await apiRequest("/api/auth/discord/logout", "POST", {});
+            clientState.deviceGuildId = "";
+            localStorage.removeItem(CLIENT_GUILD_STORAGE_KEY);
+            showToast("Discord account disconnected");
+            await refreshDashboardSnapshot();
+          } catch (err) {
+            showToast(err.message);
+          }
+        };
+      }
+
+      const refreshBtn = document.getElementById("refreshSnapshotBtn");
+      if (refreshBtn) refreshBtn.onclick = refreshDashboardSnapshot;
+
+      const saveGuildBtn = document.getElementById("saveGuildSettingsBtn");
+      if (saveGuildBtn) {
+        saveGuildBtn.onclick = async () => {
+          try {
+            const guildId = document.getElementById("guildIdInput").value.trim();
+            const panelChannelId = document.getElementById("panelChannelInput").value.trim();
+            if (guildId) {
+              clientState.deviceGuildId = guildId;
+              localStorage.setItem(CLIENT_GUILD_STORAGE_KEY, guildId);
+            }
+            const saveRes = await apiRequest("/api/guild/settings", "POST", {
+              guildId,
+              panelChannelId
+            });
+            if (saveRes && saveRes.guildName && document.getElementById("headerGuildName")) {
+              document.getElementById("headerGuildName").textContent = saveRes.guildName;
+            }
+            showToast("Server and channel settings saved");
+            await refreshDashboardSnapshot();
+          } catch (err) {
+            showToast(err.message);
+          }
+        };
+      }
+
+      const triggerSendPanel = async () => {
         try {
-          const r = await reqApi("/api/admin-ids", "POST", {
-            discordId: document.getElementById("newIdInput").value.trim()
-          });
-          APP.authorizedAdminIds = r.authorizedAdminIds;
-          document.getElementById("newIdInput").value = "";
-          render();
-          toast("ID added.");
-        } catch (err) { toast(err.message); }
-      });
+          const guildId = document.getElementById("guildIdInput").value.trim();
+          const channelId = document.getElementById("panelChannelInput").value.trim();
+          await apiRequest("/api/panel/send", "POST", { guildId, channelId });
+          showToast("Panel sent to channel");
+          await refreshDashboardSnapshot();
+        } catch (err) {
+          showToast(err.message);
+        }
+      };
 
-      render();
-    })();
+      const sendQuickBtn = document.getElementById("sendPanelQuickBtn");
+      if (sendQuickBtn) sendQuickBtn.onclick = triggerSendPanel;
+      const sendDesignedBtn = document.getElementById("sendDesignedPanelBtn");
+      if (sendDesignedBtn) sendDesignedBtn.onclick = triggerSendPanel;
+
+      const scriptObfToggle = document.getElementById("scriptObfuscationToggle");
+      const scriptObfPresetRow = document.getElementById("scriptObfPresetRow");
+      if (scriptObfToggle && scriptObfPresetRow) {
+        scriptObfToggle.onchange = () => {
+          scriptObfPresetRow.style.display = scriptObfToggle.checked ? "flex" : "none";
+        };
+      }
+
+      const scriptModeSelect = document.getElementById("scriptModeSelect");
+      const scriptFileRow = document.getElementById("scriptFileRow");
+      const scriptFileInput = document.getElementById("scriptFileInput");
+      if (scriptModeSelect && scriptFileRow) {
+        const syncCreateScriptModeUi = () => {
+          const isFileMode = scriptModeSelect.value === "file";
+          scriptFileRow.style.display = isFileMode ? "flex" : "none";
+          if (isFileMode && scriptFileInput) {
+            scriptFileInput.click();
+          }
+        };
+        scriptModeSelect.onchange = syncCreateScriptModeUi;
+      }
+
+      if (scriptFileInput) {
+        scriptFileInput.onchange = async () => {
+          const file = scriptFileInput.files && scriptFileInput.files[0];
+          if (!file) return;
+          const text = await file.text();
+          document.getElementById("scriptCodeInput").value = text;
+          const nameInp = document.getElementById("scriptNameInput");
+          if (nameInp && !nameInp.value.trim()) {
+            nameInp.value = file.name.replace(/\.[^/.]+$/, "");
+          }
+          showToast("File loaded: " + file.name);
+        };
+      }
+
+      const editScriptObfToggle = document.getElementById("editScriptObfToggle");
+      const editScriptObfPresetRow = document.getElementById("editScriptObfPresetRow");
+      if (editScriptObfToggle && editScriptObfPresetRow) {
+        editScriptObfToggle.onchange = () => {
+          editScriptObfPresetRow.style.display = editScriptObfToggle.checked ? "flex" : "none";
+        };
+      }
+
+      const createScriptBtn = document.getElementById("createScriptBtn");
+      if (createScriptBtn) {
+        createScriptBtn.onclick = async () => {
+          try {
+            const name = document.getElementById("scriptNameInput").value.trim();
+            const mode = document.getElementById("scriptModeSelect").value;
+            const url = document.getElementById("scriptUrlInput").value.trim();
+            const code = document.getElementById("scriptCodeInput").value;
+            const obfuscationEnabled = scriptObfToggle ? scriptObfToggle.checked : true;
+            const obfuscationPreset = document.getElementById("scriptObfPresetSelect")
+              ? document.getElementById("scriptObfPresetSelect").value
+              : "Strong";
+            const fileName =
+              scriptFileInput && scriptFileInput.files && scriptFileInput.files[0]
+                ? scriptFileInput.files[0].name
+                : "";
+            await apiRequest("/api/scripts", "POST", {
+              name,
+              mode,
+              url,
+              code,
+              fileName,
+              obfuscationEnabled,
+              obfuscationPreset
+            });
+            document.getElementById("scriptNameInput").value = "";
+            document.getElementById("scriptUrlInput").value = "";
+            document.getElementById("scriptCodeInput").value = "";
+            if (scriptFileInput) scriptFileInput.value = "";
+            showToast("Script created");
+            await refreshDashboardSnapshot();
+          } catch (err) {
+            showToast(err.message);
+          }
+        };
+      }
+
+      const editScriptFileInput = document.getElementById("editScriptFileInput");
+      if (editScriptFileInput) {
+        editScriptFileInput.onchange = async () => {
+          const file = editScriptFileInput.files && editScriptFileInput.files[0];
+          if (!file) return;
+          const text = await file.text();
+          document.getElementById("editScriptCodeInput").value = text;
+          document.getElementById("editScriptModeSelect").value = "file";
+          const editNameInp = document.getElementById("editScriptNameInput");
+          if (editNameInp && !editNameInp.value.trim()) {
+            editNameInp.value = file.name.replace(/\.[^/.]+$/, "");
+          }
+          showToast("File loaded: " + file.name);
+        };
+      }
+
+      const saveUpdatedScriptBtn = document.getElementById("saveUpdatedScriptBtn");
+      const cancelEditScriptBtn = document.getElementById("cancelEditScriptBtn");
+      if (cancelEditScriptBtn) {
+        cancelEditScriptBtn.onclick = () => {
+          const box = document.getElementById("editScriptModalBox");
+          if (box) box.style.display = "none";
+        };
+      }
+      if (saveUpdatedScriptBtn) {
+        saveUpdatedScriptBtn.onclick = async () => {
+          try {
+            const scriptId = document.getElementById("editScriptIdInput").value.trim();
+            const name = document.getElementById("editScriptNameInput").value.trim();
+            const mode = document.getElementById("editScriptModeSelect").value;
+            const url = document.getElementById("editScriptUrlInput").value.trim();
+            const code = document.getElementById("editScriptCodeInput").value;
+            const obfuscationEnabled = editScriptObfToggle ? editScriptObfToggle.checked : true;
+            const obfuscationPreset = document.getElementById("editScriptObfPresetSelect")
+              ? document.getElementById("editScriptObfPresetSelect").value
+              : "Strong";
+            const fileName =
+              editScriptFileInput && editScriptFileInput.files && editScriptFileInput.files[0]
+                ? editScriptFileInput.files[0].name
+                : "";
+            await apiRequest("/api/scripts/" + encodeURIComponent(scriptId), "PUT", {
+              name,
+              mode,
+              url,
+              code,
+              fileName,
+              obfuscationEnabled,
+              obfuscationPreset
+            });
+            const box = document.getElementById("editScriptModalBox");
+            if (box) box.style.display = "none";
+            showToast("Script updated");
+            await refreshDashboardSnapshot();
+          } catch (err) {
+            showToast(err.message);
+          }
+        };
+      }
+
+      const obfFileInput = document.getElementById("obfFileInput");
+      if (obfFileInput) {
+        obfFileInput.onchange = async () => {
+          const file = obfFileInput.files && obfFileInput.files[0];
+          if (!file) return;
+          const text = await file.text();
+          document.getElementById("obfSourceInput").value = text;
+          showToast("Loaded: " + file.name);
+        };
+      }
+
+      const runObfuscateBtn = document.getElementById("runObfuscateBtn");
+      if (runObfuscateBtn) {
+        runObfuscateBtn.onclick = async () => {
+          try {
+            const code = document.getElementById("obfSourceInput").value;
+            const preset = document.getElementById("obfPresetSelect").value;
+            if (!code.trim()) {
+              showToast("Enter Lua source code first");
+              return;
+            }
+            const res = await apiRequest("/api/obfuscate", "POST", { code, preset });
+            document.getElementById("obfOutputCode").value = res.obfuscatedCode || "";
+            const badge = document.getElementById("obfEngineBadge");
+            if (badge && res.engine) badge.textContent = "(" + res.engine + ")";
+            showToast("Script obfuscated successfully!");
+          } catch (err) {
+            showToast(err.message);
+          }
+        };
+      }
+
+      const copyObfuscatedBtn = document.getElementById("copyObfuscatedBtn");
+      if (copyObfuscatedBtn) {
+        copyObfuscatedBtn.onclick = async () => {
+          const out = document.getElementById("obfOutputCode").value;
+          if (!out.trim()) {
+            showToast("Nothing to copy yet");
+            return;
+          }
+          try {
+            await navigator.clipboard.writeText(out);
+            showToast("Obfuscated code copied!");
+          } catch (_e) {
+            document.getElementById("obfOutputCode").select();
+            document.execCommand("copy");
+            showToast("Obfuscated code copied!");
+          }
+        };
+      }
+
+      const downloadObfuscatedBtn = document.getElementById("downloadObfuscatedBtn");
+      if (downloadObfuscatedBtn) {
+        downloadObfuscatedBtn.onclick = () => {
+          const out = document.getElementById("obfOutputCode").value;
+          if (!out.trim()) {
+            showToast("Obfuscate a script first");
+            return;
+          }
+          const blob = new Blob([out], { type: "text/plain;charset=utf-8" });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = "arx_obfuscated.lua";
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          URL.revokeObjectURL(url);
+          showToast("Downloaded arx_obfuscated.lua");
+        };
+      }
+
+      const createLicenseKeyBtn = document.getElementById("createLicenseKeyBtn");
+      if (createLicenseKeyBtn) {
+        createLicenseKeyBtn.onclick = async () => {
+          try {
+            const code = document.getElementById("keyCustomCodeInput").value.trim();
+            const scriptId = document.getElementById("keyScriptSelect").value;
+            await apiRequest("/api/keys", "POST", { code, scriptId });
+            document.getElementById("keyCustomCodeInput").value = "";
+            showToast("License key generated");
+            await refreshDashboardSnapshot();
+          } catch (err) {
+            showToast(err.message);
+          }
+        };
+      }
+
+      const savePanelDesignBtn = document.getElementById("savePanelDesignBtn");
+      if (savePanelDesignBtn) {
+        savePanelDesignBtn.onclick = async () => {
+          try {
+            if (!clientState.draftDesign) return;
+            clientState.draftDesign.title = document.getElementById("designTitleInput").value.trim();
+            clientState.draftDesign.description = document.getElementById("designDescInput").value.trim();
+            clientState.draftDesign.footerText = document.getElementById("designFooterInput").value.trim();
+            await apiRequest("/api/panel-design", "POST", { panelDesign: clientState.draftDesign });
+            showToast("Panel design saved");
+            await refreshDashboardSnapshot();
+          } catch (err) {
+            showToast(err.message);
+          }
+        };
+      }
+
+      const addWhitelistBtn = document.getElementById("addWhitelistBtn");
+      if (addWhitelistBtn) {
+        addWhitelistBtn.onclick = async () => {
+          try {
+            const discordId = document.getElementById("wlDiscordIdInput").value.trim();
+            const scriptId = document.getElementById("wlScriptSelect").value;
+            await apiRequest("/api/whitelist", "POST", { discordId, scriptId });
+            document.getElementById("wlDiscordIdInput").value = "";
+            showToast("Added to whitelist");
+            await refreshDashboardSnapshot();
+          } catch (err) {
+            showToast(err.message);
+          }
+        };
+      }
+
+      const addBlacklistBtn = document.getElementById("addBlacklistBtn");
+      if (addBlacklistBtn) {
+        addBlacklistBtn.onclick = async () => {
+          try {
+            const discordId = document.getElementById("blDiscordIdInput").value.trim();
+            await apiRequest("/api/blacklist", "POST", { discordId });
+            document.getElementById("blDiscordIdInput").value = "";
+            showToast("Added to blacklist");
+            await refreshDashboardSnapshot();
+          } catch (err) {
+            showToast(err.message);
+          }
+        };
+      }
+
+      const activateUserApiKeyBtn = document.getElementById("activateUserApiKeyBtn");
+      if (activateUserApiKeyBtn) {
+        activateUserApiKeyBtn.onclick = async () => {
+          try {
+            const apiKey = document.getElementById("userApiKeyInput").value.trim();
+            const discordUserInput = document.getElementById("apiUserDiscordNameInput").value.trim();
+            await apiRequest("/api/plan/activate-api", "POST", { apiKey, discordUserInput });
+            document.getElementById("userApiKeyInput").value = "";
+            showToast("Plan activated via API key");
+            await refreshDashboardSnapshot();
+          } catch (err) {
+            showToast(err.message);
+          }
+        };
+      }
+
+      const createAdminApiBtn = document.getElementById("createAdminApiKeyBtn");
+      if (createAdminApiBtn) {
+        createAdminApiBtn.onclick = async () => {
+          try {
+            const planId = document.getElementById("adminApiPlanSelect").value;
+            const label = document.getElementById("adminApiLabelInput").value.trim();
+            await apiRequest("/api/admin/api-keys", "POST", { planId, label });
+            document.getElementById("adminApiLabelInput").value = "";
+            showToast("New API key generated");
+            await refreshDashboardSnapshot();
+          } catch (err) {
+            showToast(err.message);
+          }
+        };
+      }
+    };
+
+    document.addEventListener("DOMContentLoaded", () => {
+      bindDashboardEvents();
+      refreshDashboardSnapshot();
+    });
   </script>
 </body>
 </html>`;
 };
 
-// ============================================================================
-// HTTP SERVER, OAUTH2, API & PROTECTED LOADER ROUTES
-// ============================================================================
-const sendJson = (res, statusCode, payload) => {
-  res.writeHead(statusCode, { "Content-Type": "application/json; charset=utf-8" });
-  res.end(JSON.stringify(payload));
-};
+const createHttpServer = () => {
+  return http.createServer(async (req, res) => {
+    try {
+      const baseUrl = getBaseUrlFromRequest(req);
+      const reqUrl = new URL(req.url || "/", baseUrl);
+      const pathname = reqUrl.pathname;
+      const method = String(req.method || "GET").toUpperCase();
+      const sessionUser = getSessionDiscordUserFromRequest(req);
+      const sessionUid = sanitizeSnowflakeId(sessionUser && sessionUser.userId);
 
-const readBodyJson = async (req) => {
-  const chunks = [];
-  for await (const chunk of req) chunks.push(chunk);
-  const raw = Buffer.concat(chunks).toString("utf8");
-  return raw ? JSON.parse(raw) : {};
-};
-
-const server = http.createServer(async (req, res) => {
-  const baseUrl = getBaseUrl(req);
-  const parsedUrl = new URL(req.url || "/", baseUrl);
-  const pathname = parsedUrl.pathname;
-  const cookies = parseCookies(req);
-  const sessionUser = verifySession(cookies.arx_session);
-  const isAdminMode = parsedUrl.searchParams.get("admin") === "1";
-
-  try {
-    if (req.method === "GET" && pathname === "/") {
-      const html = renderDashboardHtml(sessionUser, baseUrl, isAdminMode);
-      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-      res.end(html);
-      return;
-    }
-
-    if (req.method === "GET" && pathname === "/auth/discord") {
-      if (!DISCORD_CLIENT_ID) {
-        sendJson(res, 400, { ok: false, error: "DISCORD_CLIENT_ID is not configured." });
+      if (method === "GET" && pathname === "/loader-report") {
+        const repUid = sanitizeSnowflakeId(reqUrl.searchParams.get("uid") || "");
+        const repGid = sanitizeSnowflakeId(reqUrl.searchParams.get("gid") || "");
+        const repReason = sanitizeText(
+          reqUrl.searchParams.get("reason") || "ANTI_LEAK",
+          "ANTI_LEAK"
+        ).slice(0, 80);
+        const ownerId = repGid ? resolveOwnerDiscordIdForGuild(repGid) : "";
+        if (repUid) {
+          const bl = getBlacklistForGuild(repGid, ownerId);
+          if (!bl.some((b) => String(b.discordId) === repUid)) {
+            bl.push({
+              discordId: repUid,
+              reason: `Auto-Blacklist (${repReason})`,
+              addedAt: new Date().toISOString()
+            });
+            syncAccountAndTenant(ownerId, repGid);
+            saveAppStateToDisk();
+            appendAuditLog(
+              "AUTO_BLACKLIST_LEAK",
+              `${repUid} -> ${repReason}`,
+              repGid,
+              ownerId
+            );
+          }
+        }
+        res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end("-- blocked");
         return;
       }
-      const redirectUri = `${baseUrl}/auth/discord/callback`;
-      const oauthUrl = `https://discord.com/api/oauth2/authorize?client_id=${encodeURIComponent(
-        DISCORD_CLIENT_ID
-      )}&redirect_uri=${encodeURIComponent(redirectUri)}&response_type=code&scope=identify`;
-      res.writeHead(302, { Location: oauthUrl });
-      res.end();
-      return;
-    }
 
-    if (req.method === "GET" && pathname === "/auth/discord/callback") {
-      const code = parsedUrl.searchParams.get("code");
-      if (!code || !DISCORD_CLIENT_ID || !DISCORD_CLIENT_SECRET) {
-        res.writeHead(302, { Location: "/?auth=error" });
+      if (method === "GET" && pathname.startsWith("/loader/")) {
+        const requestedScriptId = decodeURIComponent(pathname.replace("/loader/", "")).trim();
+        const providedKey = sanitizeText(reqUrl.searchParams.get("key") || "", "").toUpperCase();
+        const providedUid = sanitizeSnowflakeId(reqUrl.searchParams.get("uid") || "");
+        const providedGid = sanitizeSnowflakeId(reqUrl.searchParams.get("gid") || "");
+
+        const uaHeader = String(req.headers["user-agent"] || "").toLowerCase();
+        const acceptHeader = String(req.headers["accept"] || "").toLowerCase();
+        const isBrowserRequest =
+          acceptHeader.includes("text/html") &&
+          !uaHeader.includes("roblox") &&
+          /mozilla|chrome|safari|firefox|edge|opera/.test(uaHeader);
+
+        if (isBrowserRequest) {
+          res.writeHead(403, {
+            "Content-Type": "text/plain; charset=utf-8",
+            "Cache-Control": "no-store, no-cache, must-revalidate, private"
+          });
+          res.end("-- Protected by ARX AUTH");
+          return;
+        }
+
+        const sendLuaError = (reasonText) => {
+          const safeReason = String(reasonText || "Access Denied").replace(/"/g, '\\"');
+          res.writeHead(200, {
+            "Content-Type": "text/plain; charset=utf-8",
+            "Cache-Control": "no-store"
+          });
+          res.end(`warn("[ARX AUTH] ${safeReason}")`);
+        };
+
+        const sendLuaKick = (kickReason) => {
+          const safeKick = String(kickReason || "HWID is bound to another device!")
+            .replace(/\\/g, "\\\\")
+            .replace(/"/g, '\\"');
+          const luaKickCode = [
+            "(function()",
+            "  local Players = game:GetService('Players')",
+            "  local lp = Players.LocalPlayer",
+            `  local msg = "[ARX AUTH] ${safeKick}"`,
+            "  local function _doKick(p)",
+            "    if p then pcall(function() p:Kick(msg) end) end",
+            "  end",
+            "  if lp then _doKick(lp) end",
+            "  Players.PlayerAdded:Connect(function(p)",
+            "    if p == Players.LocalPlayer then _doKick(p) end",
+            "  end)",
+            "  task.spawn(function()",
+            "    for _ = 1, 20 do",
+            "      lp = Players.LocalPlayer",
+            "      if lp then _doKick(lp) end",
+            "      task.wait(0.25)",
+            "    end",
+            "  end)",
+            "end)()"
+          ].join("\n");
+          res.writeHead(200, {
+            "Content-Type": "text/plain; charset=utf-8",
+            "Cache-Control": "no-store"
+          });
+          res.end(luaKickCode);
+        };
+
+        const rawHeaderHwid = sanitizeText(
+          String(
+            req.headers["syn-fingerprint"] ||
+              req.headers["sw-fingerprint"] ||
+              req.headers["exploit-guid"] ||
+              req.headers["flux-fingerprint"] ||
+              req.headers["krnl-hwid"] ||
+              req.headers["x-hwid"] ||
+              req.headers["fingerprint"] ||
+              reqUrl.searchParams.get("hwid") ||
+              ""
+          ),
+          ""
+        ).slice(0, 180);
+
+        const hasExplicitDeviceHwid = Boolean(rawHeaderHwid);
+        const effectiveHwid = rawHeaderHwid || "";
+        const cleanRequestedScript =
+          requestedScriptId && requestedScriptId !== "default" ? requestedScriptId : "";
+
+        let matchedGuildId = providedGid;
+        let matchedOwnerId = providedGid ? resolveOwnerDiscordIdForGuild(providedGid) : "";
+        let matchedKey = null;
+
+        const searchKeyInList = (list = []) => {
+          if (!Array.isArray(list)) return null;
+          if (providedKey) {
+            return list.find(
+              (k) =>
+                String(k.code || "").toUpperCase() === providedKey &&
+                !k.revoked &&
+                doesRecordMatchTargetScript(k.scriptId, cleanRequestedScript)
+            );
+          }
+          if (providedUid) {
+            return list.find(
+              (k) =>
+                String(k.claimedBy || "") === providedUid &&
+                !k.revoked &&
+                doesRecordMatchTargetScript(k.scriptId, cleanRequestedScript)
+            );
+          }
+          return null;
+        };
+
+        if (matchedGuildId || matchedOwnerId) {
+          matchedKey = searchKeyInList(getKeysForGuild(matchedGuildId, matchedOwnerId));
+        }
+
+        if (!matchedKey && APP_STATE.accounts && typeof APP_STATE.accounts === "object") {
+          for (const [accUid, accRec] of Object.entries(APP_STATE.accounts)) {
+            const found = searchKeyInList((accRec && accRec.keys) || []);
+            if (found) {
+              matchedOwnerId = accUid;
+              matchedGuildId = matchedGuildId || sanitizeSnowflakeId(accRec && accRec.guildId);
+              matchedKey = found;
+              break;
+            }
+          }
+        }
+
+        if (!matchedKey && APP_STATE.tenants && typeof APP_STATE.tenants === "object") {
+          for (const [gid, tRec] of Object.entries(APP_STATE.tenants)) {
+            const found = searchKeyInList((tRec && tRec.keys) || []);
+            if (found) {
+              matchedGuildId = gid;
+              matchedOwnerId = matchedOwnerId || sanitizeSnowflakeId(tRec && tRec.ownerDiscordId);
+              matchedKey = found;
+              break;
+            }
+          }
+        }
+
+        const wlList = getWhitelistForGuild(matchedGuildId, matchedOwnerId);
+        let wlEntry = wlList.find(
+          (w) =>
+            doesRecordMatchTargetScript(w.scriptId, cleanRequestedScript) &&
+            ((providedUid && String(w.discordId) === providedUid) ||
+              (providedKey && String(w.keyCode || "").toUpperCase() === providedKey) ||
+              (matchedKey &&
+                String(w.keyCode || "").toUpperCase() === String(matchedKey.code || "").toUpperCase()))
+        );
+
+        if (!matchedKey && !wlEntry) {
+          sendLuaError("No whitelist or active key found for this script!");
+          return;
+        }
+
+        const effectiveKey =
+          providedKey ||
+          (matchedKey && matchedKey.code) ||
+          (wlEntry && wlEntry.keyCode && wlEntry.keyCode !== "MANUAL-WL"
+            ? wlEntry.keyCode
+            : "ARX-ACTIVE-KEY");
+        const effectiveUid =
+          providedUid ||
+          sanitizeSnowflakeId(
+            (matchedKey && matchedKey.claimedBy) || (wlEntry && wlEntry.discordId) || ""
+          );
+
+        const blList = getBlacklistForGuild(matchedGuildId, matchedOwnerId);
+        if (effectiveUid && blList.some((b) => String(b.discordId) === effectiveUid)) {
+          sendLuaError("You are blacklisted!");
+          return;
+        }
+
+        if (
+          matchedKey &&
+          matchedKey.claimedBy &&
+          effectiveUid &&
+          String(matchedKey.claimedBy) !== effectiveUid
+        ) {
+          sendLuaKick("This key is bound to another Discord ID!");
+          return;
+        }
+
+        if (wlEntry && wlEntry.discordId && effectiveUid && String(wlEntry.discordId) !== effectiveUid) {
+          sendLuaKick("This whitelist entry belongs to another Discord ID!");
+          return;
+        }
+
+        if (!wlEntry && effectiveUid) {
+          wlEntry = {
+            discordId: effectiveUid,
+            tag: (matchedKey && matchedKey.claimedByTag) || `User_${effectiveUid}`,
+            keyCode: effectiveKey,
+            scriptId: cleanRequestedScript || (matchedKey && matchedKey.scriptId) || "",
+            hwid: "",
+            lockedHwid: "",
+            resetCount: 0,
+            addedAt: new Date().toISOString()
+          };
+          wlList.push(wlEntry);
+        }
+
+        const boundHwid = sanitizeText(
+          (wlEntry && (wlEntry.lockedHwid || wlEntry.hwid)) ||
+            (matchedKey && (matchedKey.lockedHwid || matchedKey.hwid)) ||
+            "",
+          ""
+        );
+
+        if (!boundHwid && hasExplicitDeviceHwid) {
+          const lockIdToSave = effectiveHwid;
+          if (wlEntry) {
+            wlEntry.hwid = lockIdToSave;
+            wlEntry.lockedHwid = lockIdToSave;
+            wlEntry.lastBoundAt = new Date().toISOString();
+          }
+          if (matchedKey) {
+            matchedKey.hwid = lockIdToSave;
+            matchedKey.lockedHwid = lockIdToSave;
+            matchedKey.lastBoundAt = new Date().toISOString();
+          }
+          appendAuditLog(
+            "HWID_BOUND_FIRST_RUN",
+            `UserID=${effectiveUid || "-"} Key=${effectiveKey} -> ${lockIdToSave.slice(0, 14)}`,
+            matchedGuildId,
+            matchedOwnerId
+          );
+        } else if (boundHwid && hasExplicitDeviceHwid && boundHwid !== effectiveHwid) {
+          appendAuditLog(
+            "HWID_MISMATCH_KICK",
+            `UserID=${effectiveUid || "-"} Key=${effectiveKey} blocked on another device`,
+            matchedGuildId,
+            matchedOwnerId
+          );
+          sendLuaKick("HWID is locked to another device! Please Reset HWID to re-bind.");
+          return;
+        }
+
+        syncAccountAndTenant(matchedOwnerId, matchedGuildId);
+        saveAppStateToDisk();
+
+        const scripts = getAllKnownScriptsAcrossState(matchedGuildId, matchedOwnerId);
+        const targetScript =
+          (cleanRequestedScript && scripts.find((s) => s.id === cleanRequestedScript)) ||
+          (matchedKey &&
+            matchedKey.scriptId &&
+            scripts.find((s) => s.id === matchedKey.scriptId)) ||
+          (wlEntry && wlEntry.scriptId && scripts.find((s) => s.id === wlEntry.scriptId)) ||
+          scripts[0] ||
+          null;
+
+        if (!targetScript) {
+          sendLuaError("No script found for this key!");
+          return;
+        }
+
+        const safeKeyEsc = String(effectiveKey).replace(/"/g, '\\"');
+        let bodyText = "";
+        if (targetScript.mode === "url" && targetScript.url) {
+          try {
+            bodyText = await fetchRemoteLuaText(targetScript.url);
+          } catch (remoteErr) {
+            sendLuaError(remoteErr.message || "Failed to fetch remote script!");
+            return;
+          }
+        } else {
+          bodyText =
+            typeof targetScript.code === "string" && targetScript.code.trim()
+              ? targetScript.code.trim()
+              : `print("${sanitizeText(targetScript.name, "ARX Script").replace(/"/g, '\\"')} Loaded")`;
+        }
+
+        const protectedPayload = buildProtectedVmLuaPayload(
+          bodyText,
+          safeKeyEsc,
+          baseUrl,
+          effectiveUid,
+          matchedGuildId,
+          {
+            enabled: targetScript.obfuscationEnabled !== false,
+            preset: targetScript.obfuscationPreset || "Strong"
+          }
+        );
+
+        res.writeHead(200, {
+          "Content-Type": "text/plain; charset=utf-8",
+          "Cache-Control": "no-store, no-cache, must-revalidate, private",
+          "X-Content-Type-Options": "nosniff"
+        });
+        res.end(protectedPayload);
+        return;
+      }
+
+      if (method === "GET" && (pathname === "/" || pathname === "/index.html")) {
+        const html = renderDashboardHtml();
+        res.writeHead(200, {
+          "Content-Type": "text/html; charset=utf-8",
+          "Cache-Control": "no-store"
+        });
+        res.end(html);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/auth/discord") {
+        const callbackUrl = `${baseUrl}/auth/discord/callback`;
+        const clientId = sanitizeText(process.env.DISCORD_CLIENT_ID || DEFAULT_CLIENT_ID, "");
+        const directOauthUrl = `https://discord.com/oauth2/authorize?client_id=${encodeURIComponent(
+          clientId
+        )}&response_type=code&scope=identify&prompt=consent&redirect_uri=${encodeURIComponent(
+          callbackUrl
+        )}`;
+        res.writeHead(302, { Location: directOauthUrl });
         res.end();
         return;
       }
-      const redirectUri = `${baseUrl}/auth/discord/callback`;
-      const tokenResp = await fetch("https://discord.com/api/oauth2/token", {
-        method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
-        body: new URLSearchParams({
-          client_id: DISCORD_CLIENT_ID,
-          client_secret: DISCORD_CLIENT_SECRET,
-          grant_type: "authorization_code",
-          code,
-          redirect_uri: redirectUri
-        })
-      });
-      const tokenJson = await tokenResp.json();
-      const meResp = await fetch("https://discord.com/api/users/@me", {
-        headers: { Authorization: `Bearer ${tokenJson.access_token}` }
-      });
-      const meJson = await meResp.json();
-      if (meJson && meJson.id) {
-        const u = getOrCreateUser(meJson.id, {
-          username: meJson.username,
-          globalName: meJson.global_name,
-          avatar: meJson.avatar
-        });
-        const signed = signSession({
-          discordId: u.id,
-          username: u.username,
-          globalName: u.globalName,
-          avatar: u.avatar,
-          exp: Date.now() + 7 * 86400000
-        });
+
+      if (method === "GET" && pathname === "/auth/discord/callback") {
+        const oauthCode = sanitizeText(reqUrl.searchParams.get("code") || "", "");
+        const callbackUrl = `${baseUrl}/auth/discord/callback`;
+        let oauthAccount = null;
+        if (oauthCode) {
+          oauthAccount = await exchangeOAuthCodeForDiscordAccount(oauthCode, callbackUrl);
+        }
+        if (!oauthAccount) {
+          res.writeHead(302, { Location: "/?oauth_error=1" });
+          res.end();
+          return;
+        }
+        const oauthUid = sanitizeSnowflakeId(oauthAccount.userId);
+        if (oauthUid) {
+          const acc = getAccountWorkspace(oauthUid, "", true);
+          if (acc && acc.guildId) {
+            const tRec = getTenantRecordByGuildId(acc.guildId, true, oauthUid);
+            if (tRec && !tRec.ownerDiscordId) {
+              tRec.ownerDiscordId = oauthUid;
+            }
+            syncAccountAndTenant(oauthUid, acc.guildId);
+          }
+        }
+        saveAppStateToDisk();
         res.writeHead(302, {
-          "Set-Cookie": `arx_session=${encodeURIComponent(signed)}; HttpOnly; Path=/; SameSite=Lax`,
-          Location: "/"
+          Location: "/",
+          "Set-Cookie": buildSessionCookieHeader(oauthAccount, baseUrl)
         });
         res.end();
         return;
       }
-      res.writeHead(302, { Location: "/?auth=failed" });
-      res.end();
-      return;
-    }
 
-    if (req.method === "GET" && pathname === "/auth/logout") {
-      res.writeHead(302, {
-        "Set-Cookie": "arx_session=; HttpOnly; Path=/; Max-Age=0",
-        Location: "/"
-      });
-      res.end();
-      return;
-    }
-
-    if (req.method === "POST" && (pathname === "/interactions" || pathname === "/api/interactions")) {
-      const interaction = await readBodyJson(req);
-      if (interaction.type === 1) {
-        sendJson(res, 200, { type: 1 });
-        return;
-      }
-      const responsePayload = await handleInteraction(interaction, baseUrl);
-      sendJson(res, 200, responsePayload);
-      return;
-    }
-
-    if (req.method === "GET" && pathname.startsWith("/loader/")) {
-      const scriptId = decodeURIComponent(pathname.replace("/loader/", "").trim());
-      const providedKey = String(parsedUrl.searchParams.get("key") || "").trim();
-      const providedUid = String(parsedUrl.searchParams.get("uid") || "").trim();
-      const providedHwid = String(parsedUrl.searchParams.get("hwid") || "").trim();
-
-      const scriptObj = db.scripts.find((s) => s.id === scriptId);
-      if (!scriptObj) {
-        res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
-        res.end(`return error("[${BRAND_NAME}] Script not found.")`);
+      if (method === "POST" && pathname === "/api/auth/discord/logout") {
+        res.writeHead(200, {
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "no-store",
+          "Set-Cookie": buildSessionCookieHeader(null, baseUrl)
+        });
+        res.end(JSON.stringify({ ok: true }));
         return;
       }
 
-      if (!scriptObj.keyless) {
-        const keyRec = db.keys.find((k) => k.key === providedKey && k.active);
+      if (method === "GET" && pathname === "/health") {
+        sendJsonResponse(res, 200, { ok: true, botConnected: BOT_RUNTIME.connected });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/snapshot") {
+        const targetGuildId = sessionUid
+          ? resolveRequestGuildId(req, reqUrl, null, sessionUser)
+          : "";
+        const isAdminReq = reqUrl.searchParams.get("admin") === "1";
+        const snapshot = await buildPublicSnapshotPayload(
+          targetGuildId,
+          isAdminReq,
+          baseUrl,
+          sessionUser
+        );
+        sendJsonResponse(res, 200, snapshot);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/guild/settings") {
+        if (!sessionUid) {
+          sendJsonResponse(res, 401, {
+            error: "Please log in with Discord first!"
+          });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const rawGuildInput = String(body.guildId || "").trim();
+        const guildId = sanitizeSnowflakeId(rawGuildInput);
+        const panelChannelId = sanitizeSnowflakeId(body.panelChannelId || "");
+
+        if (rawGuildInput && !guildId) {
+          sendJsonResponse(res, 400, {
+            error: "Invalid Server ID (Guild ID)! Enter a valid 15-22 digit Discord Server ID."
+          });
+          return;
+        }
+
+        if (guildId && sessionUid) {
+          const existingOwner = resolveOwnerDiscordIdForGuild(guildId);
+          if (existingOwner && existingOwner !== sessionUid) {
+            sendJsonResponse(res, 403, {
+              error: `This Server ID (\`${guildId}\`) is already linked to another Discord account (\`${existingOwner}\`).`
+            });
+            return;
+          }
+        }
+
+        let resolvedName = "";
+        const acc = sessionUid ? getAccountWorkspace(sessionUid, guildId, true) : null;
+
+        if (guildId) {
+          const tenant = getTenantRecordByGuildId(guildId, true, sessionUid);
+          if (tenant) {
+            if (sessionUid && !tenant.ownerDiscordId) {
+              tenant.ownerDiscordId = sessionUid;
+            }
+            if (panelChannelId) tenant.panelChannelId = panelChannelId;
+            const info = await fetchGuildInfoFromDiscord(guildId);
+            if (info && info.name) {
+              resolvedName = info.name;
+              tenant.guildName = resolvedName;
+            } else {
+              resolvedName = `Server (${guildId.slice(-4)})`;
+              tenant.guildName = resolvedName;
+            }
+          }
+          if (acc) {
+            acc.guildId = guildId;
+            if (panelChannelId) acc.panelChannelId = panelChannelId;
+            if (resolvedName) acc.guildName = resolvedName;
+          }
+          syncAccountAndTenant(sessionUid, guildId);
+        } else if (acc && panelChannelId) {
+          acc.panelChannelId = panelChannelId;
+        }
+        saveAppStateToDisk();
+        appendAuditLog(
+          "GUILD_SETTINGS",
+          `Guild=${resolvedName || guildId || "-"} Channel=${panelChannelId || "-"}`,
+          guildId,
+          sessionUid
+        );
+        sendJsonResponse(res, 200, { ok: true, guildId, guildName: resolvedName });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/panel/send") {
+        if (!sessionUid) {
+          sendJsonResponse(res, 401, {
+            error: "Please log in with Discord first!"
+          });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const targetGuildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
+        const acc = getAccountWorkspace(sessionUid, targetGuildId, true);
+        const tenant = targetGuildId
+          ? getTenantRecordByGuildId(targetGuildId, true, sessionUid)
+          : null;
+        const channelId = sanitizeSnowflakeId(
+          body.channelId ||
+            (acc && acc.panelChannelId) ||
+            (tenant && tenant.panelChannelId) ||
+            ""
+        );
+        if (!channelId) {
+          sendJsonResponse(res, 400, { error: "Please enter a valid Panel Channel ID first." });
+          return;
+        }
+        const scriptId = sanitizeText(body.scriptId || "", "");
+        await sendPanelMessageToChannel(channelId, targetGuildId, scriptId, sessionUid);
+        appendAuditLog("SEND_PANEL_WEB", `Channel=${channelId}`, targetGuildId, sessionUid);
+        sendJsonResponse(res, 200, { ok: true });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/obfuscate") {
+        if (!sessionUid) {
+          sendJsonResponse(res, 401, {
+            error: "Please log in with Discord first!"
+          });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const sourceCode = typeof body.code === "string" ? body.code : "";
+        if (!sourceCode.trim()) {
+          sendJsonResponse(res, 400, { error: "Please enter Lua code to obfuscate." });
+          return;
+        }
+        const preset = ["Light", "Strong", "Maximum"].includes(body.preset)
+          ? body.preset
+          : "Strong";
+        const result = obfuscateStandaloneLuaScript(sourceCode, preset);
+        appendAuditLog(
+          "OBFUSCATE_SCRIPT",
+          `Preset=${preset} Engine=${result.engine}`,
+          "",
+          sessionUid
+        );
+        sendJsonResponse(res, 200, {
+          ok: true,
+          obfuscatedCode: result.code,
+          engine: result.engine
+        });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/scripts") {
+        if (!sessionUid) {
+          sendJsonResponse(res, 401, {
+            error: "Please log in with Discord first! You cannot create scripts without logging in."
+          });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const targetGuildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
+        const planMeta = getPlanMeta(getEffectivePlanForGuild(targetGuildId, sessionUid));
+        const scripts = getScriptsForGuild(targetGuildId, sessionUid);
+
+        if (planMeta.scriptLimit !== null && scripts.length >= planMeta.scriptLimit) {
+          sendJsonResponse(res, 400, {
+            error: `${planMeta.name} plan allows a maximum of ${planMeta.scriptLimit} script(s).`
+          });
+          return;
+        }
+
+        const name = sanitizeText(body.name, "");
+        if (!name) {
+          sendJsonResponse(res, 400, { error: "Please enter a script name." });
+          return;
+        }
+        const mode = body.mode === "url" ? "url" : body.mode === "file" ? "file" : "code";
+        const url = sanitizeText(body.url, "");
+        const code = typeof body.code === "string" ? body.code : "";
+        const fileName = sanitizeText(body.fileName, "");
+        const obfuscationEnabled = body.obfuscationEnabled !== false;
+        const obfuscationPreset = ["Light", "Strong", "Maximum"].includes(body.obfuscationPreset)
+          ? body.obfuscationPreset
+          : "Strong";
+
+        const newScript = {
+          id: `scr_${crypto.randomBytes(5).toString("hex")}`,
+          name,
+          mode,
+          url,
+          code,
+          fileName,
+          obfuscationEnabled,
+          obfuscationPreset,
+          ownerDiscordId: sessionUid,
+          createdAt: new Date().toISOString()
+        };
+
+        const { acc, tenant } = resolveScopedWorkspace(targetGuildId, sessionUid);
+        if (acc) {
+          acc.scripts = Array.isArray(acc.scripts) ? acc.scripts : [];
+          if (!acc.scripts.some((item) => item && item.id === newScript.id)) {
+            acc.scripts.push(newScript);
+          }
+        }
+        if (tenant) {
+          tenant.scripts = Array.isArray(tenant.scripts) ? tenant.scripts : [];
+          if (!tenant.scripts.some((item) => item && item.id === newScript.id)) {
+            tenant.scripts.push(newScript);
+          }
+        }
+        if (!acc && !tenant) {
+          APP_STATE.scripts = Array.isArray(APP_STATE.scripts) ? APP_STATE.scripts : [];
+          APP_STATE.scripts.push(newScript);
+        }
+
+        syncAccountAndTenant(sessionUid, targetGuildId);
+        saveAppStateToDisk();
+        appendAuditLog("CREATE_SCRIPT", name, targetGuildId, sessionUid);
+        syncSlashCommandsWithDiscord(targetGuildId, sessionUid).catch(() => {});
+        sendJsonResponse(res, 201, { ok: true, script: newScript });
+        return;
+      }
+
+      if (method === "PUT" && pathname.startsWith("/api/scripts/")) {
+        if (!sessionUid) {
+          sendJsonResponse(res, 401, {
+            error: "Please log in with Discord first!"
+          });
+          return;
+        }
+        const scriptId = decodeURIComponent(pathname.replace("/api/scripts/", ""));
+        const body = await readJsonBody(req);
+        const targetGuildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
+        const scripts = getScriptsForGuild(targetGuildId, sessionUid);
+        const idx = scripts.findIndex((s) => s.id === scriptId);
+        if (idx === -1) {
+          sendJsonResponse(res, 404, { error: "Script not found." });
+          return;
+        }
+        const current = scripts[idx];
+        const nextName = sanitizeText(body.name, current.name);
+        if (!nextName) {
+          sendJsonResponse(res, 400, { error: "Script name cannot be empty." });
+          return;
+        }
+        const nextMode =
+          body.mode === "url" || body.mode === "file" || body.mode === "code"
+            ? body.mode
+            : current.mode || "code";
+        const nextObfEnabled =
+          body.obfuscationEnabled !== undefined
+            ? Boolean(body.obfuscationEnabled)
+            : current.obfuscationEnabled !== false;
+        const nextObfPreset = ["Light", "Strong", "Maximum"].includes(body.obfuscationPreset)
+          ? body.obfuscationPreset
+          : current.obfuscationPreset || "Strong";
+        const updatedScript = {
+          ...current,
+          name: nextName,
+          mode: nextMode,
+          url: typeof body.url === "string" ? sanitizeText(body.url, "") : current.url || "",
+          code: typeof body.code === "string" ? body.code : current.code || "",
+          fileName:
+            typeof body.fileName === "string" && body.fileName.trim()
+              ? sanitizeText(body.fileName, "")
+              : current.fileName || "",
+          obfuscationEnabled: nextObfEnabled,
+          obfuscationPreset: nextObfPreset,
+          updatedAt: new Date().toISOString()
+        };
+        scripts[idx] = updatedScript;
+
+        const { acc, tenant } = resolveScopedWorkspace(targetGuildId, sessionUid);
+        if (acc && Array.isArray(acc.scripts)) {
+          const aIdx = acc.scripts.findIndex((s) => s && s.id === scriptId);
+          if (aIdx >= 0) acc.scripts[aIdx] = updatedScript;
+        }
+        if (tenant && Array.isArray(tenant.scripts)) {
+          const tIdx = tenant.scripts.findIndex((s) => s && s.id === scriptId);
+          if (tIdx >= 0) tenant.scripts[tIdx] = updatedScript;
+        }
+
+        syncAccountAndTenant(sessionUid, targetGuildId);
+        saveAppStateToDisk();
+        appendAuditLog("UPDATE_SCRIPT", updatedScript.name, targetGuildId, sessionUid);
+        syncSlashCommandsWithDiscord(targetGuildId, sessionUid).catch(() => {});
+        sendJsonResponse(res, 200, { ok: true, script: updatedScript });
+        return;
+      }
+
+      if (method === "DELETE" && pathname.startsWith("/api/scripts/")) {
+        if (!sessionUid) {
+          sendJsonResponse(res, 401, {
+            error: "Please log in with Discord first!"
+          });
+          return;
+        }
+        const scriptId = decodeURIComponent(pathname.replace("/api/scripts/", ""));
+        const targetGuildId = resolveRequestGuildId(req, reqUrl, null, sessionUser);
+        const nextScripts = getScriptsForGuild(targetGuildId, sessionUid).filter(
+          (s) => s.id !== scriptId
+        );
+        const { acc, tenant } = resolveScopedWorkspace(targetGuildId, sessionUid);
+        if (acc) acc.scripts = nextScripts;
+        if (tenant) tenant.scripts = nextScripts;
+        if (Array.isArray(APP_STATE.scripts)) {
+          APP_STATE.scripts = APP_STATE.scripts.filter((s) => s && s.id !== scriptId);
+        }
+        syncAccountAndTenant(sessionUid, targetGuildId);
+        saveAppStateToDisk();
+        appendAuditLog("DELETE_SCRIPT", scriptId, targetGuildId, sessionUid);
+        syncSlashCommandsWithDiscord(targetGuildId, sessionUid).catch(() => {});
+        sendJsonResponse(res, 200, { ok: true });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/keys") {
+        if (!sessionUid) {
+          sendJsonResponse(res, 401, {
+            error: "Please log in with Discord first! You cannot generate keys without logging in."
+          });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const targetGuildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
+        const keys = getKeysForGuild(targetGuildId, sessionUid);
+        const scripts = getScriptsForGuild(targetGuildId, sessionUid);
+        const chosenScriptId =
+          sanitizeText(body.scriptId, "") || (scripts[0] ? sanitizeText(scripts[0].id, "") : "");
+        if (!chosenScriptId) {
+          sendJsonResponse(res, 400, { error: "Please create or select a script first." });
+          return;
+        }
+
+        const customCode = sanitizeText(String(body.code || ""), "").toUpperCase();
+        const code =
+          customCode ||
+          `ARX-${crypto.randomBytes(2).toString("hex").toUpperCase()}-${crypto
+            .randomBytes(2)
+            .toString("hex")
+            .toUpperCase()}-${crypto.randomBytes(2).toString("hex").toUpperCase()}`;
+
+        const newKey = {
+          id: `key_${crypto.randomBytes(5).toString("hex")}`,
+          code,
+          scriptId: chosenScriptId,
+          claimedBy: "",
+          claimedByTag: "",
+          resetCount: 0,
+          revoked: false,
+          ownerDiscordId: sessionUid,
+          createdAt: new Date().toISOString()
+        };
+
+        keys.push(newKey);
+        syncAccountAndTenant(sessionUid, targetGuildId);
+        saveAppStateToDisk();
+        appendAuditLog("CREATE_KEY", `${code} (${chosenScriptId})`, targetGuildId, sessionUid);
+        sendJsonResponse(res, 201, { ok: true, key: newKey });
+        return;
+      }
+
+      if (method === "DELETE" && pathname.startsWith("/api/keys/")) {
+        if (!sessionUid) {
+          sendJsonResponse(res, 401, {
+            error: "Please log in with Discord first!"
+          });
+          return;
+        }
+        const keyId = decodeURIComponent(pathname.replace("/api/keys/", ""));
+        const targetGuildId = resolveRequestGuildId(req, reqUrl, null, sessionUser);
+        const keys = getKeysForGuild(targetGuildId, sessionUid);
+        const removedKey = keys.find((k) => k.id === keyId);
+        const nextKeys = keys.filter((k) => k.id !== keyId);
+
+        let wl = getWhitelistForGuild(targetGuildId, sessionUid);
+        if (removedKey && removedKey.code) {
+          wl = wl.filter(
+            (w) =>
+              String(w.keyCode || "").toUpperCase() !==
+              String(removedKey.code || "").toUpperCase()
+          );
+        }
+
+        const { acc, tenant } = resolveScopedWorkspace(targetGuildId, sessionUid);
+        if (acc) {
+          acc.keys = nextKeys;
+          acc.whitelist = wl;
+        }
+        if (tenant) {
+          tenant.keys = nextKeys;
+          tenant.whitelist = wl;
+        }
+        syncAccountAndTenant(sessionUid, targetGuildId);
+        saveAppStateToDisk();
+        appendAuditLog(
+          "DELETE_KEY",
+          removedKey ? removedKey.code : keyId,
+          targetGuildId,
+          sessionUid
+        );
+        sendJsonResponse(res, 200, { ok: true });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/panel-design") {
+        if (!sessionUid) {
+          sendJsonResponse(res, 401, {
+            error: "Please log in with Discord first!"
+          });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const targetGuildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
+        const normalized = normalizePanelDesign(body.panelDesign || body);
+        const { acc, tenant } = resolveScopedWorkspace(targetGuildId, sessionUid);
+        if (acc) acc.panelDesign = normalized;
+        if (tenant) tenant.panelDesign = normalized;
+        syncAccountAndTenant(sessionUid, targetGuildId);
+        saveAppStateToDisk();
+        appendAuditLog("SAVE_PANEL_DESIGN", normalized.title, targetGuildId, sessionUid);
+        sendJsonResponse(res, 200, { ok: true, panelDesign: normalized });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/whitelist") {
+        if (!sessionUid) {
+          sendJsonResponse(res, 401, {
+            error: "Please log in with Discord first!"
+          });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const targetGuildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
+        const discordId = sanitizeSnowflakeId(body.discordId || "");
+        if (!discordId) {
+          sendJsonResponse(res, 400, { error: "Please enter a valid Discord ID." });
+          return;
+        }
+        const scripts = getScriptsForGuild(targetGuildId, sessionUid);
+        const chosenScriptId =
+          sanitizeText(body.scriptId, "") || (scripts[0] ? sanitizeText(scripts[0].id, "") : "");
+        if (!chosenScriptId) {
+          sendJsonResponse(res, 400, { error: "Please create or select a script first." });
+          return;
+        }
+
+        const wl = getWhitelistForGuild(targetGuildId, sessionUid);
+        const keys = getKeysForGuild(targetGuildId, sessionUid);
+        const idx = wl.findIndex(
+          (w) =>
+            String(w.discordId) === discordId &&
+            sanitizeText(w.scriptId, "") === chosenScriptId
+        );
+
+        let keyRec =
+          idx >= 0 && wl[idx].keyCode && wl[idx].keyCode !== "MANUAL-WL"
+            ? keys.find(
+                (k) =>
+                  String(k.code || "").toUpperCase() ===
+                    String(wl[idx].keyCode || "").toUpperCase() && !k.revoked
+              )
+            : null;
+
         if (!keyRec) {
-          res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
-          res.end(`return error("[${BRAND_NAME}] Invalid or inactive key.")`);
-          return;
-        }
-        if (keyRec.scriptId && keyRec.scriptId !== scriptObj.id) {
-          res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
-          res.end(`return error("[${BRAND_NAME}] Key is not valid for this script.")`);
-          return;
-        }
-        if (keyRec.ownerId && providedUid && String(keyRec.ownerId) !== providedUid) {
-          res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
-          res.end(`return error("[${BRAND_NAME}] Discord ID mismatch.")`);
-          return;
-        }
-        if (keyRec.expiresAt && Date.now() > new Date(keyRec.expiresAt).getTime()) {
-          res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
-          res.end(`return error("[${BRAND_NAME}] Key has expired.")`);
-          return;
+          keyRec = {
+            id: `key_${crypto.randomBytes(5).toString("hex")}`,
+            code: generateUniqueLicenseKeyCode(),
+            scriptId: chosenScriptId,
+            claimedBy: discordId,
+            claimedByTag: `User_${discordId}`,
+            claimedAt: new Date().toISOString(),
+            resetCount: 0,
+            revoked: false,
+            ownerDiscordId: sessionUid,
+            createdAt: new Date().toISOString()
+          };
+          keys.push(keyRec);
         }
 
-        if (scriptObj.hwidLock !== false) {
-          if (!providedHwid) {
-            res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
-            res.end(`return error("[${BRAND_NAME}] HWID is required.")`);
-            return;
+        const entry = {
+          discordId,
+          tag: `User_${discordId}`,
+          keyCode: keyRec.code,
+          scriptId: chosenScriptId,
+          hwid: idx >= 0 ? wl[idx].hwid || "" : "",
+          lockedHwid: idx >= 0 ? wl[idx].lockedHwid || "" : "",
+          resetCount: idx >= 0 ? Number(wl[idx].resetCount || 0) : 0,
+          addedAt: new Date().toISOString()
+        };
+        if (idx >= 0) wl[idx] = entry;
+        else wl.push(entry);
+
+        syncAccountAndTenant(sessionUid, targetGuildId);
+        saveAppStateToDisk();
+        appendAuditLog(
+          "ADD_WHITELIST",
+          `${discordId} -> ${chosenScriptId} (Key: ${keyRec.code})`,
+          targetGuildId,
+          sessionUid
+        );
+        sendJsonResponse(res, 200, { ok: true, keyCode: keyRec.code });
+        return;
+      }
+
+      if (method === "DELETE" && pathname.startsWith("/api/whitelist/")) {
+        if (!sessionUid) {
+          sendJsonResponse(res, 401, {
+            error: "Please log in with Discord first!"
+          });
+          return;
+        }
+        const targetUserId = sanitizeSnowflakeId(
+          decodeURIComponent(pathname.replace("/api/whitelist/", ""))
+        );
+        const targetScriptFilter = sanitizeText(reqUrl.searchParams.get("scriptId") || "", "");
+        const targetGuildId = resolveRequestGuildId(req, reqUrl, null, sessionUser);
+        const nextWl = getWhitelistForGuild(targetGuildId, sessionUid).filter((w) => {
+          if (String(w.discordId) !== targetUserId) return true;
+          if (targetScriptFilter) {
+            return String(w.scriptId || "") !== targetScriptFilter;
           }
-          if (!keyRec.hwid) {
-            keyRec.hwid = providedHwid;
-            saveDb();
-            addAuditLog(keyRec.ownerId || providedUid || "loader", "hwid_bound", `Bound HWID to ${keyRec.key}`);
-          } else if (keyRec.hwid !== providedHwid) {
-            res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
-            res.end(`return error("[${BRAND_NAME}] HWID mismatch! Reset HWID to bind a new device.")`);
-            return;
+          return false;
+        });
+        const { acc, tenant } = resolveScopedWorkspace(targetGuildId, sessionUid);
+        if (acc) acc.whitelist = nextWl;
+        if (tenant) tenant.whitelist = nextWl;
+        syncAccountAndTenant(sessionUid, targetGuildId);
+        saveAppStateToDisk();
+        appendAuditLog(
+          "REMOVE_WHITELIST",
+          `${targetUserId} (${targetScriptFilter || "All"})`,
+          targetGuildId,
+          sessionUid
+        );
+        sendJsonResponse(res, 200, { ok: true });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/blacklist") {
+        if (!sessionUid) {
+          sendJsonResponse(res, 401, {
+            error: "Please log in with Discord first!"
+          });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const targetGuildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
+        const discordId = sanitizeSnowflakeId(body.discordId || "");
+        if (!discordId) {
+          sendJsonResponse(res, 400, { error: "Please enter a valid Discord ID." });
+          return;
+        }
+        const bl = getBlacklistForGuild(targetGuildId, sessionUid);
+        if (!bl.some((b) => String(b.discordId) === discordId)) {
+          bl.push({ discordId, addedAt: new Date().toISOString() });
+        }
+        syncAccountAndTenant(sessionUid, targetGuildId);
+        saveAppStateToDisk();
+        appendAuditLog("ADD_BLACKLIST", discordId, targetGuildId, sessionUid);
+        sendJsonResponse(res, 200, { ok: true });
+        return;
+      }
+
+      if (method === "DELETE" && pathname.startsWith("/api/blacklist/")) {
+        if (!sessionUid) {
+          sendJsonResponse(res, 401, {
+            error: "Please log in with Discord first!"
+          });
+          return;
+        }
+        const targetUserId = sanitizeSnowflakeId(
+          decodeURIComponent(pathname.replace("/api/blacklist/", ""))
+        );
+        const targetGuildId = resolveRequestGuildId(req, reqUrl, null, sessionUser);
+        const nextBl = getBlacklistForGuild(targetGuildId, sessionUid).filter(
+          (b) => String(b.discordId) !== targetUserId
+        );
+        const { acc, tenant } = resolveScopedWorkspace(targetGuildId, sessionUid);
+        if (acc) acc.blacklist = nextBl;
+        if (tenant) tenant.blacklist = nextBl;
+        syncAccountAndTenant(sessionUid, targetGuildId);
+        saveAppStateToDisk();
+        appendAuditLog("REMOVE_BLACKLIST", targetUserId, targetGuildId, sessionUid);
+        sendJsonResponse(res, 200, { ok: true });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/admin/api-keys") {
+        const body = await readJsonBody(req);
+        const targetGuildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
+        const planId = normalizePlanId(body.planId || "premium_1");
+        const label = sanitizeText(body.label, "");
+        const code = `ARX-API-${crypto.randomBytes(2).toString("hex").toUpperCase()}-${crypto
+          .randomBytes(2)
+          .toString("hex")
+          .toUpperCase()}`;
+
+        const record = {
+          id: `ak_${crypto.randomBytes(5).toString("hex")}`,
+          code,
+          planId,
+          label,
+          revoked: false,
+          createdAt: new Date().toISOString(),
+          usedByUser: null,
+          usedByGuildId: "",
+          usedAt: ""
+        };
+
+        APP_STATE.apiKeys.unshift(record);
+        saveAppStateToDisk();
+        appendAuditLog("CREATE_API_KEY", `${code} (${planId})`, targetGuildId || "", sessionUid);
+        sendJsonResponse(res, 201, { ok: true, apiKey: record });
+        return;
+      }
+
+      if (method === "DELETE" && pathname.startsWith("/api/admin/api-keys/")) {
+        const id = decodeURIComponent(pathname.replace("/api/admin/api-keys/", ""));
+        const removedApiKey = (APP_STATE.apiKeys || []).find((k) => k.id === id) || null;
+        APP_STATE.apiKeys = (APP_STATE.apiKeys || []).filter((k) => k.id !== id);
+
+        if (removedApiKey && removedApiKey.code) {
+          const targetCodeUpper = String(removedApiKey.code).toUpperCase();
+          if (APP_STATE.accounts && typeof APP_STATE.accounts === "object") {
+            for (const acc of Object.values(APP_STATE.accounts)) {
+              if (acc && String(acc.activeApiKeyCode || "").toUpperCase() === targetCodeUpper) {
+                acc.activeApiKeyCode = "";
+                acc.activePlan = "free";
+              }
+            }
+          }
+          if (APP_STATE.tenants && typeof APP_STATE.tenants === "object") {
+            for (const tenant of Object.values(APP_STATE.tenants)) {
+              if (tenant && String(tenant.activeApiKeyCode || "").toUpperCase() === targetCodeUpper) {
+                tenant.activeApiKeyCode = "";
+                tenant.activePlan = "free";
+              }
+            }
           }
         }
-      }
 
-      const payload = obfuscateLuaSource(scriptObj.sourceCode, scriptObj.obfuscationLevel);
-      res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
-      res.end(payload);
-      return;
-    }
-
-    if (req.method === "POST" && pathname === "/api/scripts") {
-      const body = await readBodyJson(req);
-      const actorId = sessionUser?.discordId || OWNER_DISCORD_ID || "dashboard";
-      const created = {
-        id: `scr_${crypto.randomBytes(5).toString("hex")}`,
-        name: String(body.name || "Untitled Script").trim(),
-        version: String(body.version || "1.0.0").trim(),
-        guildId: String(body.guildId || "").trim(),
-        obfuscationLevel: String(body.obfuscationLevel || "Heavy Multi-Layer VM"),
-        sourceCode: String(body.sourceCode || ""),
-        keyless: Boolean(body.keyless),
-        hwidLock: body.hwidLock !== false,
-        ownerId: actorId,
-        updatedAt: new Date().toISOString()
-      };
-      db.scripts.unshift(created);
-      addAuditLog(actorId, "script_created", `Created ${created.name} (v${created.version})`);
-      sendJson(res, 200, { ok: true, script: created, scripts: db.scripts, auditLogs: db.auditLogs });
-      return;
-    }
-
-    if (req.method === "PUT" && pathname.startsWith("/api/scripts/")) {
-      const scriptId = decodeURIComponent(pathname.replace("/api/scripts/", "").trim());
-      const body = await readBodyJson(req);
-      const target = db.scripts.find((s) => s.id === scriptId);
-      if (!target) {
-        sendJson(res, 404, { ok: false, error: "Script not found." });
+        saveAppStateToDisk();
+        appendAuditLog(
+          "DELETE_API_KEY",
+          removedApiKey ? `${removedApiKey.code} (Plan -> free)` : id,
+          removedApiKey && removedApiKey.usedByGuildId ? removedApiKey.usedByGuildId : "",
+          sessionUid
+        );
+        sendJsonResponse(res, 200, { ok: true });
         return;
       }
-      if (body.name !== undefined) target.name = String(body.name).trim();
-      if (body.version !== undefined) target.version = String(body.version).trim();
-      if (body.obfuscationLevel !== undefined) target.obfuscationLevel = String(body.obfuscationLevel);
-      if (body.sourceCode !== undefined) target.sourceCode = String(body.sourceCode);
-      if (body.keyless !== undefined) target.keyless = Boolean(body.keyless);
-      if (body.hwidLock !== undefined) target.hwidLock = Boolean(body.hwidLock);
-      target.updatedAt = new Date().toISOString();
-      const actorId = sessionUser?.discordId || OWNER_DISCORD_ID || "dashboard";
-      addAuditLog(actorId, "script_updated", `Updated ${target.name} (v${target.version})`);
-      sendJson(res, 200, { ok: true, script: target, scripts: db.scripts, auditLogs: db.auditLogs });
-      return;
-    }
 
-    if (req.method === "DELETE" && pathname.startsWith("/api/scripts/")) {
-      const scriptId = decodeURIComponent(pathname.replace("/api/scripts/", "").trim());
-      db.scripts = db.scripts.filter((s) => s.id !== scriptId);
-      saveDb();
-      sendJson(res, 200, { ok: true, scripts: db.scripts });
-      return;
-    }
-
-    if (req.method === "POST" && pathname === "/api/keys") {
-      const body = await readBodyJson(req);
-      const rec = generateKeyRecord(
-        String(body.scriptId || (db.scripts[0] ? db.scripts[0].id : "")),
-        String(body.ownerId || sessionUser?.discordId || "").trim(),
-        Number(body.daysValid ?? 30)
-      );
-      sendJson(res, 200, { ok: true, key: rec, keys: db.keys });
-      return;
-    }
-
-    if (req.method === "POST" && pathname.endsWith("/reset-hwid") && pathname.startsWith("/api/keys/")) {
-      const keyId = decodeURIComponent(pathname.replace("/api/keys/", "").replace("/reset-hwid", "").trim());
-      const rec = db.keys.find((k) => k.id === keyId);
-      if (!rec) {
-        sendJson(res, 404, { ok: false, error: "Key not found." });
-        return;
-      }
-      rec.hwid = "";
-      saveDb();
-      sendJson(res, 200, { ok: true, keys: db.keys });
-      return;
-    }
-
-    if (req.method === "DELETE" && pathname.startsWith("/api/keys/")) {
-      const keyId = decodeURIComponent(pathname.replace("/api/keys/", "").trim());
-      db.keys = db.keys.filter((k) => k.id !== keyId);
-      saveDb();
-      sendJson(res, 200, { ok: true, keys: db.keys });
-      return;
-    }
-
-    if (req.method === "POST" && pathname === "/api/panel-design") {
-      const body = await readBodyJson(req);
-      db.panelDesign = {
-        ...db.panelDesign,
-        title: body.title !== undefined ? String(body.title) : db.panelDesign.title,
-        description: body.description !== undefined ? String(body.description) : db.panelDesign.description,
-        imageUrl: body.imageUrl !== undefined ? String(body.imageUrl) : db.panelDesign.imageUrl,
-        footerText: body.footerText !== undefined ? String(body.footerText) : db.panelDesign.footerText,
-        buttons: {
-          ...db.panelDesign.buttons,
-          ...(body.buttons || {})
+      if (method === "POST" && pathname === "/api/plan/activate-api") {
+        if (!sessionUid) {
+          sendJsonResponse(res, 401, {
+            error: "Please log in with Discord first! You cannot activate a plan without logging in."
+          });
+          return;
         }
-      };
-      saveDb();
-      sendJson(res, 200, { ok: true, panelDesign: db.panelDesign });
-      return;
-    }
+        const body = await readJsonBody(req);
+        const apiKeyCode = sanitizeText(String(body.apiKey || ""), "").toUpperCase();
+        const targetGuildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
+        const foundApi = (APP_STATE.apiKeys || []).find(
+          (k) => String(k.code || "").toUpperCase() === apiKeyCode && !k.revoked
+        );
 
-    if (req.method === "POST" && pathname === "/api/panel/send") {
-      const body = await readBodyJson(req);
-      const channelId = String(body.channelId || "").trim();
-      if (!channelId) {
-        sendJson(res, 400, { ok: false, error: "Channel ID is required." });
+        if (!foundApi) {
+          sendJsonResponse(res, 400, { error: "API key not found or invalid." });
+          return;
+        }
+
+        const normPlan = normalizePlanId(foundApi.planId);
+        const customUserText = sanitizeText(String(body.discordUserInput || ""), "");
+        const actorInfo = customUserText
+          ? { userId: customUserText, username: customUserText, displayName: customUserText }
+          : sessionUser || null;
+        foundApi.usedByUser = actorInfo;
+        foundApi.usedByGuildId = targetGuildId || "";
+        foundApi.usedAt = new Date().toISOString();
+
+        const { acc, tenant } = resolveScopedWorkspace(targetGuildId, sessionUid);
+        if (acc) {
+          acc.activePlan = normPlan;
+          acc.activeApiKeyCode = foundApi.code;
+        }
+        if (tenant) {
+          tenant.activePlan = normPlan;
+          tenant.activeApiKeyCode = foundApi.code;
+        }
+        syncAccountAndTenant(sessionUid, targetGuildId);
+
+        saveAppStateToDisk();
+        appendAuditLog(
+          "ACTIVATE_API_PLAN",
+          `${foundApi.code} -> ${normPlan}`,
+          targetGuildId,
+          sessionUid
+        );
+        sendJsonResponse(res, 200, { ok: true, plan: getPlanMeta(normPlan) });
         return;
       }
-      const payload = buildPanelPayload(String(body.scriptId || ""), DISCORD_GUILD_ID);
-      await discordApiRequest("POST", `/channels/${channelId}/messages`, payload);
-      sendJson(res, 200, { ok: true });
-      return;
+
+      sendJsonResponse(res, 404, { error: "Not found" });
+    } catch (err) {
+      sendJsonResponse(res, 500, { error: err.message || "Internal server error" });
     }
+  });
+};
 
-    if (req.method === "POST" && pathname === "/api/plans") {
-      const body = await readBodyJson(req);
-      const newPlan = {
-        id: `plan_${crypto.randomBytes(4).toString("hex")}`,
-        name: String(body.name || "Custom Plan").trim(),
-        price: String(body.price || "0").trim(),
-        billing: String(body.billing || "Monthly").trim(),
-        maxScripts: Number(body.maxScripts || 10),
-        maxKeys: Number(body.maxKeys || 250),
-        hwidResetLimit: Number(body.hwidResetLimit || 10),
-        obfuscationLevel: String(body.obfuscationLevel || "Heavy Multi-Layer VM"),
-        description: String(body.description || "").trim()
-      };
-      db.plans.push(newPlan);
-      saveDb();
-      sendJson(res, 200, { ok: true, plans: db.plans });
-      return;
-    }
+const startKeepAlivePing = () => {
+  const selfUrl = sanitizeText(process.env.RENDER_EXTERNAL_URL || "", "");
+  if (!selfUrl) return;
+  setInterval(() => {
+    httpsJsonRequest(`${selfUrl.replace(/\/$/, "")}/health`, "GET").catch(() => {});
+  }, 4 * 60 * 1000);
+};
 
-    if (req.method === "POST" && pathname === "/api/plans/assign") {
-      const body = await readBodyJson(req);
-      const targetId = String(body.discordId || "").trim();
-      const planId = String(body.planId || "plan_free").trim();
-      const userRec = getOrCreateUser(targetId);
-      userRec.planId = planId;
-      saveDb();
-      sendJson(res, 200, { ok: true, discordId: targetId, planId });
-      return;
-    }
-
-    if (req.method === "POST" && pathname === "/api/admin-ids") {
-      const body = await readBodyJson(req);
-      const targetId = String(body.discordId || "").trim();
-      if (targetId && !db.authorizedAdminIds.includes(targetId)) {
-        db.authorizedAdminIds.push(targetId);
-        saveDb();
-      }
-      sendJson(res, 200, { ok: true, authorizedAdminIds: db.authorizedAdminIds });
-      return;
-    }
-
-    if (req.method === "DELETE" && pathname.startsWith("/api/admin-ids/")) {
-      const targetId = decodeURIComponent(pathname.replace("/api/admin-ids/", "").trim());
-      db.authorizedAdminIds = db.authorizedAdminIds.filter((id) => id !== targetId);
-      saveDb();
-      sendJson(res, 200, { ok: true, authorizedAdminIds: db.authorizedAdminIds });
-      return;
-    }
-
-    sendJson(res, 404, { ok: false, error: "Not found" });
-  } catch (err) {
-    console.error(`[${BRAND_NAME}] Server error:`, err);
-    sendJson(res, 500, { ok: false, error: err.message || "Internal server error" });
-  }
-});
-
-server.listen(PORT, async () => {
-  console.log(`[${BRAND_NAME}] Server listening on port ${PORT}`);
-  await registerSlashCommands();
+const httpServer = createHttpServer();
+httpServer.listen(PORT, "0.0.0.0", () => {
+  fetchBotUserIdentity();
+  startDiscordGatewayListener();
+  startKeepAlivePing();
 });
