@@ -438,15 +438,17 @@ const discordApiRequest = (endpoint, method = "GET", bodyObj = null) => {
 // ============================================================================
 // LUA LOADER & HWID LOCK GENERATOR
 // ============================================================================
-const buildUserLoaderSnippet = (guildState, discordId, baseUrl, licenseKey = "") => {
+const buildUserLoaderSnippet = (guildState, discordId, baseUrl, licenseKey = "", scriptId = "") => {
   const cleanUid = sanitizeSnowflakeId(discordId) || "0";
   const cleanKey = sanitizeText(licenseKey, "");
+  const cleanScriptId = sanitizeText(scriptId, "");
   const cleanBase = String(baseUrl || "").replace(/\/+$/, "");
   const endpoint = `${cleanBase}/api/loader/${encodeURIComponent(guildState.guildId || "default")}`;
   const lines = [
     "-- ARX AUTH Protected Loader (First-Device HWID Lock)",
     `local ARX_UID = "${escapeLuaString(cleanUid)}"`,
     `local ARX_KEY = "${escapeLuaString(cleanKey)}"`,
+    `local ARX_SCRIPT_ID = "${escapeLuaString(cleanScriptId)}"`,
     `local ARX_ENDPOINT = "${escapeLuaString(endpoint)}"`,
     "local function arxGetHwid()",
     '  local ok, hwid = pcall(function() return game:GetService("RbxAnalyticsService"):GetClientId() end)',
@@ -461,7 +463,7 @@ const buildUserLoaderSnippet = (guildState, discordId, baseUrl, licenseKey = "")
     "  return game:HttpGet(url)",
     "end",
     "local hwid = arxGetHwid()",
-    'local query = "?uid=" .. ARX_UID .. "&hwid=" .. tostring(hwid) .. (ARX_KEY ~= "" and ("&key=" .. ARX_KEY) or "")',
+    'local query = "?uid=" .. ARX_UID .. "&hwid=" .. tostring(hwid) .. (ARX_KEY ~= "" and ("&key=" .. ARX_KEY) or "") .. (ARX_SCRIPT_ID ~= "" and ("&scriptId=" .. ARX_SCRIPT_ID) or "")',
     "local payload = arxFetch(ARX_ENDPOINT .. query)",
     'assert(type(payload) == "string" and #payload > 0, "[ARX AUTH] Failed to reach authentication server.")',
     "local fn, compileErr = loadstring(payload)",
@@ -504,16 +506,17 @@ const wrapProtectedPayloadLua = (scriptRecord, discordId, hwid) => {
 // ============================================================================
 // DISCORD PANEL & INTERACTION HANDLER
 // ============================================================================
-const buildPanelComponents = (guildState) => {
+const buildPanelComponents = (guildState, selectedScriptId = "") => {
   const design = normalizePanelDesign(guildState.panelDesign);
   const gid = guildState.guildId || "default";
+  const scriptSuffix = selectedScriptId ? `:${encodeURIComponent(selectedScriptId)}` : "";
   const buttons = [];
   if (design.buttons.redeemKey.enabled) {
     buttons.push({
       type: 2,
       style: 3,
       label: design.buttons.redeemKey.label,
-      custom_id: `arx:${gid}:redeem_key`
+      custom_id: `arx:${gid}:redeem_key${scriptSuffix}`
     });
   }
   if (design.buttons.getScript.enabled) {
@@ -521,7 +524,7 @@ const buildPanelComponents = (guildState) => {
       type: 2,
       style: 1,
       label: design.buttons.getScript.label,
-      custom_id: `arx:${gid}:get_script`
+      custom_id: `arx:${gid}:get_script${scriptSuffix}`
     });
   }
   if (design.buttons.resetHwid.enabled) {
@@ -529,7 +532,7 @@ const buildPanelComponents = (guildState) => {
       type: 2,
       style: 4,
       label: design.buttons.resetHwid.label,
-      custom_id: `arx:${gid}:reset_hwid`
+      custom_id: `arx:${gid}:reset_hwid${scriptSuffix}`
     });
   }
   if (design.buttons.checkId.enabled) {
@@ -537,23 +540,37 @@ const buildPanelComponents = (guildState) => {
       type: 2,
       style: 2,
       label: design.buttons.checkId.label,
-      custom_id: `arx:${gid}:check_id`
+      custom_id: `arx:${gid}:check_id${scriptSuffix}`
     });
   }
   return buttons.length > 0 ? [{ type: 1, components: buttons }] : [];
 };
 
-const buildPanelEmbed = (guildState) => {
+const buildPanelEmbed = (guildState, selectedScript = null) => {
   const design = normalizePanelDesign(guildState.panelDesign);
   const planSummary = getUserPlan(guildState.ownerId).plan;
+  const fields = [
+    { name: "🛡️ Protection", value: "ARX AUTH Loader + First-Device HWID Lock", inline: true },
+    { name: "📦 Active Plan", value: `${planSummary.name} (${planSummary.price})`, inline: true }
+  ];
+  if (selectedScript) {
+    fields.push({
+      name: "📜 Selected Script",
+      value: `${selectedScript.name} (\`v${selectedScript.version || "1.0.0"}\`)`,
+      inline: true
+    });
+  } else if (Array.isArray(guildState.scripts) && guildState.scripts.length > 0) {
+    fields.push({
+      name: "📜 Available Scripts",
+      value: guildState.scripts.slice(0, 5).map((s) => `• ${s.name}`).join("\n"),
+      inline: false
+    });
+  }
   const embed = {
     title: design.title,
     description: design.description,
     color: design.accentColor || 0x8b5cf6,
-    fields: [
-      { name: "🛡️ Protection", value: "ARX AUTH Loader + First-Device HWID Lock", inline: true },
-      { name: "📦 Active Plan", value: `${planSummary.name} (${planSummary.price})`, inline: true }
-    ],
+    fields,
     footer: { text: design.footerText }
   };
   if (design.imageUrl && /^https?:\/\//i.test(design.imageUrl)) {
@@ -562,18 +579,21 @@ const buildPanelEmbed = (guildState) => {
   return embed;
 };
 
-const sendDiscordPanelMessage = async (guildState, channelId) => {
+const sendDiscordPanelMessage = async (guildState, channelId, selectedScriptId = "") => {
   const targetChannel = sanitizeSnowflakeId(channelId);
   if (!targetChannel) {
     throw new Error("Please select a valid Discord text channel ID.");
   }
-  const embed = buildPanelEmbed(guildState);
-  const components = buildPanelComponents(guildState);
+  const selectedScript = selectedScriptId
+    ? (guildState.scripts || []).find((s) => s.id === selectedScriptId) || null
+    : null;
+  const embed = buildPanelEmbed(guildState, selectedScript);
+  const components = buildPanelComponents(guildState, selectedScript ? selectedScript.id : "");
   const payload = {
     embeds: [embed],
     components
   };
-  if (guildState.panelMessageId && guildState.panelChannelId === targetChannel) {
+  if (guildState.panelMessageId && guildState.panelChannelId === targetChannel && !selectedScriptId) {
     try {
       const patched = await discordApiRequest(
         `/channels/${targetChannel}/messages/${guildState.panelMessageId}`,
@@ -588,8 +608,10 @@ const sendDiscordPanelMessage = async (guildState, channelId) => {
     }
   }
   const created = await discordApiRequest(`/channels/${targetChannel}/messages`, "POST", payload);
-  guildState.panelChannelId = targetChannel;
-  guildState.panelMessageId = created.data && created.data.id ? String(created.data.id) : "";
+  if (!selectedScriptId) {
+    guildState.panelChannelId = targetChannel;
+    guildState.panelMessageId = created.data && created.data.id ? String(created.data.id) : "";
+  }
   return created.data;
 };
 
@@ -627,7 +649,29 @@ const handleDiscordInteraction = async (interaction) => {
     return;
   }
 
-  // Slash commands: /id [discord_id] and /arx-panel
+  // Autocomplete handler for /panel and /arx-panel script option
+  if (type === 4 && interaction.data) {
+    const options = Array.isArray(interaction.data.options) ? interaction.data.options : [];
+    const focusedOpt = options.find((o) => o && o.focused) || options[0] || {};
+    const queryText = String(focusedOpt.value || "").toLowerCase().trim();
+    const matchingScripts = (guildState.scripts || [])
+      .filter((s) => !queryText || String(s.name || "").toLowerCase().includes(queryText) || String(s.id || "").toLowerCase().includes(queryText))
+      .slice(0, 25)
+      .map((s) => ({
+        name: `${s.name} (v${s.version || "1.0.0"}${s.keyless ? " • Keyless" : ""})`.slice(0, 100),
+        value: String(s.id).slice(0, 100)
+      }));
+
+    await discordApiRequest(`/interactions/${interaction.id}/${interaction.token}/callback`, "POST", {
+      type: 8,
+      data: {
+        choices: matchingScripts
+      }
+    });
+    return;
+  }
+
+  // Slash commands: /id [discord_id], /panel [script], and /arx-panel [script]
   if (type === 2 && interaction.data && interaction.data.name) {
     const cmdName = String(interaction.data.name).toLowerCase();
     if (cmdName === "id") {
@@ -659,7 +703,7 @@ const handleDiscordInteraction = async (interaction) => {
       return;
     }
 
-    if (cmdName === "arx-panel") {
+    if (cmdName === "panel" || cmdName === "arx-panel") {
       const isAuthorized =
         (userId && guildState.ownerId === userId) ||
         (userId && guildState.authorizedAdminIds.includes(userId)) ||
@@ -669,10 +713,24 @@ const handleDiscordInteraction = async (interaction) => {
         await replyEphemeral(`❌ **ID Check Failed:** Discord ID \`${userId}\` is not authorized to deploy the panel.`);
         return;
       }
+      const options = Array.isArray(interaction.data.options) ? interaction.data.options : [];
+      const scriptOption = options.find((o) => o.name === "script");
+      const chosenScriptRaw = scriptOption && scriptOption.value ? String(scriptOption.value) : "";
+      const matchedScript = chosenScriptRaw
+        ? (guildState.scripts || []).find(
+            (s) => s.id === chosenScriptRaw || String(s.name || "").toLowerCase() === chosenScriptRaw.toLowerCase()
+          )
+        : null;
+      const chosenScriptId = matchedScript ? matchedScript.id : chosenScriptRaw;
+
       const chId = sanitizeSnowflakeId(interaction.channel_id);
-      await sendDiscordPanelMessage(guildState, chId);
+      await sendDiscordPanelMessage(guildState, chId, chosenScriptId);
       saveAppState();
-      await replyEphemeral("✅ **ARX AUTH Panel** has been posted to this channel.");
+      await replyEphemeral(
+        chosenScriptId
+          ? `✅ **ARX AUTH Panel** has been posted to this channel with script \`${matchedScript ? matchedScript.name : chosenScriptId}\`.`
+          : "✅ **ARX AUTH Panel** has been posted to this channel."
+      );
       return;
     }
   }
@@ -692,6 +750,7 @@ const handleDiscordInteraction = async (interaction) => {
       return;
     }
     const action = parts[2] || "";
+    const boundScriptId = parts[3] ? decodeURIComponent(parts[3]) : "";
 
     if (action === "redeem_key") {
       await discordApiRequest(`/interactions/${interaction.id}/${interaction.token}/callback`, "POST", {
@@ -723,7 +782,12 @@ const handleDiscordInteraction = async (interaction) => {
 
     if (action === "get_script") {
       const wlEntry = guildState.whitelist.find((w) => w.discordId === userId && !w.banned);
-      const hasKeylessScript = guildState.scripts.some((s) => s.keyless === true);
+      const targetScript = boundScriptId
+        ? (guildState.scripts || []).find((s) => s.id === boundScriptId)
+        : null;
+      const hasKeylessScript = targetScript
+        ? Boolean(targetScript.keyless)
+        : guildState.scripts.some((s) => s.keyless === true);
       if (!wlEntry && !hasKeylessScript) {
         await replyEphemeral(
           `❌ **ID Check Failed:** Discord ID \`${userId}\` is not whitelisted on this server. Click **${guildState.panelDesign.buttons.redeemKey.label}** first.`
@@ -735,7 +799,7 @@ const handleDiscordInteraction = async (interaction) => {
         return;
       }
       const keyCode = wlEntry && wlEntry.keyCode && wlEntry.keyCode !== "MANUAL-WL" ? wlEntry.keyCode : "";
-      const loaderCode = buildUserLoaderSnippet(guildState, userId, baseUrl, keyCode);
+      const loaderCode = buildUserLoaderSnippet(guildState, userId, baseUrl, keyCode, boundScriptId);
       await replyEphemeral(
         `📜 **Your ARX AUTH Loader (Bound to ID \`${userId}\`):**\n\`\`\`lua\n${loaderCode}\n\`\`\`\n🔒 *First-device HWID lock is active upon execution.*`
       );
@@ -900,6 +964,13 @@ const syncBotGuildsList = async () => {
 const registerSlashCommands = async (applicationId) => {
   if (!applicationId || !DISCORD_BOT_TOKEN) return;
   try {
+    const scriptOptionSpec = {
+      name: "script",
+      description: "Select a script from your ARX AUTH dashboard",
+      type: 3,
+      required: false,
+      autocomplete: true
+    };
     await discordApiRequest(`/applications/${applicationId}/commands`, "PUT", [
       {
         name: "id",
@@ -915,9 +986,16 @@ const registerSlashCommands = async (applicationId) => {
         ]
       },
       {
+        name: "panel",
+        description: "Select a script from your dashboard and post the ARX AUTH panel",
+        type: 1,
+        options: [scriptOptionSpec]
+      },
+      {
         name: "arx-panel",
         description: "Post the ARX AUTH license & script control panel in this channel",
-        type: 1
+        type: 1,
+        options: [scriptOptionSpec]
       }
     ]);
   } catch (err) {
@@ -2534,6 +2612,7 @@ const server = http.createServer(async (req, res) => {
       const uid = sanitizeSnowflakeId(reqUrl.searchParams.get("uid"));
       const incomingHwid = sanitizeHwid(reqUrl.searchParams.get("hwid"));
       const keyParam = sanitizeText(reqUrl.searchParams.get("key") || "", "").toUpperCase();
+      const requestedScriptId = sanitizeText(reqUrl.searchParams.get("scriptId") || "", "");
 
       const luaReject = (msg) =>
         sendLuaText(
@@ -2552,7 +2631,10 @@ const server = http.createServer(async (req, res) => {
           : null;
 
       const targetScript =
-        guildState.scripts.find((s) => !s.keyless) || guildState.scripts[0] || null;
+        (requestedScriptId && guildState.scripts.find((s) => s.id === requestedScriptId)) ||
+        guildState.scripts.find((s) => !s.keyless) ||
+        guildState.scripts[0] ||
+        null;
       if (!targetScript) {
         return luaReject("No script configured on this ARX AUTH server.");
       }
