@@ -2916,14 +2916,14 @@ const renderDashboardHtml = () => {
   <title>ARX AUTH • License & Script Guard</title>
   <style>
     :root {
-      --bg: #070b14;
-      --surface: #0f172a;
-      --surface-2: #162033;
-      --border: rgba(148, 163, 184, 0.16);
+      --bg: #080511;
+      --surface: #120c22;
+      --surface-2: #1c1333;
+      --border: rgba(168, 85, 247, 0.22);
       --text: #f8fafc;
-      --muted: #94a3b8;
-      --primary: #6366f1;
-      --primary-2: #4f46e5;
+      --muted: #b3a5c9;
+      --primary: #9333ea;
+      --primary-2: #7e22ce;
       --success: #10b981;
       --danger: #ef4444;
       --warning: #f59e0b;
@@ -2931,15 +2931,15 @@ const renderDashboardHtml = () => {
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
       font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      background: radial-gradient(circle at top right, rgba(99, 102, 241, 0.14), transparent 45%), var(--bg);
+      background: radial-gradient(circle at top right, rgba(147, 51, 234, 0.2), transparent 45%), radial-gradient(circle at bottom left, rgba(88, 28, 135, 0.22), transparent 50%), var(--bg);
       color: var(--text);
       min-height: 100vh;
       display: flex;
     }
     .sidebar {
       width: 260px;
-      background: rgba(15, 23, 42, 0.94);
-      border-right: 1px solid var(--border);
+      background: linear-gradient(180deg, rgba(18, 10, 36, 0.97) 0%, rgba(9, 5, 18, 0.99) 100%);
+      border-right: 1px solid rgba(168, 85, 247, 0.25);
       padding: 18px 14px;
       display: flex;
       flex-direction: column;
@@ -2958,8 +2958,8 @@ const renderDashboardHtml = () => {
       width: 38px;
       height: 38px;
       border-radius: 50%;
-      border: 1px solid rgba(99, 102, 241, 0.45);
-      background: rgba(30, 41, 59, 0.95);
+      border: 1px solid rgba(168, 85, 247, 0.5);
+      background: rgba(28, 17, 54, 0.95);
       color: #f8fafc;
       display: inline-flex;
       align-items: center;
@@ -2981,11 +2981,11 @@ const renderDashboardHtml = () => {
       top: 64px;
       right: 18px;
       width: 265px;
-      background: #111827;
-      border: 1px solid rgba(148, 163, 184, 0.25);
+      background: #140d26;
+      border: 1px solid rgba(168, 85, 247, 0.35);
       border-radius: 14px;
       padding: 14px;
-      box-shadow: 0 16px 36px rgba(0, 0, 0, 0.55);
+      box-shadow: 0 16px 36px rgba(0, 0, 0, 0.65);
       z-index: 9500;
       display: none;
     }
@@ -2998,15 +2998,15 @@ const renderDashboardHtml = () => {
       gap: 12px;
       padding: 8px 10px;
       border-radius: 14px;
-      background: rgba(99, 102, 241, 0.12);
-      border: 1px solid rgba(99, 102, 241, 0.28);
+      background: rgba(147, 51, 234, 0.16);
+      border: 1px solid rgba(168, 85, 247, 0.35);
       flex: 1;
     }
     .brand-icon {
       width: 38px;
       height: 38px;
       border-radius: 11px;
-      background: linear-gradient(135deg, #6366f1, #8b5cf6);
+      background: linear-gradient(135deg, #9333ea, #581c87);
       display: grid;
       place-items: center;
       font-weight: 800;
@@ -3032,10 +3032,10 @@ const renderDashboardHtml = () => {
       gap: 10px;
       transition: 0.15s ease;
     }
-    .nav-btn:hover { background: rgba(255,255,255,0.04); color: var(--text); }
+    .nav-btn:hover { background: rgba(147, 51, 234, 0.1); color: var(--text); }
     .nav-btn.active {
-      background: rgba(99, 102, 241, 0.16);
-      border-color: rgba(99, 102, 241, 0.35);
+      background: linear-gradient(90deg, rgba(147, 51, 234, 0.28), rgba(88, 28, 135, 0.14));
+      border-color: rgba(168, 85, 247, 0.45);
       color: #fff;
     }
     .main-area {
@@ -3052,7 +3052,7 @@ const renderDashboardHtml = () => {
       gap: 12px;
       padding: 14px 22px;
       border-bottom: 1px solid var(--border);
-      background: rgba(15, 23, 42, 0.72);
+      background: rgba(14, 9, 28, 0.82);
       backdrop-filter: blur(10px);
     }
     .topbar-left { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
@@ -3134,8 +3134,8 @@ const renderDashboardHtml = () => {
       border: 1px solid var(--border);
     }
     .preview-box {
-      background: #1e1f22;
-      border-left: 4px solid #6366f1;
+      background: #140d24;
+      border-left: 4px solid #9333ea;
       border-radius: 10px;
       padding: 14px;
       display: flex;
@@ -3158,14 +3158,14 @@ const renderDashboardHtml = () => {
       position: fixed;
       bottom: 20px;
       right: 20px;
-      background: #1e293b;
+      background: #1c1133;
       color: #fff;
-      border: 1px solid rgba(99, 102, 241, 0.45);
+      border: 1px solid rgba(168, 85, 247, 0.5);
       padding: 11px 16px;
       border-radius: 12px;
       font-size: 13px;
       font-weight: 600;
-      box-shadow: 0 12px 28px rgba(0, 0, 0, 0.45);
+      box-shadow: 0 12px 28px rgba(0, 0, 0, 0.55);
       opacity: 0;
       transform: translateY(10px);
       transition: 0.2s ease;
@@ -3277,6 +3277,12 @@ const renderDashboardHtml = () => {
             <div class="field-group">
               <label for="panelChannelInput">Panel Channel ID</label>
               <input id="panelChannelInput" type="text" placeholder="e.g. 123456789012345679" />
+            </div>
+            <div class="field-group">
+              <label for="panelScriptSelect">Panel Script (Optional)</label>
+              <select id="panelScriptSelect">
+                <option value="">Default Panel (All / Unbound)</option>
+              </select>
             </div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
               <button id="saveGuildSettingsBtn" class="btn btn-primary">Save Settings</button>
@@ -3957,6 +3963,27 @@ const renderDashboardHtml = () => {
       document.getElementById("keyScriptSelect").innerHTML = scriptOptionsHtml;
       document.getElementById("wlScriptSelect").innerHTML = scriptOptionsHtml;
 
+      const panelScriptSelectEl = document.getElementById("panelScriptSelect");
+      if (panelScriptSelectEl) {
+        const prevSelectedPanelScript = panelScriptSelectEl.value || "";
+        const panelScriptOptionsHtml =
+          "<option value=''>Default Panel (All / Unbound)</option>" +
+          scripts
+            .map(
+              (s) =>
+                "<option value='" +
+                escapeHtmlClient(s.id) +
+                "'>" +
+                escapeHtmlClient(s.name) +
+                "</option>"
+            )
+            .join("");
+        panelScriptSelectEl.innerHTML = panelScriptOptionsHtml;
+        if (prevSelectedPanelScript && scripts.some((s) => s.id === prevSelectedPanelScript)) {
+          panelScriptSelectEl.value = prevSelectedPanelScript;
+        }
+      }
+
       document.getElementById("scriptsTableBody").innerHTML = scripts
         .map(function (s) {
           const modeLabel = s.mode === "url" ? "URL" : s.mode === "file" ? "File" : "Code";
@@ -4327,8 +4354,10 @@ const renderDashboardHtml = () => {
         try {
           const guildId = document.getElementById("guildIdInput").value.trim();
           const channelId = document.getElementById("panelChannelInput").value.trim();
-          await apiRequest("/api/panel/send", "POST", { guildId, channelId });
-          showToast("Panel sent to channel");
+          const panelScriptSel = document.getElementById("panelScriptSelect");
+          const scriptId = panelScriptSel ? panelScriptSel.value.trim() : "";
+          await apiRequest("/api/panel/send", "POST", { guildId, channelId, scriptId });
+          showToast(scriptId ? "Script-specific panel sent to channel" : "Panel sent to channel");
           await refreshDashboardSnapshot();
         } catch (err) {
           showToast(err.message);
