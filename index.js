@@ -36,7 +36,7 @@ const DEFAULT_PLANS = [
     maxKeys: 25,
     hwidResetLimit: 2,
     obfuscationLevel: "Standard VM",
-    description: "Essential ARX AUTH protection for small Roblox scripts."
+    description: "Essential ARX AUTH protection for Roblox scripts."
   },
   {
     id: "plan_pro",
@@ -126,7 +126,12 @@ const loadDb = () => {
       users: parsed.users && typeof parsed.users === "object" ? parsed.users : {},
       plans: Array.isArray(parsed.plans) && parsed.plans.length ? parsed.plans : fallback.plans,
       authorizedAdminIds: Array.isArray(parsed.authorizedAdminIds)
-        ? Array.from(new Set([...parsed.authorizedAdminIds.map(String), ...(OWNER_DISCORD_ID ? [OWNER_DISCORD_ID] : [])]))
+        ? Array.from(
+            new Set([
+              ...parsed.authorizedAdminIds.map(String),
+              ...(OWNER_DISCORD_ID ? [OWNER_DISCORD_ID] : [])
+            ])
+          )
         : fallback.authorizedAdminIds,
       panelDesign: {
         ...fallback.panelDesign,
@@ -177,6 +182,16 @@ const isAdminId = (discordId) => {
   if (!idStr) return false;
   if (OWNER_DISCORD_ID && idStr === OWNER_DISCORD_ID) return true;
   return db.authorizedAdminIds.includes(idStr);
+};
+
+const getAvatarUrl = (discordId, avatarHash) => {
+  if (!discordId) return "";
+  if (avatarHash) {
+    const ext = String(avatarHash).startsWith("a_") ? "gif" : "png";
+    return `https://cdn.discordapp.com/avatars/${discordId}/${avatarHash}.${ext}?size=128`;
+  }
+  const idx = Number(BigInt(discordId) % 5n);
+  return `https://cdn.discordapp.com/embed/avatars/${idx}.png`;
 };
 
 const getOrCreateUser = (discordId, profile = {}) => {
@@ -357,14 +372,14 @@ const SLASH_COMMANDS = [
       {
         name: "script",
         description: "Select a script from your ARX AUTH dashboard",
-        type: 3, // STRING
+        type: 3,
         required: false,
         autocomplete: true
       },
       {
         name: "channel",
         description: "Target channel ID (defaults to current channel)",
-        type: 3, // STRING
+        type: 3,
         required: false
       }
     ]
@@ -376,13 +391,13 @@ const SLASH_COMMANDS = [
       {
         name: "user",
         description: "Target Discord user to inspect ID for",
-        type: 6, // USER
+        type: 6,
         required: false
       },
       {
         name: "raw_id",
         description: "Or type/paste a Discord ID directly",
-        type: 3, // STRING
+        type: 3,
         required: false
       }
     ]
@@ -519,7 +534,6 @@ const handleInteraction = async (interaction, baseUrl) => {
     });
   }
 
-  // AUTOCOMPLETE FOR /panel script:
   if (interaction.type === 4) {
     const focused = (interaction.data?.options || []).find((o) => o.focused);
     const query = String(focused?.value || "").toLowerCase();
@@ -532,13 +546,9 @@ const handleInteraction = async (interaction, baseUrl) => {
         value: s.id
       }));
 
-    return {
-      type: 8,
-      data: { choices }
-    };
+    return { type: 8, data: { choices } };
   }
 
-  // SLASH COMMANDS (/panel and /id)
   if (interaction.type === 2) {
     const cmdName = interaction.data?.name;
     if (cmdName === "panel") {
@@ -561,17 +571,10 @@ const handleInteraction = async (interaction, baseUrl) => {
         await discordApiRequest("POST", `/channels/${targetChannelId}/messages`, payload);
         return {
           type: 4,
-          data: {
-            flags: 64,
-            content: `✅ **${BRAND_NAME}** panel sent to <#${targetChannelId}>.`
-          }
+          data: { flags: 64, content: `✅ **${BRAND_NAME}** panel sent to <#${targetChannelId}>.` }
         };
       }
-
-      return {
-        type: 4,
-        data: payload
-      };
+      return { type: 4, data: payload };
     }
 
     if (cmdName === "id") {
@@ -608,7 +611,6 @@ const handleInteraction = async (interaction, baseUrl) => {
     }
   }
 
-  // BUTTON INTERACTIONS
   if (interaction.type === 3) {
     const customId = String(interaction.data?.custom_id || "");
     const [action, scriptTag] = customId.split(":");
@@ -635,22 +637,20 @@ const handleInteraction = async (interaction, baseUrl) => {
           data: { flags: 64, content: `❌ No script found in **${BRAND_NAME}** dashboard.` }
         };
       }
-      if (!scriptObj.keyless) {
-        const existing = db.keys.find(
-          (k) => k.scriptId === scriptObj.id && String(k.ownerId) === actorId && k.active
-        );
-        const keyRec = existing || generateKeyRecord(scriptObj.id, actorId, 30);
-        addAuditLog(actorId, "discord_get_key", `Issued key ${keyRec.key} for ${scriptObj.name}`);
-        return {
-          type: 4,
-          data: {
-            flags: 64,
-            content: `🔑 **${BRAND_NAME} Key Issued**\n• Discord ID: \`${actorId}\`\n• Script: **${scriptObj.name}**\n• Key: \`${keyRec.key}\`\n• HWID Lock: ${
-              keyRec.hwid ? `Bound to \`${keyRec.hwid}\`` : "Unbound (locks to your first device on first run)"
-            }`
-          }
-        };
-      }
+      const existing = db.keys.find(
+        (k) => k.scriptId === scriptObj.id && String(k.ownerId) === actorId && k.active
+      );
+      const keyRec = existing || generateKeyRecord(scriptObj.id, actorId, 30);
+      addAuditLog(actorId, "discord_get_key", `Issued key ${keyRec.key} for ${scriptObj.name}`);
+      return {
+        type: 4,
+        data: {
+          flags: 64,
+          content: `🔑 **${BRAND_NAME} Key Issued**\n• Discord ID: \`${actorId}\`\n• Script: **${scriptObj.name}**\n• Key: \`${keyRec.key}\`\n• HWID Lock: ${
+            keyRec.hwid ? `Bound to \`${keyRec.hwid}\`` : "Unbound (locks to your first device on first run)"
+          }`
+        }
+      };
     }
 
     if (action === "arx_redeem_key") {
@@ -683,10 +683,7 @@ const handleInteraction = async (interaction, baseUrl) => {
       if (!userKeys.length) {
         return {
           type: 4,
-          data: {
-            flags: 64,
-            content: `❌ No keys found bound to Discord ID \`${actorId}\`.`
-          }
+          data: { flags: 64, content: `❌ No keys found bound to Discord ID \`${actorId}\`.` }
         };
       }
       userKeys.forEach((k) => {
@@ -729,7 +726,6 @@ const handleInteraction = async (interaction, baseUrl) => {
     }
   }
 
-  // MODAL SUBMIT INTERACTIONS
   if (interaction.type === 5) {
     const customId = String(interaction.data?.custom_id || "");
     if (customId.startsWith("arx_modal_redeem:")) {
@@ -769,20 +765,20 @@ const handleInteraction = async (interaction, baseUrl) => {
     }
   }
 
-  return {
-    type: 4,
-    data: { flags: 64, content: `ℹ️ ${BRAND_NAME} interaction received.` }
-  };
+  return { type: 4, data: { flags: 64, content: `ℹ️ ${BRAND_NAME} interaction received.` } };
 };
 
 // ============================================================================
-// DASHBOARD HTML (DARK PURPLE & BLACK, ?admin=1 PLAN MANAGER, BUTTON CONFIG)
+// CLASSIC ARX AUTH DASHBOARD HTML (AVATAR, WORKING BUTTONS, PURPLE & BLACK)
 // ============================================================================
 const renderDashboardHtml = (sessionUser, baseUrl, isAdminMode) => {
   const discordId = sessionUser ? String(sessionUser.discordId) : "GUEST_ID";
   const displayName = sessionUser
     ? sessionUser.globalName || sessionUser.username || `User_${discordId.slice(-4)}`
     : "Guest User";
+  const avatarUrl = sessionUser
+    ? getAvatarUrl(discordId, sessionUser.avatar)
+    : "https://cdn.discordapp.com/embed/avatars/0.png";
   const userObj = sessionUser ? getOrCreateUser(discordId) : null;
   const currentPlan = sessionUser ? getUserPlan(discordId) : DEFAULT_PLANS[0];
 
@@ -797,1107 +793,777 @@ const renderDashboardHtml = (sessionUser, baseUrl, isAdminMode) => {
           username: sessionUser.username || "",
           globalName: displayName,
           avatar: sessionUser.avatar || "",
+          avatarUrl,
           planId: currentPlan.id,
           hwidResetsUsed: userObj ? Number(userObj.hwidResetsUsed || 0) : 0
         }
-      : null,
+      : {
+          discordId: "GUEST_ID",
+          username: "guest",
+          globalName: "Guest User",
+          avatar: "",
+          avatarUrl: "https://cdn.discordapp.com/embed/avatars/0.png",
+          planId: "plan_free",
+          hwidResetsUsed: 0
+        },
     scripts: db.scripts,
     keys: db.keys,
     plans: db.plans,
     authorizedAdminIds: db.authorizedAdminIds,
     panelDesign: db.panelDesign,
     auditLogs: db.auditLogs
-  }).replace(/</g, "\\u003c");
+  });
 
   return `<!DOCTYPE html>
-<html lang="en" class="dark">
+<html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ARX AUTH — Script Protection & HWID Dashboard</title>
+  <title>ARX AUTH — Control Panel</title>
   <style>
     :root {
-      --bg-primary: #07050c;
-      --bg-elevated: #0e0a18;
-      --bg-card: #130d21;
-      --bg-input: #19112c;
-      --border-subtle: rgba(168, 85, 247, 0.22);
-      --border-strong: rgba(192, 132, 252, 0.45);
-      --text-primary: #f5f3ff;
-      --text-secondary: #b8aed6;
-      --accent-purple: #8b5cf6;
-      --accent-purple-bright: #a855f7;
-      --accent-glow: rgba(139, 92, 246, 0.35);
-      --success: #22c55e;
+      --bg: #07050d;
+      --surface: #100b1e;
+      --surface-2: #17102b;
+      --border: rgba(168, 85, 247, 0.25);
+      --border-hi: rgba(192, 132, 252, 0.55);
+      --text: #f5f3ff;
+      --muted: #b5aad6;
+      --accent: #8b5cf6;
+      --accent-2: #a855f7;
       --danger: #ef4444;
-      --warning: #eab308;
+      --ok: #22c55e;
     }
-
     * { box-sizing: border-box; margin: 0; padding: 0; }
-
     body {
-      font-family: Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      background: radial-gradient(circle at 15% 10%, rgba(139, 92, 246, 0.16), transparent 45%),
-                  radial-gradient(circle at 85% 0%, rgba(168, 85, 247, 0.12), transparent 40%),
-                  var(--bg-primary);
-      color: var(--text-primary);
-      min-height: 100vh;
-      line-height: 1.5;
-    }
-
-    .app-shell {
-      display: flex;
+      font-family: Inter, system-ui, -apple-system, sans-serif;
+      background: radial-gradient(circle at 20% 0%, rgba(139, 92, 246, 0.18), transparent 45%), var(--bg);
+      color: var(--text);
       min-height: 100vh;
     }
-
+    .layout { display: flex; min-height: 100vh; }
     .sidebar {
-      width: 265px;
-      background: var(--bg-elevated);
-      border-right: 1px solid var(--border-subtle);
-      padding: 22px 16px;
+      width: 255px;
+      background: var(--surface);
+      border-right: 1px solid var(--border);
+      padding: 18px 14px;
       display: flex;
       flex-direction: column;
-      gap: 18px;
+      gap: 14px;
       flex-shrink: 0;
     }
-
-    .brand-box {
+    .logo {
       display: flex;
       align-items: center;
-      gap: 12px;
-      padding: 10px 12px;
-      border-radius: 14px;
-      background: linear-gradient(135deg, rgba(139, 92, 246, 0.22), rgba(19, 13, 33, 0.9));
-      border: 1px solid var(--border-strong);
-      box-shadow: 0 0 24px var(--accent-glow);
-    }
-
-    .brand-badge {
-      width: 38px;
-      height: 38px;
-      border-radius: 10px;
-      background: linear-gradient(135deg, #a855f7, #6d28d9);
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      font-weight: 800;
-      font-size: 14px;
-      color: #ffffff;
-      letter-spacing: 0.5px;
-    }
-
-    .brand-title { font-size: 16px; font-weight: 800; letter-spacing: 0.6px; }
-    .brand-sub { font-size: 11px; color: var(--text-secondary); }
-
-    .nav-list { display: flex; flex-direction: column; gap: 6px; }
-
-    .nav-btn {
-      width: 100%;
-      text-align: left;
-      background: transparent;
-      border: 1px solid transparent;
-      color: var(--text-secondary);
-      padding: 10px 13px;
-      border-radius: 11px;
-      font-size: 13.5px;
-      font-weight: 600;
-      cursor: pointer;
-      transition: all 0.16s ease;
-    }
-
-    .nav-btn:hover {
-      background: rgba(139, 92, 246, 0.12);
-      color: var(--text-primary);
-    }
-
-    .nav-btn.active {
-      background: linear-gradient(90deg, rgba(139, 92, 246, 0.28), rgba(139, 92, 246, 0.08));
-      border-color: var(--border-strong);
-      color: #ffffff;
-      box-shadow: 0 0 18px rgba(139, 92, 246, 0.22);
-    }
-
-    .profile-card {
-      margin-top: auto;
-      background: var(--bg-card);
-      border: 1px solid var(--border-subtle);
-      border-radius: 14px;
-      padding: 14px;
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-    }
-
-    .profile-name { font-weight: 700; font-size: 14px; }
-    .profile-id { font-size: 12px; color: var(--text-secondary); font-family: monospace; }
-    .plan-pill {
-      display: inline-block;
-      align-self: flex-start;
-      padding: 3px 9px;
-      border-radius: 999px;
-      font-size: 11px;
-      font-weight: 700;
-      background: rgba(168, 85, 247, 0.22);
-      color: #e9d5ff;
-      border: 1px solid rgba(192, 132, 252, 0.45);
-    }
-
-    .main-area {
-      flex: 1;
-      padding: 26px;
-      max-width: 1280px;
-      width: 100%;
-      margin: 0 auto;
-    }
-
-    .top-bar {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      flex-wrap: wrap;
-      gap: 14px;
-      margin-bottom: 22px;
-    }
-
-    .page-heading { font-size: 22px; font-weight: 800; }
-    .page-desc { font-size: 13px; color: var(--text-secondary); }
-
-    .actions-row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
-
-    .btn {
-      padding: 9px 15px;
-      border-radius: 10px;
-      border: 1px solid var(--border-strong);
-      background: var(--bg-card);
-      color: var(--text-primary);
-      font-size: 13px;
-      font-weight: 600;
-      cursor: pointer;
-      transition: all 0.15s ease;
-      text-decoration: none;
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-    }
-
-    .btn:hover { background: rgba(139, 92, 246, 0.22); }
-
-    .btn-primary {
-      background: linear-gradient(135deg, #8b5cf6, #6d28d9);
-      border-color: #c084fc;
-      color: #ffffff;
-    }
-
-    .btn-primary:hover { filter: brightness(1.08); }
-
-    .btn-danger {
-      background: rgba(239, 68, 68, 0.16);
-      border-color: rgba(239, 68, 68, 0.45);
-      color: #fca5a5;
-    }
-
-    .grid-2 {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
-      gap: 18px;
-    }
-
-    .grid-3 {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-      gap: 16px;
-      margin-bottom: 20px;
-    }
-
-    .card {
-      background: var(--bg-card);
-      border: 1px solid var(--border-subtle);
-      border-radius: 16px;
-      padding: 18px;
-      margin-bottom: 18px;
-    }
-
-    .card-title { font-size: 15px; font-weight: 700; margin-bottom: 12px; }
-    .stat-val { font-size: 26px; font-weight: 800; color: #e9d5ff; }
-    .stat-lbl { font-size: 12px; color: var(--text-secondary); }
-
-    .form-group { margin-bottom: 12px; }
-    label { display: block; font-size: 12px; font-weight: 600; color: var(--text-secondary); margin-bottom: 5px; }
-
-    input, select, textarea {
-      width: 100%;
-      padding: 10px 12px;
-      border-radius: 10px;
-      border: 1px solid var(--border-subtle);
-      background: var(--bg-input);
-      color: var(--text-primary);
-      font-size: 13px;
-      outline: none;
-    }
-
-    input:focus, select:focus, textarea:focus { border-color: var(--accent-purple-bright); }
-    textarea { min-height: 120px; font-family: monospace; resize: vertical; }
-
-    .checkbox-row {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      font-size: 13px;
-      margin-bottom: 10px;
-    }
-    .checkbox-row input[type="checkbox"] { width: auto; }
-
-    .list-item {
-      border: 1px solid var(--border-subtle);
-      background: var(--bg-elevated);
-      border-radius: 12px;
-      padding: 14px;
-      margin-bottom: 12px;
-      display: flex;
-      justify-content: space-between;
-      align-items: flex-start;
-      gap: 12px;
-      flex-wrap: wrap;
-    }
-
-    .item-meta { font-size: 12px; color: var(--text-secondary); margin-top: 4px; }
-    .code-box {
-      background: #07050c;
-      border: 1px solid var(--border-subtle);
-      border-radius: 10px;
+      gap: 10px;
       padding: 10px;
-      font-family: monospace;
-      font-size: 12px;
-      color: #ddd6fe;
-      overflow-x: auto;
-      white-space: pre-wrap;
-      margin-top: 8px;
-    }
-
-    .toast-bar {
-      position: fixed;
-      bottom: 20px;
-      right: 20px;
-      z-index: 999;
-      background: #1e1338;
-      border: 1px solid #c084fc;
-      color: #ffffff;
-      padding: 12px 16px;
       border-radius: 12px;
-      font-size: 13px;
-      box-shadow: 0 8px 28px rgba(0, 0, 0, 0.55);
-      display: none;
+      background: rgba(139, 92, 246, 0.16);
+      border: 1px solid var(--border-hi);
     }
-
+    .logo-mark {
+      width: 34px; height: 34px; border-radius: 9px;
+      background: linear-gradient(135deg, var(--accent-2), #5b21b6);
+      display: flex; align-items: center; justify-content: center;
+      font-weight: 800; font-size: 13px; color: #fff;
+    }
+    .menu { display: flex; flex-direction: column; gap: 5px; }
+    .menu-btn {
+      width: 100%; text-align: left; padding: 10px 12px; border-radius: 10px;
+      background: transparent; border: 1px solid transparent; color: var(--muted);
+      font-weight: 600; font-size: 13.5px; cursor: pointer;
+    }
+    .menu-btn:hover { background: rgba(139, 92, 246, 0.12); color: var(--text); }
+    .menu-btn.active {
+      background: rgba(139, 92, 246, 0.25);
+      border-color: var(--border-hi);
+      color: #fff;
+    }
+    .user-box {
+      margin-top: auto;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .avatar {
+      width: 40px; height: 40px; border-radius: 50%;
+      object-fit: cover; border: 2px solid var(--accent-2); flex-shrink: 0;
+    }
+    .user-meta { min-width: 0; }
+    .user-name { font-size: 13px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .user-id { font-size: 11px; color: var(--muted); font-family: monospace; }
+    .user-plan {
+      display: inline-block; margin-top: 4px; padding: 2px 8px; border-radius: 999px;
+      font-size: 10.5px; font-weight: 700; background: rgba(168, 85, 247, 0.22); color: #e9d5ff;
+    }
+    .content { flex: 1; padding: 24px; max-width: 1240px; margin: 0 auto; width: 100%; }
+    .header {
+      display: flex; justify-content: space-between; align-items: center;
+      flex-wrap: wrap; gap: 12px; margin-bottom: 20px;
+    }
+    .title { font-size: 21px; font-weight: 800; }
+    .sub { font-size: 12.5px; color: var(--muted); }
+    .row-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    .btn {
+      padding: 8px 14px; border-radius: 9px; border: 1px solid var(--border-hi);
+      background: var(--surface-2); color: var(--text); font-size: 12.5px; font-weight: 600;
+      cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; gap: 6px;
+    }
+    .btn:hover { background: rgba(139, 92, 246, 0.26); }
+    .btn-primary { background: linear-gradient(135deg, #8b5cf6, #6d28d9); color: #fff; }
+    .btn-danger { background: rgba(239, 68, 68, 0.16); border-color: rgba(239, 68, 68, 0.5); color: #fca5a5; }
+    .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 14px; margin-bottom: 18px; }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(330px, 1fr)); gap: 16px; }
+    .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; }
+    .card {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 14px; padding: 16px; margin-bottom: 16px;
+    }
+    .card-h { font-size: 14.5px; font-weight: 700; margin-bottom: 12px; }
+    .stat-num { font-size: 24px; font-weight: 800; color: #e9d5ff; }
+    .stat-txt { font-size: 12px; color: var(--muted); }
+    .field { margin-bottom: 11px; }
+    label { display: block; font-size: 12px; color: var(--muted); font-weight: 600; margin-bottom: 4px; }
+    input, select, textarea {
+      width: 100%; padding: 9px 11px; border-radius: 9px;
+      border: 1px solid var(--border); background: var(--surface-2);
+      color: var(--text); font-size: 13px;
+    }
+    textarea { min-height: 110px; font-family: monospace; resize: vertical; }
+    .chk { display: flex; align-items: center; gap: 8px; margin-bottom: 9px; font-size: 12.5px; }
+    .chk input { width: auto; }
+    .item {
+      background: var(--surface-2); border: 1px solid var(--border);
+      border-radius: 11px; padding: 12px; margin-bottom: 10px;
+      display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; flex-wrap: wrap;
+    }
+    .meta { font-size: 12px; color: var(--muted); margin-top: 3px; }
+    .snippet {
+      margin-top: 7px; background: #07050d; border: 1px solid var(--border);
+      border-radius: 8px; padding: 8px; font-family: monospace; font-size: 11.5px; color: #ddd6fe;
+      word-break: break-all;
+    }
     .hidden { display: none !important; }
-
-    @media (max-width: 860px) {
-      .app-shell { flex-direction: column; }
+    .toast {
+      position: fixed; right: 18px; bottom: 18px; z-index: 1000;
+      background: #221442; border: 1px solid #c084fc; color: #fff;
+      padding: 10px 15px; border-radius: 10px; font-size: 12.5px; display: none;
+    }
+    @media (max-width: 820px) {
+      .layout { flex-direction: column; }
       .sidebar { width: 100%; }
     }
   </style>
 </head>
 <body>
-  <div class="app-shell">
+  <div class="layout">
     <aside class="sidebar">
-      <div class="brand-box">
-        <div class="brand-badge">ARX</div>
+      <div class="logo">
+        <div class="logo-mark">AX</div>
         <div>
-          <div class="brand-title">ARX AUTH</div>
-          <div class="brand-sub">HWID & Lua VM Suite</div>
+          <div style="font-weight:800;font-size:15px;">ARX AUTH</div>
+          <div style="font-size:11px;color:var(--muted);">Lua VM & HWID Auth</div>
         </div>
       </div>
 
-      <nav class="nav-list">
-        <button class="nav-btn active" data-tab="overview">Overview</button>
-        <button class="nav-btn" data-tab="scripts">Scripts & Update</button>
-        <button class="nav-btn" data-tab="keys">Keys & HWID Lock</button>
-        <button class="nav-btn" data-tab="panel">Panel Designer</button>
-        <button class="nav-btn" data-tab="plans">Plans & Profile</button>
-        <button class="nav-btn" data-tab="idcontrol">ID Access Control</button>
+      <nav class="menu" id="sidebarMenu">
+        <button type="button" class="menu-btn active" data-tab="overview">Dashboard</button>
+        <button type="button" class="menu-btn" data-tab="scripts">Scripts & Update</button>
+        <button type="button" class="menu-btn" data-tab="keys">Keys & HWID</button>
+        <button type="button" class="menu-btn" data-tab="panel">Discord Panel</button>
+        <button type="button" class="menu-btn" data-tab="plans">Plans & Profile</button>
+        <button type="button" class="menu-btn" data-tab="idcontrol">ID Control</button>
       </nav>
 
-      <div class="profile-card">
-        <div class="profile-name" id="sidebarUserName">Guest User</div>
-        <div class="profile-id" id="sidebarUserId">ID: GUEST_ID</div>
-        <div class="plan-pill" id="sidebarPlanBadge">Starter</div>
+      <div class="user-box">
+        <img id="sidebarAvatar" class="avatar" src="" alt="Avatar" />
+        <div class="user-meta">
+          <div class="user-name" id="sidebarName">Guest User</div>
+          <div class="user-id" id="sidebarId">ID: GUEST_ID</div>
+          <span class="user-plan" id="sidebarPlan">Starter</span>
+        </div>
       </div>
     </aside>
 
-    <main class="main-area">
-      <div class="top-bar">
+    <main class="content">
+      <div class="header">
         <div>
-          <h1 class="page-heading" id="pageTitle">ARX AUTH Dashboard</h1>
-          <p class="page-desc">Protected script loader, HWID binding, Discord ID verification, and plan management.</p>
+          <h1 class="title">ARX AUTH</h1>
+          <div class="sub">Protected scripts, HWID device lock, Discord ID check, and plan controls.</div>
         </div>
-        <div class="actions-row" id="authActions">
-          <a href="/auth/discord" class="btn btn-primary" id="loginDiscordBtn">Login with Discord</a>
-          <a href="/auth/logout" class="btn hidden" id="logoutDiscordBtn">Logout</a>
+        <div class="row-actions">
+          <a href="/auth/discord" class="btn btn-primary" id="loginBtn">Discord Login</a>
+          <a href="/auth/logout" class="btn hidden" id="logoutBtn">Logout</a>
         </div>
       </div>
 
-      <!-- OVERVIEW TAB -->
-      <section id="tab-overview">
-        <div class="grid-3">
-          <div class="card">
-            <div class="stat-lbl">Total Protected Scripts</div>
-            <div class="stat-val" id="statScriptsCount">0</div>
-          </div>
-          <div class="card">
-            <div class="stat-lbl">Issued Keys</div>
-            <div class="stat-val" id="statKeysCount">0</div>
-          </div>
-          <div class="card">
-            <div class="stat-lbl">HWID Bound Keys</div>
-            <div class="stat-val" id="statHwidCount">0</div>
-          </div>
-          <div class="card">
-            <div class="stat-lbl">Active Plan</div>
-            <div class="stat-val" id="statPlanName">Starter</div>
-          </div>
+      <!-- OVERVIEW -->
+      <section id="sec-overview">
+        <div class="stats">
+          <div class="card" style="margin-bottom:0;"><div class="stat-txt">Scripts</div><div class="stat-num" id="stScripts">0</div></div>
+          <div class="card" style="margin-bottom:0;"><div class="stat-txt">Keys</div><div class="stat-num" id="stKeys">0</div></div>
+          <div class="card" style="margin-bottom:0;"><div class="stat-txt">HWID Bound</div><div class="stat-num" id="stHwid">0</div></div>
+          <div class="card" style="margin-bottom:0;"><div class="stat-txt">Your Plan</div><div class="stat-num" id="stPlan">Starter</div></div>
         </div>
-
         <div class="card">
-          <div class="card-title">Recent Audit Activity</div>
-          <div id="auditLogsContainer"></div>
+          <div class="card-h">Recent Logs</div>
+          <div id="logsBox"></div>
         </div>
       </section>
 
-      <!-- SCRIPTS & UPDATE TAB -->
-      <section id="tab-scripts" class="hidden">
+      <!-- SCRIPTS -->
+      <section id="sec-scripts" class="hidden">
         <div class="grid-2">
           <div class="card">
-            <div class="card-title">Create New Protected Script</div>
+            <div class="card-h">Create Script</div>
             <form id="createScriptForm">
-              <div class="form-group">
-                <label for="scriptName">Script Name</label>
-                <input type="text" id="scriptName" placeholder="ARX Hub Main" required />
-              </div>
-              <div class="form-group">
-                <label for="scriptVersion">Version</label>
-                <input type="text" id="scriptVersion" value="1.0.0" required />
-              </div>
-              <div class="form-group">
-                <label for="scriptGuildId">Discord Server (Guild) ID (Optional)</label>
-                <input type="text" id="scriptGuildId" placeholder="Leave empty for all servers" />
-              </div>
-              <div class="form-group">
-                <label for="scriptObfLevel">Obfuscation Level</label>
-                <select id="scriptObfLevel">
+              <div class="field"><label>Name</label><input type="text" id="cName" placeholder="ARX Script" required /></div>
+              <div class="field"><label>Version</label><input type="text" id="cVersion" value="1.0.0" required /></div>
+              <div class="field"><label>Guild ID (Optional)</label><input type="text" id="cGuildId" placeholder="Server ID" /></div>
+              <div class="field">
+                <label>Protection Level</label>
+                <select id="cLevel">
                   <option value="Standard VM">Standard VM</option>
                   <option value="Heavy Multi-Layer VM" selected>Heavy Multi-Layer VM</option>
                   <option value="Maximum Polymorphic VM">Maximum Polymorphic VM</option>
                 </select>
               </div>
-              <div class="form-group">
-                <label for="scriptSource">Lua Script Source</label>
-                <textarea id="scriptSource" placeholder='print("Hello from ARX AUTH!")' required></textarea>
-              </div>
-              <div class="checkbox-row">
-                <input type="checkbox" id="scriptKeyless" />
-                <label for="scriptKeyless" style="margin:0;">Keyless Mode</label>
-              </div>
-              <div class="checkbox-row">
-                <input type="checkbox" id="scriptHwidLock" checked />
-                <label for="scriptHwidLock" style="margin:0;">Enforce HWID Lock (Bind to First Device)</label>
-              </div>
+              <div class="field"><label>Lua Source</label><textarea id="cSource" placeholder='print("ARX AUTH Loaded")' required></textarea></div>
+              <div class="chk"><input type="checkbox" id="cKeyless" /><label for="cKeyless" style="margin:0;">Keyless</label></div>
+              <div class="chk"><input type="checkbox" id="cHwid" checked /><label for="cHwid" style="margin:0;">HWID Lock (First Device)</label></div>
               <button type="submit" class="btn btn-primary">Create Script</button>
             </form>
           </div>
 
           <div class="card">
-            <div class="card-title">Update Existing Script</div>
+            <div class="card-h">Update Existing Script</div>
             <form id="updateScriptForm">
-              <div class="form-group">
-                <label for="updateScriptSelect">Select Existing Script</label>
-                <select id="updateScriptSelect"></select>
-              </div>
-              <div class="form-group">
-                <label for="updateScriptName">Updated Name</label>
-                <input type="text" id="updateScriptName" required />
-              </div>
-              <div class="form-group">
-                <label for="updateScriptVersion">Updated Version</label>
-                <input type="text" id="updateScriptVersion" required />
-              </div>
-              <div class="form-group">
-                <label for="updateScriptObfLevel">Obfuscation Level</label>
-                <select id="updateScriptObfLevel">
+              <div class="field"><label>Select Existing Script</label><select id="uSelect"></select></div>
+              <div class="field"><label>Name</label><input type="text" id="uName" required /></div>
+              <div class="field"><label>Version</label><input type="text" id="uVersion" required /></div>
+              <div class="field">
+                <label>Protection Level</label>
+                <select id="uLevel">
                   <option value="Standard VM">Standard VM</option>
                   <option value="Heavy Multi-Layer VM">Heavy Multi-Layer VM</option>
                   <option value="Maximum Polymorphic VM">Maximum Polymorphic VM</option>
                 </select>
               </div>
-              <div class="form-group">
-                <label for="updateScriptSource">Updated Lua Source</label>
-                <textarea id="updateScriptSource" required></textarea>
-              </div>
-              <div class="checkbox-row">
-                <input type="checkbox" id="updateScriptKeyless" />
-                <label for="updateScriptKeyless" style="margin:0;">Keyless Mode</label>
-              </div>
-              <div class="checkbox-row">
-                <input type="checkbox" id="updateScriptHwidLock" />
-                <label for="updateScriptHwidLock" style="margin:0;">Enforce HWID Lock</label>
-              </div>
+              <div class="field"><label>Updated Lua Source</label><textarea id="uSource" required></textarea></div>
+              <div class="chk"><input type="checkbox" id="uKeyless" /><label for="uKeyless" style="margin:0;">Keyless</label></div>
+              <div class="chk"><input type="checkbox" id="uHwid" /><label for="uHwid" style="margin:0;">HWID Lock (First Device)</label></div>
               <button type="submit" class="btn btn-primary">Update Script</button>
             </form>
           </div>
         </div>
 
         <div class="card">
-          <div class="card-title">Existing Scripts</div>
-          <div id="scriptsListContainer"></div>
+          <div class="card-h">Saved Scripts</div>
+          <div id="scriptsBox"></div>
         </div>
       </section>
 
-      <!-- KEYS & HWID LOCK TAB -->
-      <section id="tab-keys" class="hidden">
+      <!-- KEYS -->
+      <section id="sec-keys" class="hidden">
         <div class="card">
-          <div class="card-title">Generate HWID-Locked Key</div>
-          <form id="generateKeyForm" class="grid-2">
-            <div class="form-group">
-              <label for="keyScriptSelect">Target Script</label>
-              <select id="keyScriptSelect"></select>
-            </div>
-            <div class="form-group">
-              <label for="keyOwnerDiscordId">Bound Discord User ID</label>
-              <input type="text" id="keyOwnerDiscordId" placeholder="Discord User ID" required />
-            </div>
-            <div class="form-group">
-              <label for="keyDaysValid">Validity (Days, 0 = Lifetime)</label>
-              <input type="number" id="keyDaysValid" value="30" min="0" />
-            </div>
-            <div class="form-group" style="display:flex;align-items:flex-end;">
-              <button type="submit" class="btn btn-primary">Generate Key</button>
-            </div>
+          <div class="card-h">Create Key</div>
+          <form id="createKeyForm" class="grid-3">
+            <div class="field"><label>Script</label><select id="kScript"></select></div>
+            <div class="field"><label>Discord User ID</label><input type="text" id="kOwnerId" placeholder="Discord ID" required /></div>
+            <div class="field"><label>Days (0 = Lifetime)</label><input type="number" id="kDays" value="30" min="0" /></div>
+            <div class="field"><button type="submit" class="btn btn-primary">Generate Key</button></div>
           </form>
         </div>
-
         <div class="card">
-          <div class="card-title">Active & Bound Keys</div>
-          <div id="keysListContainer"></div>
+          <div class="card-h">Keys & HWID Status</div>
+          <div id="keysBox"></div>
         </div>
       </section>
 
-      <!-- PANEL DESIGNER TAB -->
-      <section id="tab-panel" class="hidden">
+      <!-- DISCORD PANEL -->
+      <section id="sec-panel" class="hidden">
         <div class="grid-2">
           <div class="card">
-            <div class="card-title">Discord Panel Embed & Button Settings</div>
-            <form id="panelDesignForm">
-              <div class="form-group">
-                <label for="panelTitle">Panel Title</label>
-                <input type="text" id="panelTitle" />
-              </div>
-              <div class="form-group">
-                <label for="panelDesc">Panel Description</label>
-                <textarea id="panelDesc" style="min-height:80px;"></textarea>
-              </div>
-              <div class="form-group">
-                <label for="panelImageUrl">Banner Image URL</label>
-                <input type="text" id="panelImageUrl" placeholder="https://..." />
-              </div>
-              <div class="form-group">
-                <label for="panelFooter">Footer Text</label>
-                <input type="text" id="panelFooter" />
-              </div>
-
-              <div class="card-title" style="margin-top:14px;">Button Labels & Visibility</div>
-              <div class="form-group">
-                <label>Get Key Button Label</label>
-                <input type="text" id="btnGetKeyLabel" />
-                <div class="checkbox-row" style="margin-top:6px;">
-                  <input type="checkbox" id="btnGetKeyEnabled" />
-                  <label for="btnGetKeyEnabled" style="margin:0;">Enable Get Key Button</label>
-                </div>
-              </div>
-              <div class="form-group">
-                <label>Redeem Key Button Label</label>
-                <input type="text" id="btnRedeemKeyLabel" />
-                <div class="checkbox-row" style="margin-top:6px;">
-                  <input type="checkbox" id="btnRedeemKeyEnabled" />
-                  <label for="btnRedeemKeyEnabled" style="margin:0;">Enable Redeem Key Button</label>
-                </div>
-              </div>
-              <div class="form-group">
-                <label>Reset HWID Button Label</label>
-                <input type="text" id="btnResetHwidLabel" />
-                <div class="checkbox-row" style="margin-top:6px;">
-                  <input type="checkbox" id="btnResetHwidEnabled" />
-                  <label for="btnResetHwidEnabled" style="margin:0;">Enable Reset HWID Button</label>
-                </div>
-              </div>
-              <div class="form-group">
-                <label>Get Script Button Label</label>
-                <input type="text" id="btnGetScriptLabel" />
-                <div class="checkbox-row" style="margin-top:6px;">
-                  <input type="checkbox" id="btnGetScriptEnabled" />
-                  <label for="btnGetScriptEnabled" style="margin:0;">Enable Get Script Button</label>
-                </div>
-              </div>
-              <div class="form-group">
-                <label>My ID Button Label</label>
-                <input type="text" id="btnCheckIdLabel" />
-                <div class="checkbox-row" style="margin-top:6px;">
-                  <input type="checkbox" id="btnCheckIdEnabled" />
-                  <label for="btnCheckIdEnabled" style="margin:0;">Enable My ID Button</label>
-                </div>
-              </div>
-
-              <button type="submit" class="btn btn-primary">Save Panel Design</button>
+            <div class="card-h">Panel Design & Buttons</div>
+            <form id="panelForm">
+              <div class="field"><label>Title</label><input type="text" id="pTitle" /></div>
+              <div class="field"><label>Description</label><textarea id="pDesc" style="min-height:70px;"></textarea></div>
+              <div class="field"><label>Image URL</label><input type="text" id="pImg" /></div>
+              <div class="field"><label>Footer</label><input type="text" id="pFooter" /></div>
+              <div class="field"><label>Get Key Button</label><input type="text" id="bGetKeyLbl" /><div class="chk" style="margin-top:4px;"><input type="checkbox" id="bGetKeyEn" /><label for="bGetKeyEn" style="margin:0;">Enabled</label></div></div>
+              <div class="field"><label>Redeem Key Button</label><input type="text" id="bRedeemLbl" /><div class="chk" style="margin-top:4px;"><input type="checkbox" id="bRedeemEn" /><label for="bRedeemEn" style="margin:0;">Enabled</label></div></div>
+              <div class="field"><label>Reset HWID Button</label><input type="text" id="bResetLbl" /><div class="chk" style="margin-top:4px;"><input type="checkbox" id="bResetEn" /><label for="bResetEn" style="margin:0;">Enabled</label></div></div>
+              <div class="field"><label>Get Script Button</label><input type="text" id="bScriptLbl" /><div class="chk" style="margin-top:4px;"><input type="checkbox" id="bScriptEn" /><label for="bScriptEn" style="margin:0;">Enabled</label></div></div>
+              <div class="field"><label>My ID Button</label><input type="text" id="bIdLbl" /><div class="chk" style="margin-top:4px;"><input type="checkbox" id="bIdEn" /><label for="bIdEn" style="margin:0;">Enabled</label></div></div>
+              <button type="submit" class="btn btn-primary">Save Panel</button>
             </form>
           </div>
-
           <div class="card">
-            <div class="card-title">Send Panel to Discord Channel</div>
+            <div class="card-h">Send Panel to Channel</div>
             <form id="sendPanelForm">
-              <div class="form-group">
-                <label for="sendPanelChannelId">Discord Channel ID</label>
-                <input type="text" id="sendPanelChannelId" placeholder="123456789012345678" required />
-              </div>
-              <div class="form-group">
-                <label for="sendPanelScriptSelect">Script Attached to Panel</label>
-                <select id="sendPanelScriptSelect"></select>
-              </div>
-              <button type="submit" class="btn btn-primary">Send Panel Now</button>
+              <div class="field"><label>Channel ID</label><input type="text" id="spChannel" placeholder="Discord Channel ID" required /></div>
+              <div class="field"><label>Script</label><select id="spScript"></select></div>
+              <button type="submit" class="btn btn-primary">Send Panel</button>
             </form>
           </div>
         </div>
       </section>
 
-      <!-- PLANS & PROFILE TAB -->
-      <section id="tab-plans" class="hidden">
+      <!-- PLANS & PROFILE -->
+      <section id="sec-plans" class="hidden">
         <div class="card">
-          <div class="card-title">Account Profile & Active Plan</div>
-          <div id="userProfileSummary"></div>
+          <div class="card-h">Profile</div>
+          <div id="profileBox"></div>
         </div>
-
         <div class="card">
-          <div class="card-title">Available Plans</div>
-          <div class="grid-3" id="plansCardsContainer"></div>
+          <div class="card-h">Plans</div>
+          <div class="grid-3" id="plansBox"></div>
         </div>
-
-        <div class="card hidden" id="planManagerSection">
-          <div class="card-title">Plan Manager (?admin=1)</div>
-          <form id="createPlanForm" class="grid-2">
-            <div class="form-group">
-              <label for="planNameInput">Plan Name</label>
-              <input type="text" id="planNameInput" placeholder="VIP Ultra" required />
-            </div>
-            <div class="form-group">
-              <label for="planPriceInput">Price</label>
-              <input type="text" id="planPriceInput" value="24.99" required />
-            </div>
-            <div class="form-group">
-              <label for="planBillingInput">Billing Cycle</label>
-              <input type="text" id="planBillingInput" value="Monthly" required />
-            </div>
-            <div class="form-group">
-              <label for="planMaxScriptsInput">Max Scripts</label>
-              <input type="number" id="planMaxScriptsInput" value="25" min="1" />
-            </div>
-            <div class="form-group">
-              <label for="planMaxKeysInput">Max Keys</label>
-              <input type="number" id="planMaxKeysInput" value="1000" min="1" />
-            </div>
-            <div class="form-group">
-              <label for="planDescInput">Description</label>
-              <input type="text" id="planDescInput" value="Custom ARX AUTH plan" />
-            </div>
-            <div class="form-group">
-              <button type="submit" class="btn btn-primary">Create / Save Plan</button>
-            </div>
+        <div class="card hidden" id="adminPlanBox">
+          <div class="card-h">Plan Manager (?admin=1)</div>
+          <form id="newPlanForm" class="grid-2">
+            <div class="field"><label>Plan Name</label><input type="text" id="plName" required /></div>
+            <div class="field"><label>Price</label><input type="text" id="plPrice" value="19.99" required /></div>
+            <div class="field"><label>Billing</label><input type="text" id="plBilling" value="Monthly" required /></div>
+            <div class="field"><label>Max Scripts</label><input type="number" id="plScripts" value="20" min="1" /></div>
+            <div class="field"><label>Max Keys</label><input type="number" id="plKeys" value="500" min="1" /></div>
+            <div class="field"><label>Description</label><input type="text" id="plDesc" value="Custom plan" /></div>
+            <div class="field"><button type="submit" class="btn btn-primary">Create Plan</button></div>
           </form>
-
-          <form id="assignUserPlanForm" class="grid-2" style="margin-top:16px;">
-            <div class="form-group">
-              <label for="assignDiscordIdInput">Target Discord User ID</label>
-              <input type="text" id="assignDiscordIdInput" placeholder="Discord ID" required />
-            </div>
-            <div class="form-group">
-              <label for="assignPlanSelect">Select Plan</label>
-              <select id="assignPlanSelect"></select>
-            </div>
-            <div class="form-group">
-              <button type="submit" class="btn btn-primary">Assign Plan to User</button>
-            </div>
+          <form id="assignPlanForm" class="grid-2" style="margin-top:12px;">
+            <div class="field"><label>Discord User ID</label><input type="text" id="asUid" required /></div>
+            <div class="field"><label>Plan</label><select id="asPlan"></select></div>
+            <div class="field"><button type="submit" class="btn btn-primary">Assign Plan</button></div>
           </form>
         </div>
       </section>
 
-      <!-- ID ACCESS CONTROL TAB -->
-      <section id="tab-idcontrol" class="hidden">
+      <!-- ID CONTROL -->
+      <section id="sec-idcontrol" class="hidden">
         <div class="card">
-          <div class="card-title">Authorized Discord IDs</div>
-          <form id="addAdminIdForm" class="actions-row" style="margin-bottom:14px;">
-            <input type="text" id="newAdminDiscordId" placeholder="Enter Discord User ID" style="max-width:300px;" required />
-            <button type="submit" class="btn btn-primary">Authorize ID</button>
+          <div class="card-h">Authorized Discord IDs</div>
+          <form id="addIdForm" class="row-actions" style="margin-bottom:12px;">
+            <input type="text" id="newIdInput" placeholder="Discord User ID" style="max-width:280px;" required />
+            <button type="submit" class="btn btn-primary">Add ID</button>
           </form>
-          <div id="adminIdsList"></div>
+          <div id="idsBox"></div>
         </div>
       </section>
     </main>
   </div>
 
-  <div class="toast-bar" id="toastBar"></div>
+  <div class="toast" id="toast"></div>
 
   <script>
-    const STATE = ${initialPayload};
+    (function () {
+      const APP = ${initialPayload};
 
-    const showToast = (msg) => {
-      const el = document.getElementById("toastBar");
-      el.textContent = msg;
-      el.style.display = "block";
-      clearTimeout(window.__toastTimer);
-      window.__toastTimer = setTimeout(() => {
-        el.style.display = "none";
-      }, 3200);
-    };
+      const toast = (msg) => {
+        const el = document.getElementById("toast");
+        el.textContent = msg;
+        el.style.display = "block";
+        clearTimeout(window.__t);
+        window.__t = setTimeout(() => { el.style.display = "none"; }, 3000);
+      };
 
-    const apiCall = async (url, method = "GET", body = null) => {
-      const opts = { method, headers: { "Content-Type": "application/json" } };
-      if (body !== null) opts.body = JSON.stringify(body);
-      const resp = await fetch(url, opts);
-      const data = await resp.json();
-      if (!resp.ok || data.ok === false) {
-        throw new Error(data.error || "Request failed");
-      }
-      return data;
-    };
+      const reqApi = async (url, method = "GET", body = null) => {
+        const opts = { method, headers: { "Content-Type": "application/json" } };
+        if (body !== null) opts.body = JSON.stringify(body);
+        const r = await fetch(url, opts);
+        const d = await r.json();
+        if (!r.ok || d.ok === false) throw new Error(d.error || "Error");
+        return d;
+      };
 
-    const switchTab = (tabName) => {
-      document.querySelectorAll(".nav-btn").forEach((btn) => {
-        btn.classList.toggle("active", btn.dataset.tab === tabName);
+      const setTab = (tab) => {
+        document.querySelectorAll("#sidebarMenu .menu-btn").forEach((b) => {
+          b.classList.toggle("active", b.dataset.tab === tab);
+        });
+        ["overview", "scripts", "keys", "panel", "plans", "idcontrol"].forEach((k) => {
+          const sec = document.getElementById("sec-" + k);
+          if (sec) sec.classList.toggle("hidden", k !== tab);
+        });
+      };
+
+      document.getElementById("sidebarMenu").addEventListener("click", (e) => {
+        const btn = e.target.closest(".menu-btn");
+        if (btn && btn.dataset.tab) setTab(btn.dataset.tab);
       });
-      ["overview", "scripts", "keys", "panel", "plans", "idcontrol"].forEach((name) => {
-        const sec = document.getElementById("tab-" + name);
-        if (sec) sec.classList.toggle("hidden", name !== tabName);
-      });
-    };
 
-    document.querySelectorAll(".nav-btn").forEach((btn) => {
-      btn.addEventListener("click", () => switchTab(btn.dataset.tab));
-    });
-
-    const populateScriptSelects = () => {
-      const selects = [
-        document.getElementById("updateScriptSelect"),
-        document.getElementById("keyScriptSelect"),
-        document.getElementById("sendPanelScriptSelect")
-      ];
-      selects.forEach((sel) => {
-        if (!sel) return;
-        const prevVal = sel.value;
-        sel.innerHTML = "";
-        if (!STATE.scripts.length) {
-          const emptyOpt = document.createElement("option");
-          emptyOpt.value = "";
-          emptyOpt.textContent = "No scripts created yet";
-          sel.appendChild(emptyOpt);
-          return;
-        }
-        STATE.scripts.forEach((s) => {
-          const opt = document.createElement("option");
-          opt.value = s.id;
-          opt.textContent = s.name + " (v" + (s.version || "1.0.0") + ")";
-          sel.appendChild(opt);
-        });
-        if (prevVal && STATE.scripts.some((s) => s.id === prevVal)) {
-          sel.value = prevVal;
-        }
-      });
-      syncUpdateFormFromSelection();
-    };
-
-    const syncUpdateFormFromSelection = () => {
-      const sel = document.getElementById("updateScriptSelect");
-      if (!sel) return;
-      const found = STATE.scripts.find((s) => s.id === sel.value);
-      if (!found) return;
-      document.getElementById("updateScriptName").value = found.name || "";
-      document.getElementById("updateScriptVersion").value = found.version || "1.0.0";
-      document.getElementById("updateScriptObfLevel").value = found.obfuscationLevel || "Heavy Multi-Layer VM";
-      document.getElementById("updateScriptSource").value = found.sourceCode || "";
-      document.getElementById("updateScriptKeyless").checked = Boolean(found.keyless);
-      document.getElementById("updateScriptHwidLock").checked = found.hwidLock !== false;
-    };
-
-    document.getElementById("updateScriptSelect").addEventListener("change", syncUpdateFormFromSelection);
-
-    const renderAll = () => {
-      const u = STATE.sessionUser;
-      document.getElementById("loginDiscordBtn").classList.toggle("hidden", Boolean(u));
-      document.getElementById("logoutDiscordBtn").classList.toggle("hidden", !u);
-
-      const activeId = u ? u.discordId : "GUEST_ID";
-      document.getElementById("sidebarUserName").textContent = u ? u.globalName : "Guest User";
-      document.getElementById("sidebarUserId").textContent = "ID: " + activeId;
-
-      const plan = STATE.plans.find((p) => p.id === (u ? u.planId : "plan_free")) || STATE.plans[0];
-      document.getElementById("sidebarPlanBadge").textContent = plan ? plan.name : "Starter";
-      document.getElementById("statPlanName").textContent = plan ? plan.name : "Starter";
-
-      if (u && !document.getElementById("keyOwnerDiscordId").value) {
-        document.getElementById("keyOwnerDiscordId").value = u.discordId;
-      }
-
-      document.getElementById("statScriptsCount").textContent = String(STATE.scripts.length);
-      document.getElementById("statKeysCount").textContent = String(STATE.keys.length);
-      document.getElementById("statHwidCount").textContent = String(
-        STATE.keys.filter((k) => Boolean(k.hwid)).length
-      );
-
-      populateScriptSelects();
-
-      // Audit logs
-      const logsEl = document.getElementById("auditLogsContainer");
-      logsEl.innerHTML = STATE.auditLogs.length
-        ? STATE.auditLogs
-            .slice(0, 12)
-            .map(
-              (l) =>
-                '<div class="list-item"><div><strong>' +
-                l.action +
-                '</strong><div class="item-meta">ID: ' +
-                l.actorId +
-                " • " +
-                l.details +
-                '</div></div><div class="item-meta">' +
-                new Date(l.timestamp).toLocaleString() +
-                "</div></div>"
-            )
-            .join("")
-        : '<div class="item-meta">No activity logged yet.</div>';
-
-      // Scripts list
-      const scriptsEl = document.getElementById("scriptsListContainer");
-      scriptsEl.innerHTML = STATE.scripts.length
-        ? STATE.scripts
-            .map(
-              (s) =>
-                '<div class="list-item"><div><strong>' +
-                s.name +
-                " (v" +
-                s.version +
-                ')</strong><div class="item-meta">ID: ' +
-                s.id +
-                " • " +
-                s.obfuscationLevel +
-                " • HWID Lock: " +
-                (s.hwidLock !== false ? "Enabled" : "Disabled") +
-                '</div><div class="code-box">loadstring(game:HttpGet("' +
-                STATE.baseUrl +
-                "/loader/" +
-                s.id +
-                '?key=YOUR_KEY&uid=' +
-                activeId +
-                '"))()</div></div><button class="btn btn-danger" onclick="deleteScript(\'' +
-                s.id +
-                "')\">Delete</button></div>"
-            )
-            .join("")
-        : '<div class="item-meta">No scripts created yet.</div>';
-
-      // Keys list
-      const keysEl = document.getElementById("keysListContainer");
-      keysEl.innerHTML = STATE.keys.length
-        ? STATE.keys
-            .map(
-              (k) =>
-                '<div class="list-item"><div><strong>' +
-                k.key +
-                '</strong><div class="item-meta">Bound Discord ID: ' +
-                (k.ownerId || "Unbound") +
-                " • HWID: " +
-                (k.hwid ? k.hwid : "Waiting for first device") +
-                '</div></div><div class="actions-row"><button class="btn" onclick="resetKeyHwid(\'' +
-                k.id +
-                "')\">Reset HWID</button><button class=\"btn btn-danger\" onclick=\"deleteKey('" +
-                k.id +
-                "')\">Revoke</button></div></div>"
-            )
-            .join("")
-        : '<div class="item-meta">No keys generated yet.</div>';
-
-      // Panel design fields
-      const pd = STATE.panelDesign;
-      document.getElementById("panelTitle").value = pd.title || "";
-      document.getElementById("panelDesc").value = pd.description || "";
-      document.getElementById("panelImageUrl").value = pd.imageUrl || "";
-      document.getElementById("panelFooter").value = pd.footerText || "";
-      document.getElementById("btnGetKeyLabel").value = pd.buttons.getKey.label;
-      document.getElementById("btnGetKeyEnabled").checked = pd.buttons.getKey.enabled !== false;
-      document.getElementById("btnRedeemKeyLabel").value = pd.buttons.redeemKey.label;
-      document.getElementById("btnRedeemKeyEnabled").checked = pd.buttons.redeemKey.enabled !== false;
-      document.getElementById("btnResetHwidLabel").value = pd.buttons.resetHwid.label;
-      document.getElementById("btnResetHwidEnabled").checked = pd.buttons.resetHwid.enabled !== false;
-      document.getElementById("btnGetScriptLabel").value = pd.buttons.getScript.label;
-      document.getElementById("btnGetScriptEnabled").checked = pd.buttons.getScript.enabled !== false;
-      document.getElementById("btnCheckIdLabel").value = pd.buttons.checkId.label;
-      document.getElementById("btnCheckIdEnabled").checked = pd.buttons.checkId.enabled !== false;
-
-      // Profile & Plans
-      document.getElementById("userProfileSummary").innerHTML =
-        "<div><strong>Account:</strong> " +
-        (u ? u.globalName + " (@" + u.username + ")" : "Guest") +
-        "</div><div><strong>Discord ID:</strong> <code>" +
-        activeId +
-        "</code></div><div><strong>Active Plan:</strong> " +
-        (plan ? plan.name + " ($" + plan.price + " / " + plan.billing + ")" : "Starter") +
-        "</div><div><strong>HWID Resets Used:</strong> " +
-        (u ? u.hwidResetsUsed : 0) +
-        "</div>";
-
-      document.getElementById("plansCardsContainer").innerHTML = STATE.plans
-        .map(
-          (p) =>
-            '<div class="card" style="margin-bottom:0;"><div class="card-title">' +
-            p.name +
-            '</div><div class="stat-val">$' +
-            p.price +
-            '</div><div class="item-meta">' +
-            p.billing +
-            " • Max Scripts: " +
-            p.maxScripts +
-            " • Max Keys: " +
-            p.maxKeys +
-            '</div><p class="item-meta" style="margin-top:8px;">' +
-            p.description +
-            "</p></div>"
-        )
-        .join("");
-
-      const planManagerEl = document.getElementById("planManagerSection");
-      planManagerEl.classList.toggle("hidden", !STATE.isAdminMode);
-
-      const assignPlanSel = document.getElementById("assignPlanSelect");
-      assignPlanSel.innerHTML = STATE.plans
-        .map((p) => '<option value="' + p.id + '">' + p.name + "</option>")
-        .join("");
-
-      // Authorized Discord IDs
-      document.getElementById("adminIdsList").innerHTML = STATE.authorizedAdminIds.length
-        ? STATE.authorizedAdminIds
-            .map(
-              (id) =>
-                '<div class="list-item"><code>' +
-                id +
-                '</code><button class="btn btn-danger" onclick="removeAdminId(\'' +
-                id +
-                "')\">Remove</button></div>"
-            )
-            .join("")
-        : '<div class="item-meta">No additional IDs authorized yet.</div>';
-    };
-
-    document.getElementById("createScriptForm").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      try {
-        const res = await apiCall("/api/scripts", "POST", {
-          name: document.getElementById("scriptName").value.trim(),
-          version: document.getElementById("scriptVersion").value.trim(),
-          guildId: document.getElementById("scriptGuildId").value.trim(),
-          obfuscationLevel: document.getElementById("scriptObfLevel").value,
-          sourceCode: document.getElementById("scriptSource").value,
-          keyless: document.getElementById("scriptKeyless").checked,
-          hwidLock: document.getElementById("scriptHwidLock").checked
-        });
-        STATE.scripts = res.scripts;
-        STATE.auditLogs = res.auditLogs;
-        renderAll();
-        showToast("Script created and obfuscated.");
-      } catch (err) {
-        showToast(err.message);
-      }
-    });
-
-    document.getElementById("updateScriptForm").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const scriptId = document.getElementById("updateScriptSelect").value;
-      if (!scriptId) return showToast("Select a script to update.");
-      try {
-        const res = await apiCall("/api/scripts/" + encodeURIComponent(scriptId), "PUT", {
-          name: document.getElementById("updateScriptName").value.trim(),
-          version: document.getElementById("updateScriptVersion").value.trim(),
-          obfuscationLevel: document.getElementById("updateScriptObfLevel").value,
-          sourceCode: document.getElementById("updateScriptSource").value,
-          keyless: document.getElementById("updateScriptKeyless").checked,
-          hwidLock: document.getElementById("updateScriptHwidLock").checked
-        });
-        STATE.scripts = res.scripts;
-        STATE.auditLogs = res.auditLogs;
-        renderAll();
-        showToast("Existing script updated.");
-      } catch (err) {
-        showToast(err.message);
-      }
-    });
-
-    window.deleteScript = async (id) => {
-      try {
-        const res = await apiCall("/api/scripts/" + encodeURIComponent(id), "DELETE");
-        STATE.scripts = res.scripts;
-        renderAll();
-        showToast("Script deleted.");
-      } catch (err) {
-        showToast(err.message);
-      }
-    };
-
-    document.getElementById("generateKeyForm").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      try {
-        const res = await apiCall("/api/keys", "POST", {
-          scriptId: document.getElementById("keyScriptSelect").value,
-          ownerId: document.getElementById("keyOwnerDiscordId").value.trim(),
-          daysValid: Number(document.getElementById("keyDaysValid").value || 30)
-        });
-        STATE.keys = res.keys;
-        renderAll();
-        showToast("Key generated.");
-      } catch (err) {
-        showToast(err.message);
-      }
-    });
-
-    window.resetKeyHwid = async (keyId) => {
-      try {
-        const res = await apiCall("/api/keys/" + encodeURIComponent(keyId) + "/reset-hwid", "POST");
-        STATE.keys = res.keys;
-        renderAll();
-        showToast("HWID reset for key.");
-      } catch (err) {
-        showToast(err.message);
-      }
-    };
-
-    window.deleteKey = async (keyId) => {
-      try {
-        const res = await apiCall("/api/keys/" + encodeURIComponent(keyId), "DELETE");
-        STATE.keys = res.keys;
-        renderAll();
-        showToast("Key revoked.");
-      } catch (err) {
-        showToast(err.message);
-      }
-    };
-
-    document.getElementById("panelDesignForm").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      try {
-        const res = await apiCall("/api/panel-design", "POST", {
-          title: document.getElementById("panelTitle").value.trim(),
-          description: document.getElementById("panelDesc").value,
-          imageUrl: document.getElementById("panelImageUrl").value.trim(),
-          footerText: document.getElementById("panelFooter").value.trim(),
-          buttons: {
-            getKey: {
-              label: document.getElementById("btnGetKeyLabel").value.trim() || "Get Key",
-              enabled: document.getElementById("btnGetKeyEnabled").checked
-            },
-            redeemKey: {
-              label: document.getElementById("btnRedeemKeyLabel").value.trim() || "Redeem Key",
-              enabled: document.getElementById("btnRedeemKeyEnabled").checked
-            },
-            resetHwid: {
-              label: document.getElementById("btnResetHwidLabel").value.trim() || "Reset HWID",
-              enabled: document.getElementById("btnResetHwidEnabled").checked
-            },
-            getScript: {
-              label: document.getElementById("btnGetScriptLabel").value.trim() || "Get Script",
-              enabled: document.getElementById("btnGetScriptEnabled").checked
-            },
-            checkId: {
-              label: document.getElementById("btnCheckIdLabel").value.trim() || "My ID",
-              enabled: document.getElementById("btnCheckIdEnabled").checked
-            }
+      const fillScriptSelects = () => {
+        const list = [
+          document.getElementById("uSelect"),
+          document.getElementById("kScript"),
+          document.getElementById("spScript")
+        ];
+        list.forEach((sel) => {
+          if (!sel) return;
+          const prev = sel.value;
+          sel.innerHTML = "";
+          if (!APP.scripts.length) {
+            const o = document.createElement("option");
+            o.value = "";
+            o.textContent = "No scripts";
+            sel.appendChild(o);
+            return;
           }
+          APP.scripts.forEach((s) => {
+            const o = document.createElement("option");
+            o.value = s.id;
+            o.textContent = s.name + " (v" + s.version + ")";
+            sel.appendChild(o);
+          });
+          if (prev && APP.scripts.some((s) => s.id === prev)) sel.value = prev;
         });
-        STATE.panelDesign = res.panelDesign;
-        renderAll();
-        showToast("Panel design saved.");
-      } catch (err) {
-        showToast(err.message);
-      }
-    });
+        syncUpdateForm();
+      };
 
-    document.getElementById("sendPanelForm").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      try {
-        await apiCall("/api/panel/send", "POST", {
-          channelId: document.getElementById("sendPanelChannelId").value.trim(),
-          scriptId: document.getElementById("sendPanelScriptSelect").value
-        });
-        showToast("Panel sent to Discord channel.");
-      } catch (err) {
-        showToast(err.message);
-      }
-    });
+      const syncUpdateForm = () => {
+        const sel = document.getElementById("uSelect");
+        const s = APP.scripts.find((x) => x.id === sel.value);
+        if (!s) return;
+        document.getElementById("uName").value = s.name || "";
+        document.getElementById("uVersion").value = s.version || "1.0.0";
+        document.getElementById("uLevel").value = s.obfuscationLevel || "Heavy Multi-Layer VM";
+        document.getElementById("uSource").value = s.sourceCode || "";
+        document.getElementById("uKeyless").checked = Boolean(s.keyless);
+        document.getElementById("uHwid").checked = s.hwidLock !== false;
+      };
 
-    document.getElementById("createPlanForm").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      try {
-        const res = await apiCall("/api/plans", "POST", {
-          name: document.getElementById("planNameInput").value.trim(),
-          price: document.getElementById("planPriceInput").value.trim(),
-          billing: document.getElementById("planBillingInput").value.trim(),
-          maxScripts: Number(document.getElementById("planMaxScriptsInput").value || 10),
-          maxKeys: Number(document.getElementById("planMaxKeysInput").value || 250),
-          description: document.getElementById("planDescInput").value.trim()
-        });
-        STATE.plans = res.plans;
-        renderAll();
-        showToast("Plan saved.");
-      } catch (err) {
-        showToast(err.message);
-      }
-    });
+      document.getElementById("uSelect").addEventListener("change", syncUpdateForm);
 
-    document.getElementById("assignUserPlanForm").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      try {
-        const res = await apiCall("/api/plans/assign", "POST", {
-          discordId: document.getElementById("assignDiscordIdInput").value.trim(),
-          planId: document.getElementById("assignPlanSelect").value
-        });
-        if (STATE.sessionUser && STATE.sessionUser.discordId === res.discordId) {
-          STATE.sessionUser.planId = res.planId;
+      const render = () => {
+        const u = APP.sessionUser;
+        const isLogged = u && u.discordId !== "GUEST_ID";
+        document.getElementById("loginBtn").classList.toggle("hidden", isLogged);
+        document.getElementById("logoutBtn").classList.toggle("hidden", !isLogged);
+
+        document.getElementById("sidebarAvatar").src = u.avatarUrl;
+        document.getElementById("sidebarName").textContent = u.globalName;
+        document.getElementById("sidebarId").textContent = "ID: " + u.discordId;
+
+        const plan = APP.plans.find((p) => p.id === u.planId) || APP.plans[0];
+        document.getElementById("sidebarPlan").textContent = plan ? plan.name : "Starter";
+        document.getElementById("stPlan").textContent = plan ? plan.name : "Starter";
+
+        if (isLogged && !document.getElementById("kOwnerId").value) {
+          document.getElementById("kOwnerId").value = u.discordId;
         }
-        renderAll();
-        showToast("Plan assigned to user.");
-      } catch (err) {
-        showToast(err.message);
-      }
-    });
 
-    document.getElementById("addAdminIdForm").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      try {
-        const res = await apiCall("/api/admin-ids", "POST", {
-          discordId: document.getElementById("newAdminDiscordId").value.trim()
-        });
-        STATE.authorizedAdminIds = res.authorizedAdminIds;
-        document.getElementById("newAdminDiscordId").value = "";
-        renderAll();
-        showToast("Discord ID authorized.");
-      } catch (err) {
-        showToast(err.message);
-      }
-    });
+        document.getElementById("stScripts").textContent = String(APP.scripts.length);
+        document.getElementById("stKeys").textContent = String(APP.keys.length);
+        document.getElementById("stHwid").textContent = String(APP.keys.filter((k) => Boolean(k.hwid)).length);
 
-    window.removeAdminId = async (id) => {
-      try {
-        const res = await apiCall("/api/admin-ids/" + encodeURIComponent(id), "DELETE");
-        STATE.authorizedAdminIds = res.authorizedAdminIds;
-        renderAll();
-        showToast("Discord ID removed.");
-      } catch (err) {
-        showToast(err.message);
-      }
-    };
+        fillScriptSelects();
 
-    renderAll();
+        document.getElementById("logsBox").innerHTML = APP.auditLogs.length
+          ? APP.auditLogs
+              .slice(0, 10)
+              .map(
+                (l) =>
+                  '<div class="item"><div><strong>' +
+                  l.action +
+                  '</strong><div class="meta">' +
+                  l.actorId +
+                  " • " +
+                  l.details +
+                  '</div></div><div class="meta">' +
+                  new Date(l.timestamp).toLocaleString() +
+                  "</div></div>"
+              )
+              .join("")
+          : '<div class="meta">No logs yet.</div>';
+
+        document.getElementById("scriptsBox").innerHTML = APP.scripts.length
+          ? APP.scripts
+              .map(
+                (s) =>
+                  '<div class="item"><div style="flex:1;"><strong>' +
+                  s.name +
+                  " (v" +
+                  s.version +
+                  ')</strong><div class="meta">' +
+                  s.obfuscationLevel +
+                  " • HWID: " +
+                  (s.hwidLock !== false ? "Locked" : "Off") +
+                  '</div><div class="snippet">loadstring(game:HttpGet("' +
+                  APP.baseUrl +
+                  "/loader/" +
+                  s.id +
+                  '?key=KEY&uid=' +
+                  u.discordId +
+                  '"))()</div></div><button type="button" class="btn btn-danger" data-del-script="' +
+                  s.id +
+                  '">Delete</button></div>'
+              )
+              .join("")
+          : '<div class="meta">No scripts yet.</div>';
+
+        document.getElementById("keysBox").innerHTML = APP.keys.length
+          ? APP.keys
+              .map(
+                (k) =>
+                  '<div class="item"><div><strong>' +
+                  k.key +
+                  '</strong><div class="meta">ID: ' +
+                  (k.ownerId || "None") +
+                  " • HWID: " +
+                  (k.hwid || "Unbound (First Device)") +
+                  '</div></div><div class="row-actions"><button type="button" class="btn" data-reset-hwid="' +
+                  k.id +
+                  '">Reset HWID</button><button type="button" class="btn btn-danger" data-del-key="' +
+                  k.id +
+                  '">Delete</button></div></div>'
+              )
+              .join("")
+          : '<div class="meta">No keys yet.</div>';
+
+        const pd = APP.panelDesign;
+        document.getElementById("pTitle").value = pd.title || "";
+        document.getElementById("pDesc").value = pd.description || "";
+        document.getElementById("pImg").value = pd.imageUrl || "";
+        document.getElementById("pFooter").value = pd.footerText || "";
+        document.getElementById("bGetKeyLbl").value = pd.buttons.getKey.label;
+        document.getElementById("bGetKeyEn").checked = pd.buttons.getKey.enabled !== false;
+        document.getElementById("bRedeemLbl").value = pd.buttons.redeemKey.label;
+        document.getElementById("bRedeemEn").checked = pd.buttons.redeemKey.enabled !== false;
+        document.getElementById("bResetLbl").value = pd.buttons.resetHwid.label;
+        document.getElementById("bResetEn").checked = pd.buttons.resetHwid.enabled !== false;
+        document.getElementById("bScriptLbl").value = pd.buttons.getScript.label;
+        document.getElementById("bScriptEn").checked = pd.buttons.getScript.enabled !== false;
+        document.getElementById("bIdLbl").value = pd.buttons.checkId.label;
+        document.getElementById("bIdEn").checked = pd.buttons.checkId.enabled !== false;
+
+        document.getElementById("profileBox").innerHTML =
+          '<div style="display:flex;align-items:center;gap:12px;"><img class="avatar" src="' +
+          u.avatarUrl +
+          '" alt="Avatar" /><div><div><strong>' +
+          u.globalName +
+          "</strong> (@" +
+          u.username +
+          ')</div><div class="meta">Discord ID: <code>' +
+          u.discordId +
+          "</code> • Plan: <strong>" +
+          (plan ? plan.name : "Starter") +
+          "</strong> • HWID Resets: " +
+          u.hwidResetsUsed +
+          "</div></div></div>";
+
+        document.getElementById("plansBox").innerHTML = APP.plans
+          .map(
+            (p) =>
+              '<div class="card" style="margin-bottom:0;"><div class="card-h">' +
+              p.name +
+              '</div><div class="stat-num">$' +
+              p.price +
+              '</div><div class="meta">' +
+              p.billing +
+              " • Scripts: " +
+              p.maxScripts +
+              " • Keys: " +
+              p.maxKeys +
+              '</div><div class="meta" style="margin-top:6px;">' +
+              p.description +
+              "</div></div>"
+          )
+          .join("");
+
+        document.getElementById("adminPlanBox").classList.toggle("hidden", !APP.isAdminMode);
+        document.getElementById("asPlan").innerHTML = APP.plans
+          .map((p) => '<option value="' + p.id + '">' + p.name + "</option>")
+          .join("");
+
+        document.getElementById("idsBox").innerHTML = APP.authorizedAdminIds.length
+          ? APP.authorizedAdminIds
+              .map(
+                (id) =>
+                  '<div class="item"><code>' +
+                  id +
+                  '</code><button type="button" class="btn btn-danger" data-del-id="' +
+                  id +
+                  '">Remove</button></div>'
+              )
+              .join("")
+          : '<div class="meta">No authorized IDs.</div>';
+      };
+
+      document.getElementById("scriptsBox").addEventListener("click", async (e) => {
+        const b = e.target.closest("[data-del-script]");
+        if (!b) return;
+        try {
+          const r = await reqApi("/api/scripts/" + encodeURIComponent(b.dataset.delScript), "DELETE");
+          APP.scripts = r.scripts;
+          render();
+          toast("Deleted.");
+        } catch (err) { toast(err.message); }
+      });
+
+      document.getElementById("keysBox").addEventListener("click", async (e) => {
+        const rBtn = e.target.closest("[data-reset-hwid]");
+        const dBtn = e.target.closest("[data-del-key]");
+        try {
+          if (rBtn) {
+            const r = await reqApi("/api/keys/" + encodeURIComponent(rBtn.dataset.resetHwid) + "/reset-hwid", "POST");
+            APP.keys = r.keys;
+            render();
+            toast("HWID reset.");
+          } else if (dBtn) {
+            const r = await reqApi("/api/keys/" + encodeURIComponent(dBtn.dataset.delKey), "DELETE");
+            APP.keys = r.keys;
+            render();
+            toast("Key deleted.");
+          }
+        } catch (err) { toast(err.message); }
+      });
+
+      document.getElementById("idsBox").addEventListener("click", async (e) => {
+        const b = e.target.closest("[data-del-id]");
+        if (!b) return;
+        try {
+          const r = await reqApi("/api/admin-ids/" + encodeURIComponent(b.dataset.delId), "DELETE");
+          APP.authorizedAdminIds = r.authorizedAdminIds;
+          render();
+          toast("ID removed.");
+        } catch (err) { toast(err.message); }
+      });
+
+      document.getElementById("createScriptForm").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        try {
+          const r = await reqApi("/api/scripts", "POST", {
+            name: document.getElementById("cName").value.trim(),
+            version: document.getElementById("cVersion").value.trim(),
+            guildId: document.getElementById("cGuildId").value.trim(),
+            obfuscationLevel: document.getElementById("cLevel").value,
+            sourceCode: document.getElementById("cSource").value,
+            keyless: document.getElementById("cKeyless").checked,
+            hwidLock: document.getElementById("cHwid").checked
+          });
+          APP.scripts = r.scripts;
+          APP.auditLogs = r.auditLogs;
+          render();
+          toast("Script created.");
+        } catch (err) { toast(err.message); }
+      });
+
+      document.getElementById("updateScriptForm").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const id = document.getElementById("uSelect").value;
+        if (!id) return toast("Select a script.");
+        try {
+          const r = await reqApi("/api/scripts/" + encodeURIComponent(id), "PUT", {
+            name: document.getElementById("uName").value.trim(),
+            version: document.getElementById("uVersion").value.trim(),
+            obfuscationLevel: document.getElementById("uLevel").value,
+            sourceCode: document.getElementById("uSource").value,
+            keyless: document.getElementById("uKeyless").checked,
+            hwidLock: document.getElementById("uHwid").checked
+          });
+          APP.scripts = r.scripts;
+          APP.auditLogs = r.auditLogs;
+          render();
+          toast("Script updated.");
+        } catch (err) { toast(err.message); }
+      });
+
+      document.getElementById("createKeyForm").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        try {
+          const r = await reqApi("/api/keys", "POST", {
+            scriptId: document.getElementById("kScript").value,
+            ownerId: document.getElementById("kOwnerId").value.trim(),
+            daysValid: Number(document.getElementById("kDays").value || 30)
+          });
+          APP.keys = r.keys;
+          render();
+          toast("Key created.");
+        } catch (err) { toast(err.message); }
+      });
+
+      document.getElementById("panelForm").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        try {
+          const r = await reqApi("/api/panel-design", "POST", {
+            title: document.getElementById("pTitle").value.trim(),
+            description: document.getElementById("pDesc").value,
+            imageUrl: document.getElementById("pImg").value.trim(),
+            footerText: document.getElementById("pFooter").value.trim(),
+            buttons: {
+              getKey: { label: document.getElementById("bGetKeyLbl").value.trim() || "Get Key", enabled: document.getElementById("bGetKeyEn").checked },
+              redeemKey: { label: document.getElementById("bRedeemLbl").value.trim() || "Redeem Key", enabled: document.getElementById("bRedeemEn").checked },
+              resetHwid: { label: document.getElementById("bResetLbl").value.trim() || "Reset HWID", enabled: document.getElementById("bResetEn").checked },
+              getScript: { label: document.getElementById("bScriptLbl").value.trim() || "Get Script", enabled: document.getElementById("bScriptEn").checked },
+              checkId: { label: document.getElementById("bIdLbl").value.trim() || "My ID", enabled: document.getElementById("bIdEn").checked }
+            }
+          });
+          APP.panelDesign = r.panelDesign;
+          render();
+          toast("Panel saved.");
+        } catch (err) { toast(err.message); }
+      });
+
+      document.getElementById("sendPanelForm").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        try {
+          await reqApi("/api/panel/send", "POST", {
+            channelId: document.getElementById("spChannel").value.trim(),
+            scriptId: document.getElementById("spScript").value
+          });
+          toast("Panel sent.");
+        } catch (err) { toast(err.message); }
+      });
+
+      document.getElementById("newPlanForm").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        try {
+          const r = await reqApi("/api/plans", "POST", {
+            name: document.getElementById("plName").value.trim(),
+            price: document.getElementById("plPrice").value.trim(),
+            billing: document.getElementById("plBilling").value.trim(),
+            maxScripts: Number(document.getElementById("plScripts").value || 10),
+            maxKeys: Number(document.getElementById("plKeys").value || 250),
+            description: document.getElementById("plDesc").value.trim()
+          });
+          APP.plans = r.plans;
+          render();
+          toast("Plan created.");
+        } catch (err) { toast(err.message); }
+      });
+
+      document.getElementById("assignPlanForm").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        try {
+          const r = await reqApi("/api/plans/assign", "POST", {
+            discordId: document.getElementById("asUid").value.trim(),
+            planId: document.getElementById("asPlan").value
+          });
+          if (APP.sessionUser && APP.sessionUser.discordId === r.discordId) {
+            APP.sessionUser.planId = r.planId;
+          }
+          render();
+          toast("Plan assigned.");
+        } catch (err) { toast(err.message); }
+      });
+
+      document.getElementById("addIdForm").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        try {
+          const r = await reqApi("/api/admin-ids", "POST", {
+            discordId: document.getElementById("newIdInput").value.trim()
+          });
+          APP.authorizedAdminIds = r.authorizedAdminIds;
+          document.getElementById("newIdInput").value = "";
+          render();
+          toast("ID added.");
+        } catch (err) { toast(err.message); }
+      });
+
+      render();
+    })();
   </script>
 </body>
 </html>`;
@@ -1927,7 +1593,6 @@ const server = http.createServer(async (req, res) => {
   const isAdminMode = parsedUrl.searchParams.get("admin") === "1";
 
   try {
-    // 1. DASHBOARD ROUTE
     if (req.method === "GET" && pathname === "/") {
       const html = renderDashboardHtml(sessionUser, baseUrl, isAdminMode);
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
@@ -1935,7 +1600,6 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    // 2. DISCORD OAUTH2 LOGIN & CALLBACK
     if (req.method === "GET" && pathname === "/auth/discord") {
       if (!DISCORD_CLIENT_ID) {
         sendJson(res, 400, { ok: false, error: "DISCORD_CLIENT_ID is not configured." });
@@ -2008,7 +1672,6 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    // 3. DISCORD INTERACTION WEBHOOK ENDPOINT
     if (req.method === "POST" && (pathname === "/interactions" || pathname === "/api/interactions")) {
       const interaction = await readBodyJson(req);
       if (interaction.type === 1) {
@@ -2020,7 +1683,6 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    // 4. PROTECTED LOADER ENDPOINT (HWID LOCK + DISCORD ID VERIFICATION)
     if (req.method === "GET" && pathname.startsWith("/loader/")) {
       const scriptId = decodeURIComponent(pathname.replace("/loader/", "").trim());
       const providedKey = String(parsedUrl.searchParams.get("key") || "").trim();
@@ -2069,7 +1731,7 @@ const server = http.createServer(async (req, res) => {
             addAuditLog(keyRec.ownerId || providedUid || "loader", "hwid_bound", `Bound HWID to ${keyRec.key}`);
           } else if (keyRec.hwid !== providedHwid) {
             res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
-            res.end(`return error("[${BRAND_NAME}] HWID mismatch! Reset your HWID to bind a new device.")`);
+            res.end(`return error("[${BRAND_NAME}] HWID mismatch! Reset HWID to bind a new device.")`);
             return;
           }
         }
@@ -2081,7 +1743,6 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    // 5. DASHBOARD REST API ROUTES
     if (req.method === "POST" && pathname === "/api/scripts") {
       const body = await readBodyJson(req);
       const actorId = sessionUser?.discordId || OWNER_DISCORD_ID || "dashboard";
@@ -2098,7 +1759,7 @@ const server = http.createServer(async (req, res) => {
         updatedAt: new Date().toISOString()
       };
       db.scripts.unshift(created);
-      addAuditLog(actorId, "script_created", `Created script ${created.name} (v${created.version})`);
+      addAuditLog(actorId, "script_created", `Created ${created.name} (v${created.version})`);
       sendJson(res, 200, { ok: true, script: created, scripts: db.scripts, auditLogs: db.auditLogs });
       return;
     }
@@ -2119,7 +1780,7 @@ const server = http.createServer(async (req, res) => {
       if (body.hwidLock !== undefined) target.hwidLock = Boolean(body.hwidLock);
       target.updatedAt = new Date().toISOString();
       const actorId = sessionUser?.discordId || OWNER_DISCORD_ID || "dashboard";
-      addAuditLog(actorId, "script_updated", `Updated script ${target.name} (v${target.version})`);
+      addAuditLog(actorId, "script_updated", `Updated ${target.name} (v${target.version})`);
       sendJson(res, 200, { ok: true, script: target, scripts: db.scripts, auditLogs: db.auditLogs });
       return;
     }
