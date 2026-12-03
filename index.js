@@ -3770,31 +3770,18 @@ const renderDashboardHtml = () => {
 
       renderLivePreview();
     };
-const syncSlashCommandsWithDiscord = async () => {
-  const token = resolveDiscordBotToken();
-  if (!token) return;
-  if (!BOT_RUNTIME.botUserId) await fetchBotUserIdentity();
-  if (!BOT_RUNTIME.botUserId) return;
-  if (BOT_RUNTIME.commandsSynced) return;
 
-  const commands = buildSlashCommandsPayload();
-  for (let attempt = 1; attempt <= 4; attempt++) {
-    try {
-      await discordApiRequest(`/applications/${BOT_RUNTIME.botUserId}/commands`, "PUT", commands);
-      BOT_RUNTIME.commandsSynced = true;
-      BOT_RUNTIME.lastError = "";
-      return;
-    } catch (err) {
-      if (err && err.statusCode === 429) {
-        const waitMs = Math.min(25000, Math.max(3500, ((err.retryAfterSec || 5) * 1000) + attempt * 1500));
-        await sleepMs(waitMs);
-      } else {
-        BOT_RUNTIME.lastError = err ? err.message : "Slash sync failed";
-        return;
-      }
-    }
-  }
-};
+    const styleColorMap = {
+      1: "#5865f2",
+      2: "#4f545c",
+      3: "#2d7d46",
+      4: "#d83c3e"
+    };
+
+    const renderLivePreview = () => {
+      const previewEl = document.getElementById("panelLivePreview");
+      if (!previewEl || !clientState.draftDesign) return;
+      const d = clientState.draftDesign;
       const btnsHtml = (d.buttons || [])
         .map((b) => {
           const stNum = Number(b.style || 1);
