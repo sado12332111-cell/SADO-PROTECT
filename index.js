@@ -239,13 +239,16 @@ const buildProtectedVmLuaPayload = (
   }
 
   lines.push(
-    `  local ${vLoadFn} = ${vEnvGuard}()`,
-    `  if not ${vLoadFn} then`,
-    "    local _lp = game:GetService('Players').LocalPlayer",
-    "    if _lp then pcall(function() _lp:Kick('[SADO PROTECT] Environment Tampering Detected') end) end",
-    "    return",
+    `  local ${vSrcBuf} = {}`,
+    `  for i = 1, #${vByteStream} do`,
+    `    local _kb = string.byte(${vXorKey}, ((i - 1) % #${vXorKey}) + 1)`,
+    `    local _rl = ((i - 1) * ${saltB} + ${saltA}) % 256`,
+    presetLevel === "Light"
+      ? "    local _sc = 0"
+      : `    local _sc = (${vBitXor}(i - 1, ${saltC}) * 7) % 256`,
+    `    local _dec = ${vBitXor}(${vBitXor}(${vBitXor}(${vByteStream}[i], _kb), _rl), _sc)`,
+    `    ${vSrcBuf}[i] = string.char(_dec)`,
     "  end",
-  lines.push(
     `  local ${vDecode} = table.concat(${vSrcBuf})`,
     `  for i = 1, #${vSrcBuf} do ${vSrcBuf}[i] = nil end`,
     `  ${vSrcBuf} = nil`,
@@ -1175,7 +1178,7 @@ const exchangeOAuthCodeForDiscordAccount = async (code, redirectUri) => {
           headers: {
             "Content-Type": "application/x-www-form-urlencoded",
             "Content-Length": Buffer.byteLength(formParams),
-            "User-Agent": "ARX-AUTH-OAuth2"
+            "User-Agent": "SADO-PROTECT-OAuth2"
           }
         },
         (res) => {
@@ -1184,11 +1187,10 @@ const exchangeOAuthCodeForDiscordAccount = async (code, redirectUri) => {
           res.on("end", () => {
             if (res.statusCode >= 200 && res.statusCode < 300) {
               try {
-            headers: {
-              "Content-Type": "application/x-www-form-urlencoded",
-              "Content-Length": Buffer.byteLength(formParams),
-              "User-Agent": "SADO-PROTECT-OAuth2"
-            }
+                resolve(JSON.parse(buf));
+              } catch (e) {
+                reject(e);
+              }
             } else {
               reject(new Error(`Token exchange ${res.statusCode}`));
             }
@@ -4571,15 +4573,15 @@ const renderDashboardHtml = () => {
       }
 
       const savePanelDesignBtn = document.getElementById("savePanelDesignBtn");
-      if (savePanelDesignBtn) {
-        savePanelDesignBtn.onclick = async () => {
+      const createLicenseKeyBtn = document.getElementById("createLicenseKeyBtn");
+      if (createLicenseKeyBtn) {
+        createLicenseKeyBtn.onclick = async () => {
           try {
-            if (!clientState.draftDesign) return;
-            clientState.draftDesign.title = document.getElementById("designTitleInput").value.trim();
-            clientState.draftDesign.description = document.getElementById("designDescInput").value.trim();
-            clientState.draftDesign.footerText = document.getElementById("designFooterInput").value.trim();
-            await apiRequest("/api/panel-design", "POST", { panelDesign: clientState.draftDesign });
-            showToast("Panel design saved");
+            const code = document.getElementById("keyCustomCodeInput").value.trim();
+            const scriptId = document.getElementById("keyScriptSelect").value;
+            await apiRequest("/api/keys", "POST", { code, scriptId });
+            document.getElementById("keyCustomCodeInput").value = "";
+            showToast("License key generated");
             await refreshDashboardSnapshot();
           } catch (err) {
             showToast(err.message);
