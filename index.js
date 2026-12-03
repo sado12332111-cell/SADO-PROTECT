@@ -815,7 +815,8 @@ const BOT_RUNTIME = {
   reconnectTimer: null,
   lastHeartbeatAt: 0,
   lastError: "",
-  ws: null
+  ws: null,
+  commandsSynced: false
 };
 
 const resolveDiscordBotToken = () => {
@@ -883,6 +884,8 @@ const getPublicServiceBaseUrl = () => {
   return envUrl || "https://arx-auth.onrender.com";
 };
 
+const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
 const discordApiRequest = (endpointPath, method = "GET", bodyPayload = null, overrideToken = "") => {
   return new Promise((resolve, reject) => {
     const botToken = overrideToken || resolveDiscordBotToken();
@@ -925,11 +928,18 @@ const discordApiRequest = (endpointPath, method = "GET", bodyPayload = null, ove
         if (res.statusCode >= 200 && res.statusCode < 300) {
           resolve({ status: res.statusCode, data: parsed });
         } else {
+          const retryAfterSec =
+            parsed && typeof parsed === "object" && Number(parsed.retry_after)
+              ? Number(parsed.retry_after)
+              : 0;
           const errMsg =
             parsed && typeof parsed === "object" && parsed.message
               ? `Discord API (${res.statusCode}): ${parsed.message}`
               : `Discord API error (${res.statusCode})`;
-          reject(new Error(errMsg));
+          const err = new Error(errMsg);
+          err.statusCode = res.statusCode;
+          err.retryAfterSec = retryAfterSec;
+          reject(err);
         }
       });
     });
@@ -2366,7 +2376,7 @@ const handleDiscordInteraction = async (interaction) => {
   }
 };
 
-const buildSlashCommandsPayload = (_guildId = "", _ownerDiscordId = "") => {
+const buildSlashCommandsPayload = () => {
   const scriptOption = (required) => ({
     name: "script",
     description: "Select a script from your dashboard",
@@ -2375,26 +2385,12 @@ const buildSlashCommandsPayload = (_guildId = "", _ownerDiscordId = "") => {
     autocomplete: true
   });
 
-  const whitelistOptions = [
-    scriptOption(true),
-    { name: "user", description: "Select user (optional)", type: 6, required: false },
-    { name: "role", description: "Select role (optional)", type: 8, required: false }
-  ];
-
-  const unwhitelistOptions = [
-    { name: "user", description: "User to remove (optional)", type: 6, required: false },
-    { name: "role", description: "Role to remove (optional)", type: 8, required: false },
-    scriptOption(false)
-  ];
-
-  const panelOptions = [scriptOption(false)];
-
   return [
     {
       name: "panel",
       description: "Send the license and script panel to the current channel",
       type: 1,
-      options: panelOptions
+      options: [scriptOption(false)]
     },
     {
       name: "key",
@@ -2413,13 +2409,21 @@ const buildSlashCommandsPayload = (_guildId = "", _ownerDiscordId = "") => {
       name: "whitelist",
       description: "Whitelist a user or role members for a specific script",
       type: 1,
-      options: whitelistOptions
+      options: [
+        scriptOption(true),
+        { name: "user", description: "Select user (optional)", type: 6, required: false },
+        { name: "role", description: "Select role (optional)", type: 8, required: false }
+      ]
     },
     {
       name: "unwhitelist",
       description: "Remove a user or role members from whitelist",
       type: 1,
-      options: unwhitelistOptions
+      options: [
+        { name: "user", description: "User to remove (optional)", type: 6, required: false },
+        { name: "role", description: "Role to remove (optional)", type: 8, required: false },
+        scriptOption(false)
+      ]
     },
     {
       name: "resethwid",
@@ -2430,33 +2434,29 @@ const buildSlashCommandsPayload = (_guildId = "", _ownerDiscordId = "") => {
   ];
 };
 
-const syncSlashCommandsWithDiscord = async (guildId = "", ownerDiscordId = "") => {
+const syncSlashCommandsWithDiscord = async () => {
   const token = resolveDiscordBotToken();
   if (!token) return;
   if (!BOT_RUNTIME.botUserId) await fetchBotUserIdentity();
   if (!BOT_RUNTIME.botUserId) return;
+  if (BOT_RUNTIME.commandsSynced) return;
 
-  const commands = buildSlashCommandsPayload(guildId, ownerDiscordId);
-  try {
-    await discordApiRequest(`/applications/${BOT_RUNTIME.botUserId}/commands`, "PUT", commands);
-  } catch (err) {
-    console.error("Slash sync error:", err.message);
-    BOT_RUNTIME.lastError = err.message;
-    return;
-  }
-
-  const gids = new Set(
-    Object.keys(APP_STATE.tenants || {})
-      .map(sanitizeSnowflakeId)
-      .filter(Boolean)
-  );
-  if (guildId) gids.add(sanitizeSnowflakeId(guildId));
-  for (const gid of gids) {
-    await discordApiRequest(
-      `/applications/${BOT_RUNTIME.botUserId}/guilds/${gid}/commands`,
-      "PUT",
-      []
-    ).catch(() => {});
+  const commands = buildSlashCommandsPayload();
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      await discordApiRequest(`/applications/${BOT_RUNTIME.botUserId}/commands`, "PUT", commands);
+      BOT_RUNTIME.commandsSynced = true;
+      BOT_RUNTIME.lastError = "";
+      return;
+    } catch (err) {
+      if (err && err.statusCode === 429) {
+        const waitMs = Math.min(20000, Math.max(2500, (err.retryAfterSec || 5) * 1000));
+        await sleepMs(waitMs);
+      } else {
+        BOT_RUNTIME.lastError = err ? err.message : "Slash sync failed";
+        return;
+      }
+    }
   }
 };
 
@@ -2588,19 +2588,11 @@ const startDiscordGatewayListener = () => {
         }
 
         const guildsArr = Array.isArray(eventData.guilds) ? eventData.guilds : [];
-        const guildIdsToSync = [];
-        let firstGid = "";
-        let firstOwnerId = "";
         if (guildsArr.length > 0) {
           for (const g of guildsArr) {
             const gid = sanitizeSnowflakeId(g && g.id);
             if (gid) {
-              guildIdsToSync.push(gid);
-              if (!firstGid) firstGid = gid;
               const tRec = getTenantRecordByGuildId(gid, true, "");
-              if (!firstOwnerId && tRec && tRec.ownerDiscordId) {
-                firstOwnerId = sanitizeSnowflakeId(tRec.ownerDiscordId);
-              }
               const gInfo = await fetchGuildInfoFromDiscord(gid);
               if (tRec && gInfo && gInfo.name) {
                 tRec.guildName = gInfo.name;
@@ -2614,14 +2606,7 @@ const startDiscordGatewayListener = () => {
           saveAppStateToDisk();
         }
 
-        await syncSlashCommandsWithDiscord(firstGid, firstOwnerId);
-        for (const gIdItem of guildIdsToSync) {
-          const tRecItem = getTenantRecordByGuildId(gIdItem, false, "");
-          await syncSlashCommandsWithDiscord(
-            gIdItem,
-            (tRecItem && tRecItem.ownerDiscordId) || firstOwnerId
-          );
-        }
+        await syncSlashCommandsWithDiscord();
         return;
       }
 
@@ -3773,7 +3758,7 @@ const renderDashboardHtml = () => {
       editorEl.querySelectorAll("[data-move-down]").forEach((el) => {
         el.addEventListener("click", () => {
           const i = Number(el.getAttribute("data-move-down"));
-          const arr = clientState.draftDesign.buttons;
+          const arr = clientState.draftDesign && clientState.draftDesign.buttons ? clientState.draftDesign.buttons : [];
           if (i < arr.length - 1) {
             const tmp = arr[i + 1];
             arr[i + 1] = arr[i];
@@ -3785,17 +3770,31 @@ const renderDashboardHtml = () => {
 
       renderLivePreview();
     };
+const syncSlashCommandsWithDiscord = async () => {
+  const token = resolveDiscordBotToken();
+  if (!token) return;
+  if (!BOT_RUNTIME.botUserId) await fetchBotUserIdentity();
+  if (!BOT_RUNTIME.botUserId) return;
+  if (BOT_RUNTIME.commandsSynced) return;
 
-    const renderLivePreview = () => {
-      const previewEl = document.getElementById("panelLivePreview");
-      if (!previewEl || !clientState.draftDesign) return;
-      const d = clientState.draftDesign;
-      const styleColorMap = {
-        1: "#5865f2",
-        2: "#4e5058",
-        3: "#248046",
-        4: "#da373c"
-      };
+  const commands = buildSlashCommandsPayload();
+  for (let attempt = 1; attempt <= 4; attempt++) {
+    try {
+      await discordApiRequest(`/applications/${BOT_RUNTIME.botUserId}/commands`, "PUT", commands);
+      BOT_RUNTIME.commandsSynced = true;
+      BOT_RUNTIME.lastError = "";
+      return;
+    } catch (err) {
+      if (err && err.statusCode === 429) {
+        const waitMs = Math.min(25000, Math.max(3500, ((err.retryAfterSec || 5) * 1000) + attempt * 1500));
+        await sleepMs(waitMs);
+      } else {
+        BOT_RUNTIME.lastError = err ? err.message : "Slash sync failed";
+        return;
+      }
+    }
+  }
+};
       const btnsHtml = (d.buttons || [])
         .map((b) => {
           const stNum = Number(b.style || 1);
@@ -5298,7 +5297,6 @@ const createHttpServer = () => {
         syncAccountAndTenant(sessionUid, targetGuildId);
         saveAppStateToDisk();
         appendAuditLog("CREATE_SCRIPT", name, targetGuildId, sessionUid);
-        syncSlashCommandsWithDiscord(targetGuildId, sessionUid).catch(() => {});
         sendJsonResponse(res, 201, { ok: true, script: newScript });
         return;
       }
@@ -5365,7 +5363,6 @@ const createHttpServer = () => {
         syncAccountAndTenant(sessionUid, targetGuildId);
         saveAppStateToDisk();
         appendAuditLog("UPDATE_SCRIPT", updatedScript.name, targetGuildId, sessionUid);
-        syncSlashCommandsWithDiscord(targetGuildId, sessionUid).catch(() => {});
         sendJsonResponse(res, 200, { ok: true, script: updatedScript });
         return;
       }
@@ -5391,7 +5388,6 @@ const createHttpServer = () => {
         syncAccountAndTenant(sessionUid, targetGuildId);
         saveAppStateToDisk();
         appendAuditLog("DELETE_SCRIPT", scriptId, targetGuildId, sessionUid);
-        syncSlashCommandsWithDiscord(targetGuildId, sessionUid).catch(() => {});
         sendJsonResponse(res, 200, { ok: true });
         return;
       }
