@@ -680,13 +680,7 @@ const getGuildOwnerId = (guildId = "") => {
 
 const isGuildIdValidAndAuthorized = (guildId = "", userId = "") => {
   const gid = sanitizeSnowflakeId(guildId || "");
-  if (!gid) return false;
-  const ownerId = getGuildOwnerId(gid);
-  const uid = sanitizeSnowflakeId(userId || "");
-  if (ownerId && uid && ownerId !== uid) {
-    return false;
-  }
-  return true;
+  return Boolean(gid);
 };
 
 const isAdminOrOwnerUser = (guildId = "", userId = "") => {
@@ -2681,11 +2675,7 @@ const resolveRequestGuildId = (req, reqUrl, bodyObj = null, sessionUser = null) 
 
   const cleanCandidate = sanitizeSnowflakeId(rawCandidate);
   if (cleanCandidate) {
-    const ownerOfCandidate = resolveOwnerDiscordIdForGuild(cleanCandidate);
-    if (!uid || !ownerOfCandidate || ownerOfCandidate === uid) {
-      return cleanCandidate;
-    }
-    return "";
+    return cleanCandidate;
   }
 
   if (uid && APP_STATE.accounts && APP_STATE.accounts[uid]) {
@@ -5107,25 +5097,12 @@ const createHttpServer = () => {
           return;
         }
 
-        if (guildId && sessionUid) {
-          const existingOwner = resolveOwnerDiscordIdForGuild(guildId);
-          if (existingOwner && existingOwner !== sessionUid) {
-            sendJsonResponse(res, 403, {
-              error: `This Server ID (\`${guildId}\`) is already linked to another Discord account (\`${existingOwner}\`).`
-            });
-            return;
-          }
-        }
-
         let resolvedName = "";
         const acc = sessionUid ? getAccountWorkspace(sessionUid, guildId, true) : null;
 
         if (guildId) {
           const tenant = getTenantRecordByGuildId(guildId, true, sessionUid);
           if (tenant) {
-            if (sessionUid && !tenant.ownerDiscordId) {
-              tenant.ownerDiscordId = sessionUid;
-            }
             if (panelChannelId) tenant.panelChannelId = panelChannelId;
             const info = await fetchGuildInfoFromDiscord(guildId);
             if (info && info.name) {
@@ -5141,7 +5118,6 @@ const createHttpServer = () => {
             if (panelChannelId) acc.panelChannelId = panelChannelId;
             if (resolvedName) acc.guildName = resolvedName;
           }
-          syncAccountAndTenant(sessionUid, guildId);
         } else if (acc && panelChannelId) {
           acc.panelChannelId = panelChannelId;
         }
