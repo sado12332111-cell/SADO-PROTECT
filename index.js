@@ -65,11 +65,11 @@ const normalizeButtonStyle = (rawStyle) => {
 };
 
 const DEFAULT_PANEL_DESIGN = {
-  title: "ARX AUTH • License & Script Panel",
+  title: "SADO PROTECT • License & Script Panel",
   description:
     "Use the buttons below to redeem your license key, reset your HWID, or retrieve your protected script.",
-  color: 6323199,
-  footerText: "ARX AUTH • Premium Security System",
+  color: 3899382,
+  footerText: "SADO PROTECT • Premium Security System",
   imageUrl: "",
   buttons: [
     { id: "btn_redeem_key", label: "Redeem Key", style: 1, emoji: "🔑" },
@@ -167,7 +167,7 @@ const buildProtectedVmLuaPayload = (
   const safeGid = String(gid || "").replace(/"/g, '\\"');
 
   const lines = [
-    "-- Protected by ARX AUTH Obfuscator (" + presetLevel + ")",
+    "-- Protected by SADO PROTECT Obfuscator (" + presetLevel + ")",
     "do",
     `  local ${vEnvGuard} = function()`,
     "    local _ls = loadstring or (getgenv and getgenv().loadstring)",
@@ -239,32 +239,27 @@ const buildProtectedVmLuaPayload = (
   }
 
   lines.push(
-    `  local ${vSrcBuf} = table.create and table.create(#${vByteStream}) or {}`,
-    `  for i = 1, #${vByteStream} do`,
-    `    local kb = string.byte(${vXorKey}, ((i - 1) % #${vXorKey}) + 1)`,
-    `    local rv = ((i - 1) * ${saltB} + ${saltA}) % 256`,
-    presetLevel === "Light"
-      ? `    ${vSrcBuf}[i] = string.char(${vBitXor}(${vBitXor}(${vByteStream}[i], kb), rv))`
-      : `    local sv = (${vBitXor}(i - 1, ${saltC}) * 7) % 256\n    ${vSrcBuf}[i] = string.char(${vBitXor}(${vBitXor}(${vBitXor}(${vByteStream}[i], kb), rv), sv))`,
-    `    ${vByteStream}[i] = 0`,
+    `  local ${vLoadFn} = ${vEnvGuard}()`,
+    `  if not ${vLoadFn} then`,
+    "    local _lp = game:GetService('Players').LocalPlayer",
+    "    if _lp then pcall(function() _lp:Kick('[SADO PROTECT] Environment Tampering Detected') end) end",
+    "    return",
     "  end",
-    `  ${vByteStream} = nil`,
-    `  script_key = "${safeKeyEsc}"`,
-    `  if getgenv then getgenv().script_key = "${safeKeyEsc}" end`,
+  lines.push(
     `  local ${vDecode} = table.concat(${vSrcBuf})`,
     `  for i = 1, #${vSrcBuf} do ${vSrcBuf}[i] = nil end`,
     `  ${vSrcBuf} = nil`,
-    `  local ${vCompiled}, ${vCompileErr} = ${vLoadFn}(${vDecode}, "@ARX_AUTH_VM")`,
+    `  local ${vCompiled}, ${vCompileErr} = ${vLoadFn}(${vDecode}, "@SADO_PROTECT_VM")`,
     `  ${vDecode} = nil`,
     "  if collectgarbage then pcall(collectgarbage, 'collect') end",
     `  if not ${vCompiled} then`,
-    `    warn("[ARX AUTH] VM Compile Error: " .. tostring(${vCompileErr}))`,
+    `    warn("[SADO PROTECT] VM Compile Error: " .. tostring(${vCompileErr}))`,
     "    return",
     "  end",
     `  local ${vRunOk}, ${vRunErr} = pcall(${vCompiled})`,
     `  ${vCompiled} = nil`,
     `  if not ${vRunOk} then`,
-    `    warn("[ARX AUTH] Runtime Error: " .. tostring(${vRunErr}))`,
+    `    warn("[SADO PROTECT] Runtime Error: " .. tostring(${vRunErr}))`,
     "  end",
     "end"
   );
@@ -321,7 +316,7 @@ const obfuscateStandaloneLuaScript = (sourceLuaText, preset = "Strong") => {
     };
   }
   return {
-    engine: "ARX VM Guard",
+    engine: "SADO VM Guard",
     code: buildProtectedVmLuaPayload(
       sourceLuaText,
       "ARX_STANDALONE",
@@ -801,7 +796,7 @@ const getUserAccessSummary = (
 const BOT_RUNTIME = {
   connected: false,
   botUserId: "",
-  botUsername: "ARX AUTH",
+  botUsername: "SADO PROTECT",
   sessionId: "",
   resumeGatewayUrl: "",
   seq: null,
@@ -898,7 +893,7 @@ const discordApiRequest = (endpointPath, method = "GET", bodyPayload = null, ove
       method,
       headers: {
         Authorization: `Bot ${botToken}`,
-        "User-Agent": "ARX-AUTH-Bot (https://arx-auth.onrender.com, 2.0.0)"
+        "User-Agent": "SADO-PROTECT-Bot (https://sado-protect.onrender.com, 2.0.0)"
       }
     };
 
@@ -966,7 +961,7 @@ const httpsJsonRequest = (urlStr, method = "GET", bodyObj = null, extraHeaders =
     const parsedUrl = new URL(urlStr);
     const bodyText = bodyObj ? JSON.stringify(bodyObj) : null;
     const headers = {
-      "User-Agent": "ARX-AUTH (https://arx-auth.onrender.com, 2.0.0)",
+      "User-Agent": "SADO-PROTECT (https://sado-protect.onrender.com, 2.0.0)",
       ...extraHeaders
     };
     if (bodyText && !headers["Content-Type"]) {
@@ -1017,7 +1012,7 @@ const fetchBotUserIdentity = async () => {
       BOT_RUNTIME.botUserId = String(res.data.id);
       BOT_RUNTIME.botUsername = sanitizeText(
         res.data.global_name || res.data.username,
-        "ARX AUTH"
+        "SADO PROTECT"
       );
       BOT_RUNTIME.connected = true;
     }
@@ -1189,10 +1184,11 @@ const exchangeOAuthCodeForDiscordAccount = async (code, redirectUri) => {
           res.on("end", () => {
             if (res.statusCode >= 200 && res.statusCode < 300) {
               try {
-                resolve(JSON.parse(buf));
-              } catch (_e) {
-                resolve(null);
-              }
+            headers: {
+              "Content-Type": "application/x-www-form-urlencoded",
+              "Content-Length": Buffer.byteLength(formParams),
+              "User-Agent": "SADO-PROTECT-OAuth2"
+            }
             } else {
               reject(new Error(`Token exchange ${res.statusCode}`));
             }
@@ -1270,7 +1266,7 @@ const getScriptContentForUser = (
     scripts[0] ||
     null;
 
-  const scriptName = chosen ? sanitizeText(chosen.name, "ARX Script") : "ARX Script";
+  const scriptName = chosen ? sanitizeText(chosen.name, "SADO Script") : "SADO Script";
   const scriptIdForUrl = chosen ? chosen.id : "default";
   const baseUrl = sanitizeText(baseUrlOverride, "") || getPublicServiceBaseUrl();
 
@@ -1310,7 +1306,7 @@ const fetchRemoteLuaText = (targetUrlStr, redirectDepth = 0) => {
         port: parsed.port || (parsed.protocol === "http:" ? 80 : 443),
         path: `${parsed.pathname}${parsed.search}`,
         headers: {
-          "User-Agent": "ARX-AUTH-Loader/2.0"
+          "User-Agent": "SADO-PROTECT-Loader/2.0"
         }
       },
       (res) => {
@@ -2577,7 +2573,7 @@ const startDiscordGatewayListener = () => {
           BOT_RUNTIME.botUserId = String(eventData.user.id);
           BOT_RUNTIME.botUsername = sanitizeText(
             eventData.user.global_name || eventData.user.username,
-            "ARX AUTH"
+            "SADO PROTECT"
           );
         }
 
@@ -2888,17 +2884,17 @@ const renderDashboardHtml = () => {
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ARX AUTH • License & Script Guard</title>
+  <title>SADO PROTECT • License & Script Guard</title>
   <style>
     :root {
-      --bg: #080511;
-      --surface: #120c22;
-      --surface-2: #1c1333;
-      --border: rgba(168, 85, 247, 0.22);
+      --bg: #040914;
+      --surface: #0b1326;
+      --surface-2: #111d3a;
+      --border: rgba(59, 130, 246, 0.25);
       --text: #f8fafc;
-      --muted: #b3a5c9;
-      --primary: #9333ea;
-      --primary-2: #7e22ce;
+      --muted: #93b4d8;
+      --primary: #2563eb;
+      --primary-2: #1d4ed8;
       --success: #10b981;
       --danger: #ef4444;
       --warning: #f59e0b;
@@ -2906,15 +2902,15 @@ const renderDashboardHtml = () => {
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
       font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      background: radial-gradient(circle at top right, rgba(147, 51, 234, 0.2), transparent 45%), radial-gradient(circle at bottom left, rgba(88, 28, 135, 0.22), transparent 50%), var(--bg);
+      background: radial-gradient(circle at top right, rgba(37, 99, 235, 0.24), transparent 45%), radial-gradient(circle at bottom left, rgba(14, 165, 233, 0.2), transparent 50%), var(--bg);
       color: var(--text);
       min-height: 100vh;
       display: flex;
     }
     .sidebar {
       width: 260px;
-      background: linear-gradient(180deg, rgba(18, 10, 36, 0.97) 0%, rgba(9, 5, 18, 0.99) 100%);
-      border-right: 1px solid rgba(168, 85, 247, 0.25);
+      background: linear-gradient(180deg, rgba(8, 16, 36, 0.97) 0%, rgba(4, 9, 20, 0.99) 100%);
+      border-right: 1px solid rgba(59, 130, 246, 0.28);
       padding: 18px 14px;
       display: flex;
       flex-direction: column;
@@ -2933,8 +2929,8 @@ const renderDashboardHtml = () => {
       width: 38px;
       height: 38px;
       border-radius: 50%;
-      border: 1px solid rgba(168, 85, 247, 0.5);
-      background: rgba(28, 17, 54, 0.95);
+      border: 1px solid rgba(59, 130, 246, 0.55);
+      background: rgba(15, 28, 58, 0.95);
       color: #f8fafc;
       display: inline-flex;
       align-items: center;
@@ -2956,8 +2952,8 @@ const renderDashboardHtml = () => {
       top: 64px;
       right: 18px;
       width: 265px;
-      background: #140d26;
-      border: 1px solid rgba(168, 85, 247, 0.35);
+      background: #0c1730;
+      border: 1px solid rgba(59, 130, 246, 0.38);
       border-radius: 14px;
       padding: 14px;
       box-shadow: 0 16px 36px rgba(0, 0, 0, 0.65);
@@ -2973,15 +2969,15 @@ const renderDashboardHtml = () => {
       gap: 12px;
       padding: 8px 10px;
       border-radius: 14px;
-      background: rgba(147, 51, 234, 0.16);
-      border: 1px solid rgba(168, 85, 247, 0.35);
+      background: rgba(37, 99, 235, 0.18);
+      border: 1px solid rgba(59, 130, 246, 0.38);
       flex: 1;
     }
     .brand-icon {
       width: 38px;
       height: 38px;
       border-radius: 11px;
-      background: linear-gradient(135deg, #9333ea, #581c87);
+      background: linear-gradient(135deg, #2563eb, #0284c7);
       display: grid;
       place-items: center;
       font-weight: 800;
@@ -3007,10 +3003,10 @@ const renderDashboardHtml = () => {
       gap: 10px;
       transition: 0.15s ease;
     }
-    .nav-btn:hover { background: rgba(147, 51, 234, 0.1); color: var(--text); }
+    .nav-btn:hover { background: rgba(37, 99, 235, 0.14); color: var(--text); }
     .nav-btn.active {
-      background: linear-gradient(90deg, rgba(147, 51, 234, 0.28), rgba(88, 28, 135, 0.14));
-      border-color: rgba(168, 85, 247, 0.45);
+      background: linear-gradient(90deg, rgba(37, 99, 235, 0.32), rgba(2, 132, 199, 0.16));
+      border-color: rgba(59, 130, 246, 0.5);
       color: #fff;
     }
     .main-area {
@@ -3027,7 +3023,7 @@ const renderDashboardHtml = () => {
       gap: 12px;
       padding: 14px 22px;
       border-bottom: 1px solid var(--border);
-      background: rgba(14, 9, 28, 0.82);
+      background: rgba(7, 14, 32, 0.85);
       backdrop-filter: blur(10px);
     }
     .topbar-left { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
@@ -3109,8 +3105,8 @@ const renderDashboardHtml = () => {
       border: 1px solid var(--border);
     }
     .preview-box {
-      background: #140d24;
-      border-left: 4px solid #9333ea;
+      background: #0d1833;
+      border-left: 4px solid #3b82f6;
       border-radius: 10px;
       padding: 14px;
       display: flex;
@@ -3133,9 +3129,9 @@ const renderDashboardHtml = () => {
       position: fixed;
       bottom: 20px;
       right: 20px;
-      background: #1c1133;
+      background: #0f1d3d;
       color: #fff;
-      border: 1px solid rgba(168, 85, 247, 0.5);
+      border: 1px solid rgba(59, 130, 246, 0.55);
       padding: 11px 16px;
       border-radius: 12px;
       font-size: 13px;
@@ -3158,9 +3154,9 @@ const renderDashboardHtml = () => {
   <aside class="sidebar">
     <div class="sidebar-top-row">
       <div class="brand-box">
-        <div class="brand-icon">AX</div>
+        <div class="brand-icon">SP</div>
         <div>
-          <div class="brand-title">ARX AUTH</div>
+          <div class="brand-title">SADO PROTECT</div>
           <div class="brand-sub">License & Script Guard</div>
         </div>
       </div>
@@ -3483,7 +3479,7 @@ const renderDashboardHtml = () => {
           </div>
           <div class="field-group">
             <label for="obfSourceInput">Raw Lua Source Code</label>
-            <textarea id="obfSourceInput" style="min-height:150px;" placeholder="print('Hello from ARX AUTH!')"></textarea>
+            <textarea id="obfSourceInput" style="min-height:150px;" placeholder="print('Hello from SADO PROTECT!')"></textarea>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
             <button id="runObfuscateBtn" type="button" class="btn btn-primary">⚡ Obfuscate Script</button>
@@ -4548,29 +4544,30 @@ const renderDashboardHtml = () => {
           const url = URL.createObjectURL(blob);
           const a = document.createElement("a");
           a.href = url;
-          a.download = "arx_obfuscated.lua";
+          a.download = "sado_protect_obfuscated.lua";
           document.body.appendChild(a);
           a.click();
           a.remove();
           URL.revokeObjectURL(url);
-          showToast("Downloaded arx_obfuscated.lua");
+          showToast("Downloaded sado_protect_obfuscated.lua");
         };
       }
 
       const createLicenseKeyBtn = document.getElementById("createLicenseKeyBtn");
-      if (createLicenseKeyBtn) {
-        createLicenseKeyBtn.onclick = async () => {
-          try {
-            const code = document.getElementById("keyCustomCodeInput").value.trim();
-            const scriptId = document.getElementById("keyScriptSelect").value;
-            await apiRequest("/api/keys", "POST", { code, scriptId });
-            document.getElementById("keyCustomCodeInput").value = "";
-            showToast("License key generated");
-            await refreshDashboardSnapshot();
-          } catch (err) {
-            showToast(err.message);
-          }
-        };
+      const defaultDesignFallback = {
+        title: "SADO PROTECT • License & Script Panel",
+        description:
+          "Use the buttons below to redeem your license key, reset your HWID, or retrieve your protected script.",
+        color: 3899382,
+        footerText: "SADO PROTECT • Premium Security System",
+        imageUrl: "",
+        buttons: [
+          { id: "btn_redeem_key", label: "Redeem Key", style: 1, emoji: "🔑" },
+          { id: "btn_get_script", label: "Get Script", style: 3, emoji: "📜" },
+          { id: "btn_reset_hwid", label: "Reset HWID", style: 4, emoji: "⚙️" },
+          { id: "btn_stats", label: "My Stats", style: 2, emoji: "📊" }
+        ]
+      };
       }
 
       const savePanelDesignBtn = document.getElementById("savePanelDesignBtn");
@@ -4722,7 +4719,7 @@ const createHttpServer = () => {
             "Content-Type": "text/plain; charset=utf-8",
             "Cache-Control": "no-store, no-cache, must-revalidate, private"
           });
-          res.end("-- Protected by ARX AUTH");
+          res.end("-- Protected by SADO PROTECT");
           return;
         }
 
@@ -4732,7 +4729,7 @@ const createHttpServer = () => {
             "Content-Type": "text/plain; charset=utf-8",
             "Cache-Control": "no-store"
           });
-          res.end(`warn("[ARX AUTH] ${safeReason}")`);
+          res.end(`warn("[SADO PROTECT] ${safeReason}")`);
         };
 
         const sendLuaKick = (kickReason) => {
@@ -4743,7 +4740,7 @@ const createHttpServer = () => {
             "(function()",
             "  local Players = game:GetService('Players')",
             "  local lp = Players.LocalPlayer",
-            `  local msg = "[ARX AUTH] ${safeKick}"`,
+            `  local msg = "[SADO PROTECT] ${safeKick}"`,
             "  local function _doKick(p)",
             "    if p then pcall(function() p:Kick(msg) end) end",
             "  end",
@@ -4969,7 +4966,7 @@ const createHttpServer = () => {
           bodyText =
             typeof targetScript.code === "string" && targetScript.code.trim()
               ? targetScript.code.trim()
-              : `print("${sanitizeText(targetScript.name, "ARX Script").replace(/"/g, '\\"')} Loaded")`;
+              : `print("${sanitizeText(targetScript.name, "SADO Script").replace(/"/g, '\\"')} Loaded")`;
         }
 
         const protectedPayload = buildProtectedVmLuaPayload(
