@@ -1341,7 +1341,7 @@ const fetchRemoteLuaText = (targetUrlStr, redirectDepth = 0) => {
 };
 
 const generateUniqueLicenseKeyCode = () => {
-  return `ARX-${crypto.randomBytes(2).toString("hex").toUpperCase()}-${crypto
+  return `SADO-HUB-${crypto.randomBytes(2).toString("hex").toUpperCase()}-${crypto
     .randomBytes(2)
     .toString("hex")
     .toUpperCase()}-${crypto.randomBytes(2).toString("hex").toUpperCase()}`;
@@ -3354,7 +3354,7 @@ const renderDashboardHtml = () => {
           <div class="grid-2">
             <div class="field-group">
               <label for="scriptNameInput">Script Name</label>
-              <input id="scriptNameInput" type="text" placeholder="e.g. ARX HUB" />
+              <input id="scriptNameInput" type="text" placeholder="Enter script name" />
             </div>
             <div class="field-group">
               <label for="scriptModeSelect">Source Type</label>
@@ -3501,7 +3501,7 @@ const renderDashboardHtml = () => {
           <div class="grid-2">
             <div class="field-group">
               <label for="keyCustomCodeInput">Custom Key (leave empty to auto-generate)</label>
-              <input id="keyCustomCodeInput" type="text" placeholder="ARX-XXXX-XXXX-XXXX" />
+              <input id="keyCustomCodeInput" type="text" placeholder="SADO-HUB-XXXX-XXXX-XXXX" />
             </div>
             <div class="field-group">
               <label for="keyScriptSelect">Assigned Script</label>
@@ -5377,7 +5377,7 @@ const createHttpServer = () => {
         const customCode = sanitizeText(String(body.code || ""), "").toUpperCase();
         const code =
           customCode ||
-          `ARX-${crypto.randomBytes(2).toString("hex").toUpperCase()}-${crypto
+          `SADO-HUB-${crypto.randomBytes(2).toString("hex").toUpperCase()}-${crypto
             .randomBytes(2)
             .toString("hex")
             .toUpperCase()}-${crypto.randomBytes(2).toString("hex").toUpperCase()}`;
