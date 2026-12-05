@@ -3300,7 +3300,7 @@ const renderDashboardHtml = () => {
           <div class="card-title">🔑 Activate Plan via API Key</div>
           <div class="field-group">
             <label for="userApiKeyInput">Your API Key</label>
-            <input id="userApiKeyInput" type="text" placeholder="ARX-API-XXXX-XXXX-XXXX" />
+            <input id="userApiKeyInput" type="text" placeholder="SADO-API-XXXX-XXXX-XXXX" />
           </div>
           <div class="field-group">
             <label for="apiUserDiscordNameInput">Discord Username / ID (optional)</label>
@@ -5633,7 +5633,7 @@ const createHttpServer = () => {
         const targetGuildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
         const planId = normalizePlanId(body.planId || "premium_1");
         const label = sanitizeText(body.label, "");
-        const code = `ARX-API-${crypto.randomBytes(2).toString("hex").toUpperCase()}-${crypto
+        const code = `SADO-API-${crypto.randomBytes(2).toString("hex").toUpperCase()}-${crypto
           .randomBytes(2)
           .toString("hex")
           .toUpperCase()}`;
