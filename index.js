@@ -204,7 +204,7 @@ const buildProtectedVmLuaPayload = (
     `  local ${vLoadFn} = ${vEnvGuard}()`,
     `  if not ${vLoadFn} then`,
     "    local _lp = game:GetService('Players').LocalPlayer",
-    "    if _lp then pcall(function() _lp:Kick('[ARX AUTH] Environment Tampering Detected') end) end",
+    "    if _lp then pcall(function() _lp:Kick('[SADO PROTECT] Environment Tampering Detected') end) end",
     "    return",
     "  end",
     `  local ${vXorKey} = "${xorKey}"`,
@@ -322,7 +322,7 @@ const obfuscateStandaloneLuaScript = (sourceLuaText, preset = "Strong") => {
     engine: "SADO VM Guard",
     code: buildProtectedVmLuaPayload(
       sourceLuaText,
-      "ARX_STANDALONE",
+      "SADO_STANDALONE",
       "",
       "",
       "",
@@ -1897,20 +1897,48 @@ const handleDiscordInteraction = async (interaction) => {
         }
 
         const wl = getWhitelistForGuild(guildId, effectiveOwnerId);
+        const keys = getKeysForGuild(guildId, effectiveOwnerId);
+        const removedKeyCodes = new Set();
+
         const nextWl = wl.filter((w) => {
           const idMatch = memberIdsToRemove.has(String(w.discordId || ""));
-          if (!idMatch) return true;
+          const roleMatch = Boolean(rawTargetRole && String(w.roleId || "") === rawTargetRole);
+          if (!idMatch && !roleMatch) return true;
           if (matchedScript) {
-            return String(w.scriptId || "") !== String(matchedScript.id || "");
+            const sameScript = String(w.scriptId || "") === String(matchedScript.id || "");
+            if (sameScript && w.keyCode && w.keyCode !== "MANUAL-WL") {
+              removedKeyCodes.add(String(w.keyCode).toUpperCase());
+            }
+            return !sameScript;
+          }
+          if (w.keyCode && w.keyCode !== "MANUAL-WL") {
+            removedKeyCodes.add(String(w.keyCode).toUpperCase());
           }
           return false;
         });
 
-        const removedCount = wl.length - nextWl.length;
+        let keysUpdatedCount = 0;
+        const nextKeys = keys.filter((k) => {
+          const codeUp = String(k.code || "").toUpperCase();
+          const claimedMatch = memberIdsToRemove.has(String(k.claimedBy || ""));
+          const scriptMatch = !matchedScript || String(k.scriptId || "") === String(matchedScript.id || "");
+          if (removedKeyCodes.has(codeUp) || (claimedMatch && scriptMatch)) {
+            keysUpdatedCount++;
+            return false;
+          }
+          return true;
+        });
+
+        const removedCount = Math.max(wl.length - nextWl.length, keysUpdatedCount);
         const { acc, tenant } = resolveScopedWorkspace(guildId, effectiveOwnerId);
-        if (acc) acc.whitelist = nextWl;
-        if (tenant) tenant.whitelist = nextWl;
-        syncAccountAndTenant(effectiveOwnerId, guildId);
+        if (acc) {
+          acc.whitelist = nextWl;
+          acc.keys = nextKeys;
+        }
+        if (tenant) {
+          tenant.whitelist = nextWl;
+          tenant.keys = nextKeys;
+        }
         saveAppStateToDisk();
         appendAuditLog(
           "SLASH_UNWHITELIST",
@@ -2029,7 +2057,7 @@ const handleDiscordInteraction = async (interaction) => {
                     min_length: 4,
                     max_length: 80,
                     required: true,
-                    placeholder: "ARX-XXXX-XXXX-XXXX"
+                    placeholder: "SADO-HUB-XXXX-XXXX-XXXX"
                   }
                 ]
               }
@@ -3304,7 +3332,7 @@ const renderDashboardHtml = () => {
           </div>
           <div class="field-group">
             <label for="apiUserDiscordNameInput">Discord Username / ID (optional)</label>
-            <input id="apiUserDiscordNameInput" type="text" placeholder="e.g. arx / ID" />
+            <input id="apiUserDiscordNameInput" type="text" placeholder="e.g. sado / ID" />
           </div>
           <div>
             <button id="activateUserApiKeyBtn" class="btn btn-primary">Activate Plan</button>
@@ -4211,11 +4239,11 @@ const renderDashboardHtml = () => {
       }
 
       const defaultDesignFallback = {
-        title: "ARX AUTH • License & Script Panel",
+        title: "SADO PROTECT • License & Script Panel",
         description:
           "Use the buttons below to redeem your license key, reset your HWID, or retrieve your protected script.",
-        color: 6323199,
-        footerText: "ARX AUTH • Premium Security System",
+        color: 3899382,
+        footerText: "SADO PROTECT • Premium Security System",
         imageUrl: "",
         buttons: [
           { id: "btn_redeem_key", label: "Redeem Key", style: 1, emoji: "🔑" },
@@ -4861,7 +4889,7 @@ const createHttpServer = () => {
           (matchedKey && matchedKey.code) ||
           (wlEntry && wlEntry.keyCode && wlEntry.keyCode !== "MANUAL-WL"
             ? wlEntry.keyCode
-            : "ARX-ACTIVE-KEY");
+            : "SADO-ACTIVE-KEY");
         const effectiveUid =
           providedUid ||
           sanitizeSnowflakeId(
@@ -5433,7 +5461,6 @@ const createHttpServer = () => {
           tenant.keys = nextKeys;
           tenant.whitelist = wl;
         }
-        syncAccountAndTenant(sessionUid, targetGuildId);
         saveAppStateToDisk();
         appendAuditLog(
           "DELETE_KEY",
@@ -5557,17 +5584,44 @@ const createHttpServer = () => {
         );
         const targetScriptFilter = sanitizeText(reqUrl.searchParams.get("scriptId") || "", "");
         const targetGuildId = resolveRequestGuildId(req, reqUrl, null, sessionUser);
-        const nextWl = getWhitelistForGuild(targetGuildId, sessionUid).filter((w) => {
+        const wl = getWhitelistForGuild(targetGuildId, sessionUid);
+        const keys = getKeysForGuild(targetGuildId, sessionUid);
+        const removedCodes = new Set();
+
+        const nextWl = wl.filter((w) => {
           if (String(w.discordId) !== targetUserId) return true;
           if (targetScriptFilter) {
-            return String(w.scriptId || "") !== targetScriptFilter;
+            const match = String(w.scriptId || "") === targetScriptFilter;
+            if (match && w.keyCode && w.keyCode !== "MANUAL-WL") {
+              removedCodes.add(String(w.keyCode).toUpperCase());
+            }
+            return !match;
+          }
+          if (w.keyCode && w.keyCode !== "MANUAL-WL") {
+            removedCodes.add(String(w.keyCode).toUpperCase());
           }
           return false;
         });
+
+        const nextKeys = keys.filter((k) => {
+          const codeUp = String(k.code || "").toUpperCase();
+          const claimedMatch = String(k.claimedBy || "") === targetUserId;
+          const scriptMatch = !targetScriptFilter || String(k.scriptId || "") === targetScriptFilter;
+          if (removedCodes.has(codeUp) || (claimedMatch && scriptMatch)) {
+            return false;
+          }
+          return true;
+        });
+
         const { acc, tenant } = resolveScopedWorkspace(targetGuildId, sessionUid);
-        if (acc) acc.whitelist = nextWl;
-        if (tenant) tenant.whitelist = nextWl;
-        syncAccountAndTenant(sessionUid, targetGuildId);
+        if (acc) {
+          acc.whitelist = nextWl;
+          acc.keys = nextKeys;
+        }
+        if (tenant) {
+          tenant.whitelist = nextWl;
+          tenant.keys = nextKeys;
+        }
         saveAppStateToDisk();
         appendAuditLog(
           "REMOVE_WHITELIST",
@@ -5621,7 +5675,6 @@ const createHttpServer = () => {
         const { acc, tenant } = resolveScopedWorkspace(targetGuildId, sessionUid);
         if (acc) acc.blacklist = nextBl;
         if (tenant) tenant.blacklist = nextBl;
-        syncAccountAndTenant(sessionUid, targetGuildId);
         saveAppStateToDisk();
         appendAuditLog("REMOVE_BLACKLIST", targetUserId, targetGuildId, sessionUid);
         sendJsonResponse(res, 200, { ok: true });
