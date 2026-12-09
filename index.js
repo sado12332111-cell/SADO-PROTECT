@@ -733,8 +733,35 @@ const getUserAccessSummary = (
   targetScriptId = ""
 ) => {
   const uid = sanitizeSnowflakeId(userId || "");
-  const wl = getWhitelistForGuild(guildId, ownerDiscordId);
-  const keys = getKeysForGuild(guildId, ownerDiscordId);
+  let wl = getWhitelistForGuild(guildId, ownerDiscordId);
+  let keys = getKeysForGuild(guildId, ownerDiscordId);
+
+  if (wl.length === 0 && keys.length === 0) {
+    const cleanOwner = sanitizeSnowflakeId(ownerDiscordId || "");
+    if (cleanOwner && APP_STATE.accounts && APP_STATE.accounts[cleanOwner]) {
+      wl = Array.isArray(APP_STATE.accounts[cleanOwner].whitelist)
+        ? APP_STATE.accounts[cleanOwner].whitelist
+        : [];
+      keys = Array.isArray(APP_STATE.accounts[cleanOwner].keys)
+        ? APP_STATE.accounts[cleanOwner].keys
+        : [];
+    }
+    if (wl.length === 0 && keys.length === 0 && APP_STATE.tenants) {
+      for (const tRec of Object.values(APP_STATE.tenants)) {
+        if (!tRec || typeof tRec !== "object") continue;
+        if (cleanOwner && tRec.ownerDiscordId && String(tRec.ownerDiscordId) !== cleanOwner) {
+          continue;
+        }
+        if (Array.isArray(tRec.whitelist) && tRec.whitelist.length > 0) {
+          wl = wl.concat(tRec.whitelist);
+        }
+        if (Array.isArray(tRec.keys) && tRec.keys.length > 0) {
+          keys = keys.concat(tRec.keys);
+        }
+      }
+    }
+  }
+
   const cleanTargetScript = sanitizeText(targetScriptId, "");
 
   const userWlList = wl.filter((w) => String(w.discordId) === uid);
