@@ -2096,13 +2096,29 @@ const handleDiscordInteraction = async (interaction) => {
           boundScriptId
         );
 
-        if (!accessInfo.hasAccess) {
+        const activeWlEntry = accessInfo.userWl || null;
+        const activeKeyEntry =
+          accessInfo.userKeyObj ||
+          (activeWlEntry && activeWlEntry.keyCode
+            ? getKeysForGuild(guildId, effectiveOwnerId).find(
+                (k) =>
+                  !k.revoked &&
+                  String(k.code || "").toUpperCase() ===
+                    String(activeWlEntry.keyCode || "").toUpperCase()
+              ) || null
+            : null);
+
+        const isExplicitlyWhitelisted = Boolean(
+          activeWlEntry || (activeKeyEntry && String(activeKeyEntry.claimedBy || "") === actorId)
+        );
+
+        if (!accessInfo.hasAccess || !isExplicitlyWhitelisted) {
           const boundScriptObj = boundScriptId
             ? scopedScripts.find((s) => s.id === boundScriptId)
             : null;
           const missingMsg = boundScriptObj
             ? `❌ You do not have Whitelist or an active Key for **${boundScriptObj.name}**!\n• Redeem a valid key for this script or ask an admin to whitelist you for it.`
-            : "❌ Please redeem an active key first! Click **Redeem Key**, enter your license key, then click **Get Script**.";
+            : "❌ You are not whitelisted or do not have an active key! Ask an admin to `/whitelist` you or click **Redeem Key** first.";
           await respondToDiscordInteraction(interactionId, interactionToken, {
             type: 4,
             data: {
@@ -2115,8 +2131,8 @@ const handleDiscordInteraction = async (interaction) => {
 
         const chosenScriptId =
           boundScriptId ||
-          (accessInfo.userWl && accessInfo.userWl.scriptId) ||
-          (accessInfo.userKeyObj && accessInfo.userKeyObj.scriptId) ||
+          (activeWlEntry && activeWlEntry.scriptId) ||
+          (activeKeyEntry && activeKeyEntry.scriptId) ||
           "";
 
         const built = getScriptContentForUser(
