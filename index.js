@@ -733,11 +733,11 @@ const getUserAccessSummary = (
   targetScriptId = ""
 ) => {
   const uid = sanitizeSnowflakeId(userId || "");
-  let wl = getWhitelistForGuild(guildId, ownerDiscordId);
-  let keys = getKeysForGuild(guildId, ownerDiscordId);
+  const cleanOwner = sanitizeSnowflakeId(ownerDiscordId || "");
+  let wl = getWhitelistForGuild(guildId, cleanOwner);
+  let keys = getKeysForGuild(guildId, cleanOwner);
 
   if (wl.length === 0 && keys.length === 0) {
-    const cleanOwner = sanitizeSnowflakeId(ownerDiscordId || "");
     if (cleanOwner && APP_STATE.accounts && APP_STATE.accounts[cleanOwner]) {
       wl = Array.isArray(APP_STATE.accounts[cleanOwner].whitelist)
         ? APP_STATE.accounts[cleanOwner].whitelist
@@ -772,15 +772,17 @@ const getUserAccessSummary = (
 
   if (cleanTargetScript) {
     userWl =
-      userWlList.find((w) => doesRecordMatchTargetScript(w.scriptId, cleanTargetScript)) || null;
+      userWlList.find((w) => doesRecordMatchTargetScript(w.scriptId, cleanTargetScript)) ||
+      userWlList[0] ||
+      null;
     userKeyObj =
       userKeyList.find((k) => doesRecordMatchTargetScript(k.scriptId, cleanTargetScript)) ||
+      userKeyList[0] ||
       (userWl && userWl.keyCode && userWl.keyCode !== "MANUAL-WL"
         ? keys.find(
             (k) =>
               !k.revoked &&
-              String(k.code || "").toUpperCase() === String(userWl.keyCode || "").toUpperCase() &&
-              doesRecordMatchTargetScript(k.scriptId, cleanTargetScript)
+              String(k.code || "").toUpperCase() === String(userWl.keyCode || "").toUpperCase()
           )
         : null);
   } else {
@@ -2116,12 +2118,28 @@ const handleDiscordInteraction = async (interaction) => {
 
       if (baseId === "btn_get_script") {
         const scopedScripts = getScriptsForGuild(guildId, effectiveOwnerId);
-        const accessInfo = getUserAccessSummary(
+        let accessInfo = getUserAccessSummary(
           guildId,
           actorId,
           effectiveOwnerId,
           boundScriptId
         );
+
+        if (!accessInfo.hasAccess && APP_STATE.accounts && typeof APP_STATE.accounts === "object") {
+          for (const [accUid, accRec] of Object.entries(APP_STATE.accounts)) {
+            if (!accRec) continue;
+            const tryInfo = getUserAccessSummary(
+              accRec.guildId || guildId,
+              actorId,
+              accUid,
+              boundScriptId
+            );
+            if (tryInfo.hasAccess) {
+              accessInfo = tryInfo;
+              break;
+            }
+          }
+        }
 
         const activeWlEntry = accessInfo.userWl || null;
         const activeKeyEntry =
@@ -4007,10 +4025,14 @@ const renderDashboardHtml = () => {
       const wl = snap.whitelist || [];
       const bl = snap.blacklist || [];
 
-      document.getElementById("statScriptsCount").textContent = String(scripts.length);
-      document.getElementById("statKeysCount").textContent = String(keys.length);
-      document.getElementById("statWlCount").textContent = String(wl.length);
-      document.getElementById("statBlCount").textContent = String(bl.length);
+      const scriptsEl = document.getElementById("statScriptsCount");
+      const keysEl = document.getElementById("statKeysCount");
+      const wlEl = document.getElementById("statWlCount");
+      const blEl = document.getElementById("statBlCount");
+      if (scriptsEl) scriptsEl.textContent = String(scripts.length);
+      if (keysEl) keysEl.textContent = String(keys.length);
+      if (wlEl) wlEl.textContent = String(wl.length);
+      if (blEl) blEl.textContent = String(bl.length);
 
       const scriptOptionsHtml =
         scripts.length > 0
@@ -5673,6 +5695,16 @@ const createHttpServer = () => {
         };
         if (idx >= 0) wl[idx] = entry;
         else wl.push(entry);
+
+        const { acc, tenant } = resolveScopedWorkspace(targetGuildId, sessionUid);
+        if (acc) {
+          acc.whitelist = wl;
+          acc.keys = keys;
+        }
+        if (tenant) {
+          tenant.whitelist = wl;
+          tenant.keys = keys;
+        }
 
         syncAccountAndTenant(sessionUid, targetGuildId);
         saveAppStateToDisk();
