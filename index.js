@@ -1105,10 +1105,30 @@ const getAllKnownScriptsAcrossState = (guildId = "", ownerDiscordId = "") => {
 };
 
 const getKeysForGuild = (guildId = "", ownerDiscordId = "") => {
-  const { acc, tenant } = resolveScopedWorkspace(guildId, ownerDiscordId);
-  if (acc) return acc.keys;
-  if (tenant && Array.isArray(tenant.keys)) return tenant.keys;
-  return [];
+  const cleanUid = sanitizeSnowflakeId(ownerDiscordId || "");
+  if (!cleanUid) return [];
+
+  const { acc, tenant } = resolveScopedWorkspace(guildId, cleanUid);
+  const collected = [];
+  const seenKeys = new Set();
+
+  const addKeysFrom = (list) => {
+    if (!Array.isArray(list)) return;
+    for (const item of list) {
+      if (!item || typeof item !== "object") continue;
+      const uniqueKey = sanitizeText(item.id || item.code, "");
+      if (!uniqueKey || seenKeys.has(uniqueKey)) continue;
+      seenKeys.add(uniqueKey);
+      collected.push(item);
+    }
+  };
+
+  if (acc) addKeysFrom(acc.keys);
+  if (tenant && (!tenant.ownerDiscordId || tenant.ownerDiscordId === cleanUid)) {
+    addKeysFrom(tenant.keys);
+  }
+
+  return collected;
 };
 
 const getWhitelistForGuild = (guildId = "", ownerDiscordId = "") => {
@@ -3537,7 +3557,7 @@ const renderDashboardHtml = () => {
             </div>
           </div>
           <div>
-            <button id="createLicenseKeyBtn" class="btn btn-success">Generate Key</button>
+            <button id="createLicenseKeyBtn" type="button" class="btn btn-success">Generate Key</button>
           </div>
         </div>
 
@@ -3962,8 +3982,23 @@ const renderDashboardHtml = () => {
               )
               .join("")
           : "<option value=''>Create a script first</option>";
-      document.getElementById("keyScriptSelect").innerHTML = scriptOptionsHtml;
-      document.getElementById("wlScriptSelect").innerHTML = scriptOptionsHtml;
+      const keyScriptSelectEl = document.getElementById("keyScriptSelect");
+      const prevKeyScriptVal = keyScriptSelectEl ? keyScriptSelectEl.value : "";
+      if (keyScriptSelectEl) {
+        keyScriptSelectEl.innerHTML = scriptOptionsHtml;
+        if (prevKeyScriptVal && scripts.some((s) => s.id === prevKeyScriptVal)) {
+          keyScriptSelectEl.value = prevKeyScriptVal;
+        }
+      }
+
+      const wlScriptSelectEl = document.getElementById("wlScriptSelect");
+      const prevWlScriptVal = wlScriptSelectEl ? wlScriptSelectEl.value : "";
+      if (wlScriptSelectEl) {
+        wlScriptSelectEl.innerHTML = scriptOptionsHtml;
+        if (prevWlScriptVal && scripts.some((s) => s.id === prevWlScriptVal)) {
+          wlScriptSelectEl.value = prevWlScriptVal;
+        }
+      }
 
       const panelScriptSelectEl = document.getElementById("panelScriptSelect");
       if (panelScriptSelectEl) {
@@ -4586,15 +4621,21 @@ const renderDashboardHtml = () => {
       const createLicenseKeyBtn = document.getElementById("createLicenseKeyBtn");
       if (createLicenseKeyBtn) {
         createLicenseKeyBtn.onclick = async () => {
+          const codeInput = document.getElementById("keyCustomCodeInput");
+          const scriptSelect = document.getElementById("keyScriptSelect");
+          const code = codeInput ? codeInput.value.trim() : "";
+          const scriptId = scriptSelect ? scriptSelect.value : "";
+
+          createLicenseKeyBtn.disabled = true;
           try {
-            const code = document.getElementById("keyCustomCodeInput").value.trim();
-            const scriptId = document.getElementById("keyScriptSelect").value;
-            await apiRequest("/api/keys", "POST", { code, scriptId });
-            document.getElementById("keyCustomCodeInput").value = "";
-            showToast("License key generated");
+            const res = await apiRequest("/api/keys", "POST", { code, scriptId });
+            if (codeInput) codeInput.value = "";
+            showToast("License key generated: " + (res && res.key && res.key.code ? res.key.code : ""));
             await refreshDashboardSnapshot();
           } catch (err) {
             showToast(err.message);
+          } finally {
+            createLicenseKeyBtn.disabled = false;
           }
         };
       }
@@ -5393,22 +5434,35 @@ const createHttpServer = () => {
         }
         const body = await readJsonBody(req);
         const targetGuildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
-        const keys = getKeysForGuild(targetGuildId, sessionUid);
         const scripts = getScriptsForGuild(targetGuildId, sessionUid);
-        const chosenScriptId =
-          sanitizeText(body.scriptId, "") || (scripts[0] ? sanitizeText(scripts[0].id, "") : "");
-        if (!chosenScriptId) {
+        const requestedScriptId = sanitizeText(body.scriptId, "");
+        const matchedScript =
+          (requestedScriptId &&
+            scripts.find(
+              (s) =>
+                s.id === requestedScriptId ||
+                sanitizeText(s.name, "").toLowerCase() === requestedScriptId.toLowerCase()
+            )) ||
+          scripts[0] ||
+          null;
+
+        if (!matchedScript) {
           sendJsonResponse(res, 400, { error: "Please create or select a script first." });
           return;
         }
+        const chosenScriptId = sanitizeText(matchedScript.id, "");
 
+        const existingKeys = getKeysForGuild(targetGuildId, sessionUid);
         const customCode = sanitizeText(String(body.code || ""), "").toUpperCase();
-        const code =
-          customCode ||
-          `SADO-HUB-${crypto.randomBytes(2).toString("hex").toUpperCase()}-${crypto
-            .randomBytes(2)
-            .toString("hex")
-            .toUpperCase()}-${crypto.randomBytes(2).toString("hex").toUpperCase()}`;
+        if (
+          customCode &&
+          existingKeys.some((k) => String(k.code || "").toUpperCase() === customCode && !k.revoked)
+        ) {
+          sendJsonResponse(res, 400, { error: "This license key code already exists." });
+          return;
+        }
+
+        const code = customCode || generateUniqueLicenseKeyCode();
 
         const newKey = {
           id: `key_${crypto.randomBytes(5).toString("hex")}`,
@@ -5422,7 +5476,24 @@ const createHttpServer = () => {
           createdAt: new Date().toISOString()
         };
 
-        keys.push(newKey);
+        const { acc, tenant } = resolveScopedWorkspace(targetGuildId, sessionUid);
+        if (acc) {
+          acc.keys = Array.isArray(acc.keys) ? acc.keys : [];
+          if (!acc.keys.some((k) => k && k.id === newKey.id)) {
+            acc.keys.push(newKey);
+          }
+        }
+        if (tenant) {
+          tenant.keys = Array.isArray(tenant.keys) ? tenant.keys : [];
+          if (!tenant.keys.some((k) => k && k.id === newKey.id)) {
+            tenant.keys.push(newKey);
+          }
+        }
+        if (!acc && !tenant) {
+          APP_STATE.keys = Array.isArray(APP_STATE.keys) ? APP_STATE.keys : [];
+          APP_STATE.keys.push(newKey);
+        }
+
         syncAccountAndTenant(sessionUid, targetGuildId);
         saveAppStateToDisk();
         appendAuditLog("CREATE_KEY", `${code} (${chosenScriptId})`, targetGuildId, sessionUid);
