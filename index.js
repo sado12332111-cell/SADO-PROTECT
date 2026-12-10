@@ -772,17 +772,15 @@ const getUserAccessSummary = (
 
   if (cleanTargetScript) {
     userWl =
-      userWlList.find((w) => doesRecordMatchTargetScript(w.scriptId, cleanTargetScript)) ||
-      userWlList[0] ||
-      null;
+      userWlList.find((w) => doesRecordMatchTargetScript(w.scriptId, cleanTargetScript)) || null;
     userKeyObj =
       userKeyList.find((k) => doesRecordMatchTargetScript(k.scriptId, cleanTargetScript)) ||
-      userKeyList[0] ||
       (userWl && userWl.keyCode && userWl.keyCode !== "MANUAL-WL"
         ? keys.find(
             (k) =>
               !k.revoked &&
-              String(k.code || "").toUpperCase() === String(userWl.keyCode || "").toUpperCase()
+              String(k.code || "").toUpperCase() === String(userWl.keyCode || "").toUpperCase() &&
+              doesRecordMatchTargetScript(k.scriptId, cleanTargetScript)
           )
         : null);
   } else {
@@ -2260,7 +2258,8 @@ const handleDiscordInteraction = async (interaction) => {
                 (k) =>
                   !k.revoked &&
                   String(k.code || "").toUpperCase() ===
-                    String(activeWlEntry.keyCode || "").toUpperCase()
+                    String(activeWlEntry.keyCode || "").toUpperCase() &&
+                  doesRecordMatchTargetScript(k.scriptId, boundScriptId)
               ) || null
             : null);
 
