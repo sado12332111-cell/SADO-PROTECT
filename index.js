@@ -1161,10 +1161,29 @@ const getKeysForGuild = (guildId = "", ownerDiscordId = "") => {
 };
 
 const getWhitelistForGuild = (guildId = "", ownerDiscordId = "") => {
-  const { acc, tenant } = resolveScopedWorkspace(guildId, ownerDiscordId);
-  if (acc) return acc.whitelist;
-  if (tenant && Array.isArray(tenant.whitelist)) return tenant.whitelist;
-  return [];
+  const cleanUid = sanitizeSnowflakeId(ownerDiscordId || "");
+  if (!cleanUid) return [];
+
+  const { acc, tenant } = resolveScopedWorkspace(guildId, cleanUid);
+  const collected = [];
+  const seen = new Set();
+
+  const addWlFrom = (list) => {
+    if (!Array.isArray(list)) return;
+    for (const item of list) {
+      if (!item || typeof item !== "object" || !item.discordId) continue;
+      const k = `${item.discordId}::${item.scriptId || "default"}`;
+      if (seen.has(k)) continue;
+      seen.add(k);
+      collected.push(item);
+    }
+  };
+
+  if (acc) addWlFrom(acc.whitelist);
+  if (tenant && (!tenant.ownerDiscordId || tenant.ownerDiscordId === cleanUid)) {
+    addWlFrom(tenant.whitelist);
+  }
+  return collected;
 };
 
 const getBlacklistForGuild = (guildId = "", ownerDiscordId = "") => {
@@ -1646,10 +1665,41 @@ const handleDiscordInteraction = async (interaction) => {
           return;
         }
 
-        const keys = getKeysForGuild(guildId, effectiveOwnerId);
-        const foundKey = keys.find(
+        let targetOwnerForKey = effectiveOwnerId;
+        let targetGuildForKey = guildId;
+        let foundKey = getKeysForGuild(guildId, effectiveOwnerId).find(
           (k) => String(k.code || "").toUpperCase() === inputKey && !k.revoked
         );
+
+        if (!foundKey && APP_STATE.accounts && typeof APP_STATE.accounts === "object") {
+          for (const [accUid, accRec] of Object.entries(APP_STATE.accounts)) {
+            const match = (Array.isArray(accRec && accRec.keys) ? accRec.keys : []).find(
+              (k) => String(k.code || "").toUpperCase() === inputKey && !k.revoked
+            );
+            if (match) {
+              foundKey = match;
+              targetOwnerForKey = accUid;
+              targetGuildForKey = sanitizeSnowflakeId((accRec && accRec.guildId) || guildId);
+              break;
+            }
+          }
+        }
+
+        if (!foundKey && APP_STATE.tenants && typeof APP_STATE.tenants === "object") {
+          for (const [tGid, tRec] of Object.entries(APP_STATE.tenants)) {
+            const match = (Array.isArray(tRec && tRec.keys) ? tRec.keys : []).find(
+              (k) => String(k.code || "").toUpperCase() === inputKey && !k.revoked
+            );
+            if (match) {
+              foundKey = match;
+              targetGuildForKey = sanitizeSnowflakeId(tGid);
+              targetOwnerForKey = sanitizeSnowflakeId(
+                (tRec && tRec.ownerDiscordId) || targetOwnerForKey
+              );
+              break;
+            }
+          }
+        }
 
         if (!foundKey) {
           await respondToDiscordInteraction(interactionId, interactionToken, {
@@ -1673,7 +1723,7 @@ const handleDiscordInteraction = async (interaction) => {
           return;
         }
 
-        const scopedScripts = getScriptsForGuild(guildId, effectiveOwnerId);
+        const scopedScripts = getAllKnownScriptsAcrossState(targetGuildForKey, targetOwnerForKey);
         const keyTargetScriptId =
           sanitizeText(foundKey.scriptId, "") ||
           (scopedScripts[0] ? sanitizeText(scopedScripts[0].id, "") : "");
@@ -1682,7 +1732,11 @@ const handleDiscordInteraction = async (interaction) => {
         foundKey.claimedByTag = actorTag;
         foundKey.claimedAt = new Date().toISOString();
 
-        const wl = getWhitelistForGuild(guildId, effectiveOwnerId);
+        const { acc: keyAcc, tenant: keyTenant } = resolveScopedWorkspace(
+          targetGuildForKey,
+          targetOwnerForKey
+        );
+        const wl = getWhitelistForGuild(targetGuildForKey, targetOwnerForKey);
         const existingWlIdx = wl.findIndex(
           (w) =>
             String(w.discordId) === actorId &&
@@ -1701,13 +1755,16 @@ const handleDiscordInteraction = async (interaction) => {
         if (existingWlIdx >= 0) wl[existingWlIdx] = wlRecord;
         else wl.push(wlRecord);
 
-        syncAccountAndTenant(effectiveOwnerId, guildId);
+        if (keyAcc) keyAcc.whitelist = wl;
+        if (keyTenant) keyTenant.whitelist = wl;
+
+        syncAccountAndTenant(targetOwnerForKey, targetGuildForKey);
         saveAppStateToDisk();
         appendAuditLog(
           "SLASH_KEY_REDEEM",
           `ID=${actorId} Key=${foundKey.code}`,
-          guildId,
-          effectiveOwnerId
+          targetGuildForKey,
+          targetOwnerForKey
         );
 
         const targetScriptObj = scopedScripts.find((s) => s.id === keyTargetScriptId) || null;
@@ -2117,7 +2174,8 @@ const handleDiscordInteraction = async (interaction) => {
       }
 
       if (baseId === "btn_get_script") {
-        const scopedScripts = getScriptsForGuild(guildId, effectiveOwnerId);
+        let resolvedOwnerForScript = effectiveOwnerId;
+        let resolvedGuildForScript = guildId;
         let accessInfo = getUserAccessSummary(
           guildId,
           actorId,
@@ -2136,16 +2194,37 @@ const handleDiscordInteraction = async (interaction) => {
             );
             if (tryInfo.hasAccess) {
               accessInfo = tryInfo;
+              resolvedOwnerForScript = accUid;
+              resolvedGuildForScript = sanitizeSnowflakeId(accRec.guildId || guildId);
               break;
             }
           }
         }
 
+        if (!accessInfo.hasAccess && APP_STATE.tenants && typeof APP_STATE.tenants === "object") {
+          for (const [tGid, tRec] of Object.entries(APP_STATE.tenants)) {
+            if (!tRec) continue;
+            const tOwner = sanitizeSnowflakeId(tRec.ownerDiscordId || effectiveOwnerId);
+            const tryInfo = getUserAccessSummary(tGid, actorId, tOwner, boundScriptId);
+            if (tryInfo.hasAccess) {
+              accessInfo = tryInfo;
+              resolvedOwnerForScript = tOwner;
+              resolvedGuildForScript = sanitizeSnowflakeId(tGid);
+              break;
+            }
+          }
+        }
+
+        const scopedScripts = getAllKnownScriptsAcrossState(
+          resolvedGuildForScript,
+          resolvedOwnerForScript
+        );
+
         const activeWlEntry = accessInfo.userWl || null;
         const activeKeyEntry =
           accessInfo.userKeyObj ||
           (activeWlEntry && activeWlEntry.keyCode
-            ? getKeysForGuild(guildId, effectiveOwnerId).find(
+            ? getKeysForGuild(resolvedGuildForScript, resolvedOwnerForScript).find(
                 (k) =>
                   !k.revoked &&
                   String(k.code || "").toUpperCase() ===
@@ -2181,12 +2260,12 @@ const handleDiscordInteraction = async (interaction) => {
           "";
 
         const built = getScriptContentForUser(
-          guildId,
+          resolvedGuildForScript,
           actorId,
           chosenScriptId,
           accessInfo.activeKeyCode,
           getPublicServiceBaseUrl(),
-          effectiveOwnerId
+          resolvedOwnerForScript
         );
 
         const copyCustomId = buildSafeCustomId("btn_copy_script", chosenScriptId);
@@ -2366,10 +2445,41 @@ const handleDiscordInteraction = async (interaction) => {
           }
         }
 
-        const keys = getKeysForGuild(guildId, effectiveOwnerId);
-        const foundKey = keys.find(
+        let targetOwnerForModal = effectiveOwnerId;
+        let targetGuildForModal = guildId;
+        let foundKey = getKeysForGuild(guildId, effectiveOwnerId).find(
           (k) => String(k.code || "").toUpperCase() === enteredKey && !k.revoked
         );
+
+        if (!foundKey && APP_STATE.accounts && typeof APP_STATE.accounts === "object") {
+          for (const [accUid, accRec] of Object.entries(APP_STATE.accounts)) {
+            const match = (Array.isArray(accRec && accRec.keys) ? accRec.keys : []).find(
+              (k) => String(k.code || "").toUpperCase() === enteredKey && !k.revoked
+            );
+            if (match) {
+              foundKey = match;
+              targetOwnerForModal = accUid;
+              targetGuildForModal = sanitizeSnowflakeId((accRec && accRec.guildId) || guildId);
+              break;
+            }
+          }
+        }
+
+        if (!foundKey && APP_STATE.tenants && typeof APP_STATE.tenants === "object") {
+          for (const [tGid, tRec] of Object.entries(APP_STATE.tenants)) {
+            const match = (Array.isArray(tRec && tRec.keys) ? tRec.keys : []).find(
+              (k) => String(k.code || "").toUpperCase() === enteredKey && !k.revoked
+            );
+            if (match) {
+              foundKey = match;
+              targetGuildForModal = sanitizeSnowflakeId(tGid);
+              targetOwnerForModal = sanitizeSnowflakeId(
+                (tRec && tRec.ownerDiscordId) || targetOwnerForModal
+              );
+              break;
+            }
+          }
+        }
 
         if (!foundKey) {
           await respondToDiscordInteraction(interactionId, interactionToken, {
@@ -2409,7 +2519,10 @@ const handleDiscordInteraction = async (interaction) => {
           return;
         }
 
-        const scopedScripts = getScriptsForGuild(guildId, effectiveOwnerId);
+        const scopedScripts = getAllKnownScriptsAcrossState(
+          targetGuildForModal,
+          targetOwnerForModal
+        );
         const resolvedTargetScriptId =
           sanitizeText(foundKey.scriptId, "") ||
           sanitizeText(boundScriptId, "") ||
@@ -2420,7 +2533,11 @@ const handleDiscordInteraction = async (interaction) => {
         foundKey.claimedByTag = actorTag;
         foundKey.claimedAt = new Date().toISOString();
 
-        const wl = getWhitelistForGuild(guildId, effectiveOwnerId);
+        const { acc: modalAcc, tenant: modalTenant } = resolveScopedWorkspace(
+          targetGuildForModal,
+          targetOwnerForModal
+        );
+        const wl = getWhitelistForGuild(targetGuildForModal, targetOwnerForModal);
         const idx = wl.findIndex(
           (w) =>
             String(w.discordId) === actorId &&
@@ -2439,13 +2556,16 @@ const handleDiscordInteraction = async (interaction) => {
         if (idx >= 0) wl[idx] = wlEntry;
         else wl.push(wlEntry);
 
-        syncAccountAndTenant(effectiveOwnerId, guildId);
+        if (modalAcc) modalAcc.whitelist = wl;
+        if (modalTenant) modalTenant.whitelist = wl;
+
+        syncAccountAndTenant(targetOwnerForModal, targetGuildForModal);
         saveAppStateToDisk();
         appendAuditLog(
           "MODAL_KEY_REDEEM",
           `ID=${actorId} Key=${foundKey.code}`,
-          guildId,
-          effectiveOwnerId
+          targetGuildForModal,
+          targetOwnerForModal
         );
 
         const targetScriptObj = scopedScripts.find((s) => s.id === resolvedTargetScriptId) || null;
@@ -5650,6 +5770,7 @@ const createHttpServer = () => {
           return;
         }
 
+        const { acc, tenant } = resolveScopedWorkspace(targetGuildId, sessionUid);
         const wl = getWhitelistForGuild(targetGuildId, sessionUid);
         const keys = getKeysForGuild(targetGuildId, sessionUid);
         const idx = wl.findIndex(
@@ -5696,7 +5817,6 @@ const createHttpServer = () => {
         if (idx >= 0) wl[idx] = entry;
         else wl.push(entry);
 
-        const { acc, tenant } = resolveScopedWorkspace(targetGuildId, sessionUid);
         if (acc) {
           acc.whitelist = wl;
           acc.keys = keys;
