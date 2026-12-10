@@ -1135,9 +1135,12 @@ const getAllKnownScriptsAcrossState = (guildId = "", ownerDiscordId = "") => {
 
 const getKeysForGuild = (guildId = "", ownerDiscordId = "") => {
   const cleanUid = sanitizeSnowflakeId(ownerDiscordId || "");
-  if (!cleanUid) return [];
+  const cleanGid = sanitizeSnowflakeId(guildId || "");
+  if (!cleanUid && !cleanGid) return [];
 
-  const { acc, tenant } = resolveScopedWorkspace(guildId, cleanUid);
+  const { acc, tenant } = cleanUid
+    ? resolveScopedWorkspace(cleanGid, cleanUid)
+    : { acc: null, tenant: getTenantRecordByGuildId(cleanGid, false, "") };
   const collected = [];
   const seenKeys = new Set();
 
@@ -1145,7 +1148,7 @@ const getKeysForGuild = (guildId = "", ownerDiscordId = "") => {
     if (!Array.isArray(list)) return;
     for (const item of list) {
       if (!item || typeof item !== "object") continue;
-      const uniqueKey = sanitizeText(item.id || item.code, "");
+      const uniqueKey = sanitizeText(item.code || item.id, "").toUpperCase();
       if (!uniqueKey || seenKeys.has(uniqueKey)) continue;
       seenKeys.add(uniqueKey);
       collected.push(item);
@@ -1153,7 +1156,7 @@ const getKeysForGuild = (guildId = "", ownerDiscordId = "") => {
   };
 
   if (acc) addKeysFrom(acc.keys);
-  if (tenant && (!tenant.ownerDiscordId || tenant.ownerDiscordId === cleanUid)) {
+  if (tenant && (!cleanUid || !tenant.ownerDiscordId || tenant.ownerDiscordId === cleanUid)) {
     addKeysFrom(tenant.keys);
   }
 
@@ -1162,9 +1165,12 @@ const getKeysForGuild = (guildId = "", ownerDiscordId = "") => {
 
 const getWhitelistForGuild = (guildId = "", ownerDiscordId = "") => {
   const cleanUid = sanitizeSnowflakeId(ownerDiscordId || "");
-  if (!cleanUid) return [];
+  const cleanGid = sanitizeSnowflakeId(guildId || "");
+  if (!cleanUid && !cleanGid) return [];
 
-  const { acc, tenant } = resolveScopedWorkspace(guildId, cleanUid);
+  const { acc, tenant } = cleanUid
+    ? resolveScopedWorkspace(cleanGid, cleanUid)
+    : { acc: null, tenant: getTenantRecordByGuildId(cleanGid, false, "") };
   const collected = [];
   const seen = new Set();
 
@@ -1180,7 +1186,7 @@ const getWhitelistForGuild = (guildId = "", ownerDiscordId = "") => {
   };
 
   if (acc) addWlFrom(acc.whitelist);
-  if (tenant && (!tenant.ownerDiscordId || tenant.ownerDiscordId === cleanUid)) {
+  if (tenant && (!cleanUid || !tenant.ownerDiscordId || tenant.ownerDiscordId === cleanUid)) {
     addWlFrom(tenant.whitelist);
   }
   return collected;
@@ -1795,14 +1801,30 @@ const handleDiscordInteraction = async (interaction) => {
         }
 
         const chosenScriptRaw = sanitizeText(String(getOpt("script") || ""), "");
-        const scopedScripts = getScriptsForGuild(guildId, effectiveOwnerId);
-        const matchedScript = chosenScriptRaw
+        let targetOwnerForWl = effectiveOwnerId;
+        let scopedScripts = getScriptsForGuild(guildId, targetOwnerForWl);
+        let matchedScript = chosenScriptRaw
           ? scopedScripts.find(
               (s) =>
                 String(s.id || "") === chosenScriptRaw ||
                 sanitizeText(s.name, "").toLowerCase() === chosenScriptRaw.toLowerCase()
             ) || null
           : null;
+
+        if (!matchedScript && chosenScriptRaw && APP_STATE.accounts) {
+          for (const [accUid, accRec] of Object.entries(APP_STATE.accounts)) {
+            const found = (Array.isArray(accRec && accRec.scripts) ? accRec.scripts : []).find(
+              (s) =>
+                String(s.id || "") === chosenScriptRaw ||
+                sanitizeText(s.name, "").toLowerCase() === chosenScriptRaw.toLowerCase()
+            );
+            if (found) {
+              matchedScript = found;
+              targetOwnerForWl = accUid;
+              break;
+            }
+          }
+        }
 
         if (!matchedScript) {
           await respondToDiscordInteraction(interactionId, interactionToken, {
@@ -1859,8 +1881,9 @@ const handleDiscordInteraction = async (interaction) => {
           return;
         }
 
-        const wl = getWhitelistForGuild(guildId, effectiveOwnerId);
-        const keys = getKeysForGuild(guildId, effectiveOwnerId);
+        const { acc: wlAcc, tenant: wlTenant } = resolveScopedWorkspace(guildId, targetOwnerForWl);
+        const wl = getWhitelistForGuild(guildId, targetOwnerForWl);
+        const keys = getKeysForGuild(guildId, targetOwnerForWl);
         const addedEntries = [];
 
         for (const uid of memberIdsToAdd) {
@@ -1890,7 +1913,7 @@ const handleDiscordInteraction = async (interaction) => {
               claimedAt: new Date().toISOString(),
               resetCount: 0,
               revoked: false,
-              ownerDiscordId: effectiveOwnerId,
+              ownerDiscordId: targetOwnerForWl,
               createdAt: new Date().toISOString()
             });
           }
@@ -1912,13 +1935,22 @@ const handleDiscordInteraction = async (interaction) => {
           addedEntries.push({ uid, keyCode: generatedKey });
         }
 
-        syncAccountAndTenant(effectiveOwnerId, guildId);
+        if (wlAcc) {
+          wlAcc.whitelist = wl;
+          wlAcc.keys = keys;
+        }
+        if (wlTenant) {
+          wlTenant.whitelist = wl;
+          wlTenant.keys = keys;
+        }
+
+        syncAccountAndTenant(targetOwnerForWl, guildId);
         saveAppStateToDisk();
         appendAuditLog(
           "SLASH_WHITELIST_ADD",
           `Script=${matchedScript.name} Count=${addedEntries.length} Role=${rawTargetRole || "-"} User=${rawTargetUser || "-"}`,
           guildId,
-          effectiveOwnerId
+          targetOwnerForWl
         );
 
         const summaryLines = addedEntries
