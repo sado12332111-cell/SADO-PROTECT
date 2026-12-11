@@ -696,26 +696,60 @@ const isAdminOrOwnerUser = (guildId = "", userId = "") => {
 
 const formatDurationStatusText = (recordObj = null) => {
   if (!recordObj || typeof recordObj !== "object") return "None";
+  if (recordObj.revoked) return "Deactivated ⛔";
   const rawExpires = recordObj.expiresAt || recordObj.expireAt || recordObj.expires_at || "";
   const rawDays = Number(recordObj.durationDays || recordObj.days || 0);
+  const rawHours = Number(recordObj.durationHours || 0);
 
   if (rawExpires) {
     const expMs = Date.parse(String(rawExpires));
     if (Number.isFinite(expMs)) {
       const diffMs = expMs - Date.now();
       if (diffMs <= 0) return "Expired ❌";
+      const totalMins = Math.ceil(diffMs / (1000 * 60));
+      if (totalMins < 60) return `${totalMins} min(s) left`;
+      const totalHours = Math.ceil(diffMs / (1000 * 60 * 60));
+      if (totalHours < 48) return `${totalHours} hour(s) left`;
       const daysLeft = Math.ceil(diffMs / (1000 * 60 * 60 * 24));
       if (daysLeft >= 36500) return "Lifetime ♾️";
-      return `${daysLeft} days left`;
+      return `${daysLeft} day(s) left`;
     }
+  }
+
+  if (Number.isFinite(rawHours) && rawHours > 0) {
+    return rawHours < 24 ? `${rawHours} hour(s)` : `${Math.ceil(rawHours / 24)} day(s)`;
   }
 
   if (Number.isFinite(rawDays) && rawDays > 0) {
     if (rawDays >= 36500) return "Lifetime ♾️";
-    return `${Math.ceil(rawDays)} days`;
+    return `${Math.ceil(rawDays)} day(s)`;
   }
 
-  return "Lifetime ♾️";
+  return sanitizeText(recordObj.durationLabel, "") || "Lifetime ♾️";
+};
+
+const isKeyOrWlRecordExpired = (recordObj = null) => {
+  if (!recordObj || typeof recordObj !== "object") return false;
+  if (recordObj.revoked) return true;
+  const rawExpires = recordObj.expiresAt || recordObj.expireAt || recordObj.expires_at || "";
+  if (!rawExpires) return false;
+  const expMs = Date.parse(String(rawExpires));
+  return Number.isFinite(expMs) && expMs <= Date.now();
+};
+
+const resolveDurationPresetMeta = (rawPreset = "lifetime") => {
+  const k = String(rawPreset || "lifetime").trim().toLowerCase();
+  const map = {
+    "1h": { id: "1h", label: "1 Hour", hours: 1, ms: 1 * 3600 * 1000 },
+    "3h": { id: "3h", label: "3 Hours", hours: 3, ms: 3 * 3600 * 1000 },
+    "5h": { id: "5h", label: "5 Hours", hours: 5, ms: 5 * 3600 * 1000 },
+    "1d": { id: "1d", label: "1 Day", hours: 24, ms: 24 * 3600 * 1000 },
+    "3d": { id: "3d", label: "3 Days", hours: 72, ms: 72 * 3600 * 1000 },
+    "7d": { id: "7d", label: "7 Days", hours: 168, ms: 168 * 3600 * 1000 },
+    "1m": { id: "1m", label: "1 Month", hours: 720, ms: 30 * 24 * 3600 * 1000 },
+    lifetime: { id: "lifetime", label: "Lifetime", hours: 0, ms: 0 }
+  };
+  return map[k] || map.lifetime;
 };
 
 const doesRecordMatchTargetScript = (recScriptId = "", targetScriptId = "") => {
@@ -764,8 +798,10 @@ const getUserAccessSummary = (
 
   const cleanTargetScript = sanitizeText(targetScriptId, "");
 
-  const userWlList = wl.filter((w) => String(w.discordId) === uid);
-  const userKeyList = keys.filter((k) => !k.revoked && String(k.claimedBy || "") === uid);
+  const userWlList = wl.filter((w) => String(w.discordId) === uid && !isKeyOrWlRecordExpired(w));
+  const userKeyList = keys.filter(
+    (k) => !k.revoked && !isKeyOrWlRecordExpired(k) && String(k.claimedBy || "") === uid
+  );
 
   let userWl = null;
   let userKeyObj = null;
@@ -779,6 +815,7 @@ const getUserAccessSummary = (
         ? keys.find(
             (k) =>
               !k.revoked &&
+              !isKeyOrWlRecordExpired(k) &&
               String(k.code || "").toUpperCase() === String(userWl.keyCode || "").toUpperCase() &&
               doesRecordMatchTargetScript(k.scriptId, cleanTargetScript)
           )
@@ -791,18 +828,30 @@ const getUserAccessSummary = (
         ? keys.find(
             (k) =>
               !k.revoked &&
+              !isKeyOrWlRecordExpired(k) &&
               String(k.code || "").toUpperCase() === String(userWl.keyCode || "").toUpperCase()
           )
         : null);
   }
 
+  if (userWl && userWl.keyCode && userWl.keyCode !== "MANUAL-WL") {
+    const linkedKey = keys.find(
+      (k) => String(k.code || "").toUpperCase() === String(userWl.keyCode || "").toUpperCase()
+    );
+    if (linkedKey && (linkedKey.revoked || isKeyOrWlRecordExpired(linkedKey))) {
+      userWl = null;
+      userKeyObj = null;
+    }
+  }
+
   const hasValidWl = Boolean(
     userWl &&
+      !isKeyOrWlRecordExpired(userWl) &&
       (userWl.keyCode === "MANUAL-WL" ||
         userKeyObj ||
         (userWl.keyCode && String(userWl.keyCode).trim().length > 0))
   );
-  const hasAccess = Boolean(userKeyObj || hasValidWl);
+  const hasAccess = Boolean((userKeyObj && !isKeyOrWlRecordExpired(userKeyObj)) || hasValidWl);
   const activeKeyCode =
     (userKeyObj && userKeyObj.code) ||
     (userWl && userWl.keyCode && userWl.keyCode !== "MANUAL-WL" ? userWl.keyCode : "");
@@ -1709,7 +1758,18 @@ const handleDiscordInteraction = async (interaction) => {
           await respondToDiscordInteraction(interactionId, interactionToken, {
             type: 4,
             data: {
-              content: "❌ This license key is invalid or has been revoked.",
+              content: "❌ This license key is invalid or has been deactivated.",
+              flags: 64
+            }
+          });
+          return;
+        }
+
+        if (isKeyOrWlRecordExpired(foundKey)) {
+          await respondToDiscordInteraction(interactionId, interactionToken, {
+            type: 4,
+            data: {
+              content: "⏰ This license key has already expired.",
               flags: 64
             }
           });
@@ -1735,6 +1795,9 @@ const handleDiscordInteraction = async (interaction) => {
         foundKey.claimedBy = actorId;
         foundKey.claimedByTag = actorTag;
         foundKey.claimedAt = new Date().toISOString();
+        if (!foundKey.expiresAt && Number(foundKey.durationMs || 0) > 0) {
+          foundKey.expiresAt = new Date(Date.now() + Number(foundKey.durationMs)).toISOString();
+        }
 
         const { acc: keyAcc, tenant: keyTenant } = resolveScopedWorkspace(
           targetGuildForKey,
@@ -1751,6 +1814,10 @@ const handleDiscordInteraction = async (interaction) => {
           tag: actorTag,
           keyCode: foundKey.code,
           scriptId: keyTargetScriptId,
+          durationPreset: foundKey.durationPreset || "lifetime",
+          durationLabel: foundKey.durationLabel || "Lifetime",
+          durationMs: Number(foundKey.durationMs || 0),
+          expiresAt: foundKey.expiresAt || "",
           hwid: existingWlIdx >= 0 ? wl[existingWlIdx].hwid || "" : "",
           lockedHwid: existingWlIdx >= 0 ? wl[existingWlIdx].lockedHwid || "" : "",
           resetCount: existingWlIdx >= 0 ? Number(wl[existingWlIdx].resetCount || 0) : 0,
@@ -2516,7 +2583,18 @@ const handleDiscordInteraction = async (interaction) => {
           await respondToDiscordInteraction(interactionId, interactionToken, {
             type: 4,
             data: {
-              content: "❌ The entered key is invalid or has been revoked.",
+              content: "❌ The entered key is invalid or has been deactivated.",
+              flags: 64
+            }
+          });
+          return;
+        }
+
+        if (isKeyOrWlRecordExpired(foundKey)) {
+          await respondToDiscordInteraction(interactionId, interactionToken, {
+            type: 4,
+            data: {
+              content: "⏰ This license key has already expired.",
               flags: 64
             }
           });
@@ -2563,6 +2641,9 @@ const handleDiscordInteraction = async (interaction) => {
         foundKey.claimedBy = actorId;
         foundKey.claimedByTag = actorTag;
         foundKey.claimedAt = new Date().toISOString();
+        if (!foundKey.expiresAt && Number(foundKey.durationMs || 0) > 0) {
+          foundKey.expiresAt = new Date(Date.now() + Number(foundKey.durationMs)).toISOString();
+        }
 
         const { acc: modalAcc, tenant: modalTenant } = resolveScopedWorkspace(
           targetGuildForModal,
@@ -2579,6 +2660,10 @@ const handleDiscordInteraction = async (interaction) => {
           tag: actorTag,
           keyCode: foundKey.code,
           scriptId: resolvedTargetScriptId,
+          durationPreset: foundKey.durationPreset || "lifetime",
+          durationLabel: foundKey.durationLabel || "Lifetime",
+          durationMs: Number(foundKey.durationMs || 0),
+          expiresAt: foundKey.expiresAt || "",
           hwid: idx >= 0 ? wl[idx].hwid || "" : "",
           lockedHwid: idx >= 0 ? wl[idx].lockedHwid || "" : "",
           resetCount: idx >= 0 ? Number(wl[idx].resetCount || 0) : 0,
@@ -3758,7 +3843,7 @@ const renderDashboardHtml = () => {
       <section id="tab-keys" class="tab-pane">
         <div class="card">
           <div class="card-title">🔑 Generate New License Key</div>
-          <div class="grid-2">
+          <div class="grid-3">
             <div class="field-group">
               <label for="keyCustomCodeInput">Custom Key (leave empty to auto-generate)</label>
               <input id="keyCustomCodeInput" type="text" placeholder="SADO-HUB-XXXX-XXXX-XXXX" />
@@ -3766,6 +3851,19 @@ const renderDashboardHtml = () => {
             <div class="field-group">
               <label for="keyScriptSelect">Assigned Script</label>
               <select id="keyScriptSelect"></select>
+            </div>
+            <div class="field-group">
+              <label for="keyDurationSelect">Duration</label>
+              <select id="keyDurationSelect">
+                <option value="1h">1 Hour</option>
+                <option value="3h">3 Hours</option>
+                <option value="5h">5 Hours</option>
+                <option value="1d">1 Day</option>
+                <option value="3d">3 Days</option>
+                <option value="7d">7 Days</option>
+                <option value="1m">1 Month</option>
+                <option value="lifetime" selected>Lifetime</option>
+              </select>
             </div>
           </div>
           <div>
@@ -3778,7 +3876,7 @@ const renderDashboardHtml = () => {
           <div style="overflow:auto;">
             <table>
               <thead>
-                <tr><th>Key</th><th>Script</th><th>Claimed By</th><th>Action</th></tr>
+                <tr><th>Key</th><th>Script</th><th>Duration / Status</th><th>Claimed By</th><th>Action</th></tr>
               </thead>
               <tbody id="keysTableBody"></tbody>
             </table>
@@ -4318,6 +4416,32 @@ const renderDashboardHtml = () => {
         .map(function (k) {
           const matchedSc = scripts.find((sc) => sc.id === k.scriptId);
           const scName = matchedSc ? matchedSc.name : k.scriptId || "-";
+          const isRevoked = Boolean(k.revoked);
+          let durText = k.durationLabel || "Lifetime";
+          if (k.expiresAt) {
+            const expMs = Date.parse(String(k.expiresAt));
+            if (Number.isFinite(expMs)) {
+              const diff = expMs - Date.now();
+              if (diff <= 0) {
+                durText = "Expired ❌";
+              } else {
+                const minsLeft = Math.ceil(diff / 60000);
+                const hrsLeft = Math.ceil(diff / 3600000);
+                const daysLeft = Math.ceil(diff / 86400000);
+                durText =
+                  minsLeft < 60
+                    ? minsLeft + "m left"
+                    : hrsLeft < 48
+                      ? hrsLeft + "h left"
+                      : daysLeft + "d left";
+              }
+            }
+          }
+          const statusBadge = isRevoked
+            ? "<span class='pill' style='background:rgba(239,68,68,0.16);border-color:rgba(239,68,68,0.4);color:#fca5a5;'>Deactivated</span>"
+            : "<span class='pill pill-ok'>" + escapeHtmlClient(durText) + "</span>";
+          const toggleLabel = isRevoked ? "Activate" : "Deactivate";
+          const toggleClass = isRevoked ? "btn btn-success btn-sm" : "btn btn-ghost btn-sm";
           return (
             "<tr>" +
             "<td><code>" +
@@ -4327,15 +4451,43 @@ const renderDashboardHtml = () => {
             escapeHtmlClient(scName) +
             "</td>" +
             "<td>" +
+            statusBadge +
+            "</td>" +
+            "<td>" +
             escapeHtmlClient(k.claimedByTag || "Unclaimed") +
             "</td>" +
-            "<td><button class='btn btn-danger btn-sm' data-del-key='" +
+            "<td style='display:flex;gap:6px;flex-wrap:wrap;'>" +
+            "<button class='" +
+            toggleClass +
+            "' data-toggle-key='" +
             escapeHtmlClient(k.id) +
-            "'>Delete</button></td>" +
+            "'>" +
+            toggleLabel +
+            "</button>" +
+            "<button class='btn btn-danger btn-sm' data-del-key='" +
+            escapeHtmlClient(k.id) +
+            "'>Delete</button>" +
+            "</td>" +
             "</tr>"
           );
         })
         .join("");
+
+      document.querySelectorAll("[data-toggle-key]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          try {
+            const res = await apiRequest(
+              "/api/keys/" + encodeURIComponent(btn.getAttribute("data-toggle-key")) + "/toggle",
+              "POST",
+              {}
+            );
+            showToast(res && res.revoked ? "Key deactivated" : "Key activated");
+            await refreshDashboardSnapshot();
+          } catch (err) {
+            showToast(err.message);
+          }
+        });
+      });
 
       document.querySelectorAll("[data-del-key]").forEach((btn) => {
         btn.addEventListener("click", async () => {
@@ -4839,12 +4991,14 @@ const renderDashboardHtml = () => {
         createLicenseKeyBtn.onclick = async () => {
           const codeInput = document.getElementById("keyCustomCodeInput");
           const scriptSelect = document.getElementById("keyScriptSelect");
+          const durationSelect = document.getElementById("keyDurationSelect");
           const code = codeInput ? codeInput.value.trim() : "";
           const scriptId = scriptSelect ? scriptSelect.value : "";
+          const durationPreset = durationSelect ? durationSelect.value : "lifetime";
 
           createLicenseKeyBtn.disabled = true;
           try {
-            const res = await apiRequest("/api/keys", "POST", { code, scriptId });
+            const res = await apiRequest("/api/keys", "POST", { code, scriptId, durationPreset });
             if (codeInput) codeInput.value = "";
             showToast("License key generated: " + (res && res.key && res.key.code ? res.key.code : ""));
             await refreshDashboardSnapshot();
@@ -5083,7 +5237,6 @@ const createHttpServer = () => {
             return list.find(
               (k) =>
                 String(k.code || "").toUpperCase() === providedKey &&
-                !k.revoked &&
                 doesRecordMatchTargetScript(k.scriptId, cleanRequestedScript)
             );
           }
@@ -5091,7 +5244,6 @@ const createHttpServer = () => {
             return list.find(
               (k) =>
                 String(k.claimedBy || "") === providedUid &&
-                !k.revoked &&
                 doesRecordMatchTargetScript(k.scriptId, cleanRequestedScript)
             );
           }
@@ -5136,8 +5288,18 @@ const createHttpServer = () => {
                 String(w.keyCode || "").toUpperCase() === String(matchedKey.code || "").toUpperCase()))
         );
 
+        if (matchedKey && matchedKey.revoked) {
+          sendLuaKick("Your license key has been deactivated by the owner!");
+          return;
+        }
+
+        if ((matchedKey && isKeyOrWlRecordExpired(matchedKey)) || (wlEntry && isKeyOrWlRecordExpired(wlEntry))) {
+          sendLuaKick("Your license key has expired! Please renew your key.");
+          return;
+        }
+
         if (!matchedKey && !wlEntry) {
-          sendLuaError("No whitelist or active key found for this script!");
+          sendLuaKick("No active whitelist or valid key found for this script!");
           return;
         }
 
@@ -5679,11 +5841,19 @@ const createHttpServer = () => {
         }
 
         const code = customCode || generateUniqueLicenseKeyCode();
+        const durationMeta = resolveDurationPresetMeta(body.durationPreset || "lifetime");
+        const expiresAt =
+          durationMeta.ms > 0 ? new Date(Date.now() + durationMeta.ms).toISOString() : "";
 
         const newKey = {
           id: `key_${crypto.randomBytes(5).toString("hex")}`,
           code,
           scriptId: chosenScriptId,
+          durationPreset: durationMeta.id,
+          durationLabel: durationMeta.label,
+          durationHours: durationMeta.hours,
+          durationMs: durationMeta.ms,
+          expiresAt,
           claimedBy: "",
           claimedByTag: "",
           resetCount: 0,
@@ -5860,6 +6030,63 @@ const createHttpServer = () => {
         syncAccountAndTenant(sessionUid, targetGuildId);
         saveAppStateToDisk();
         appendAuditLog(
+          "CREATE_KEY",
+          `${code} (${chosenScriptId} • ${durationMeta.label})`,
+          targetGuildId,
+          sessionUid
+        );
+        sendJsonResponse(res, 201, { ok: true, key: newKey });
+        return;
+      }
+
+      if (method === "POST" && pathname.startsWith("/api/keys/") && pathname.endsWith("/toggle")) {
+        if (!sessionUid) {
+          sendJsonResponse(res, 401, {
+            error: "Please log in with Discord first!"
+          });
+          return;
+        }
+        const rawSub = pathname.replace("/api/keys/", "").replace(/\/toggle$/, "");
+        const keyId = decodeURIComponent(rawSub);
+        const targetGuildId = resolveRequestGuildId(req, reqUrl, null, sessionUser);
+        const keys = getKeysForGuild(targetGuildId, sessionUid);
+        const targetKey = keys.find((k) => k.id === keyId);
+        if (!targetKey) {
+          sendJsonResponse(res, 404, { error: "License key not found." });
+          return;
+        }
+
+        targetKey.revoked = !Boolean(targetKey.revoked);
+        const wl = getWhitelistForGuild(targetGuildId, sessionUid);
+        for (const w of wl) {
+          if (
+            String(w.keyCode || "").toUpperCase() === String(targetKey.code || "").toUpperCase()
+          ) {
+            w.revoked = targetKey.revoked;
+          }
+        }
+
+        const { acc, tenant } = resolveScopedWorkspace(targetGuildId, sessionUid);
+        if (acc) {
+          acc.keys = keys;
+          acc.whitelist = wl;
+        }
+        if (tenant) {
+          tenant.keys = keys;
+          tenant.whitelist = wl;
+        }
+        saveAppStateToDisk();
+        appendAuditLog(
+          targetKey.revoked ? "DEACTIVATE_KEY" : "ACTIVATE_KEY",
+          `${targetKey.code}`,
+          targetGuildId,
+          sessionUid
+        );
+        sendJsonResponse(res, 200, { ok: true, revoked: targetKey.revoked });
+        return;
+      }
+
+      if (method === "DELETE" && pathname.startsWith("/api/keys/")) {
           "ADD_WHITELIST",
           `${discordId} -> ${chosenScriptId} (Key: ${keyRec.code})`,
           targetGuildId,
