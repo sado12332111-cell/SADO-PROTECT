@@ -263,7 +263,8 @@ const buildProtectedVmLuaPayload = (
     `    warn("[SADO PROTECT] Execution Error: " .. tostring(${vRunErr}))`,
     "  end",
     "end"
-  ].join("\n");
+  );
+  return lines.join("\n");
 };
 
 const obfuscateStandaloneLuaScript = (sourceLuaText, preset = "Strong") => {
