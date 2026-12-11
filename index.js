@@ -3,7 +3,6 @@ const https = require("https");
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
-const { spawnSync } = require("child_process");
 const { URL, URLSearchParams } = require("url");
 
 const PORT = Number(process.env.PORT || 3000);
@@ -1564,6 +1563,50 @@ const parseCustomIdAndScript = (rawCustomId = "") => {
   };
 };
 
+const collectRoleMemberIdsSafe = async (guildId, roleId) => {
+  const cleanGid = sanitizeSnowflakeId(guildId);
+  const cleanRoleId = sanitizeSnowflakeId(roleId);
+  const foundIds = new Set();
+  if (!cleanGid || !cleanRoleId) return foundIds;
+
+  try {
+    const listRes = await Promise.race([
+      discordApiRequest(`/guilds/${cleanGid}/members?limit=1000`, "GET"),
+      sleepMs(2500).then(() => null)
+    ]);
+    const listArr = Array.isArray(listRes && listRes.data) ? listRes.data : [];
+    for (const m of listArr) {
+      const mUid = sanitizeSnowflakeId(m && m.user && m.user.id);
+      const rolesArr = Array.isArray(m && m.roles) ? m.roles : [];
+      if (mUid && rolesArr.includes(cleanRoleId)) {
+        foundIds.add(mUid);
+      }
+    }
+  } catch (_err) {}
+
+  if (foundIds.size === 0) {
+    try {
+      const searchRes = await Promise.race([
+        discordApiRequest(
+          `/guilds/${cleanGid}/members/search?query=${encodeURIComponent("a")}&limit=1000`,
+          "GET"
+        ),
+        sleepMs(2000).then(() => null)
+      ]);
+      const searchArr = Array.isArray(searchRes && searchRes.data) ? searchRes.data : [];
+      for (const m of searchArr) {
+        const mUid = sanitizeSnowflakeId(m && m.user && m.user.id);
+        const rolesArr = Array.isArray(m && m.roles) ? m.roles : [];
+        if (mUid && rolesArr.includes(cleanRoleId)) {
+          foundIds.add(mUid);
+        }
+      }
+    } catch (_err2) {}
+  }
+
+  return foundIds;
+};
+
 const handleDiscordInteraction = async (interaction) => {
   if (!interaction || !interaction.id || !interaction.token) return;
   const interactionId = String(interaction.id);
@@ -1938,24 +1981,17 @@ const handleDiscordInteraction = async (interaction) => {
         }
 
         if (rawTargetRole && guildId) {
-          try {
-            const membersRes = await discordApiRequest(`/guilds/${guildId}/members?limit=1000`, "GET");
-            const membersArr = Array.isArray(membersRes && membersRes.data) ? membersRes.data : [];
-            for (const m of membersArr) {
-              const mUid = sanitizeSnowflakeId(m && m.user && m.user.id);
-              const rolesArr = Array.isArray(m && m.roles) ? m.roles : [];
-              if (mUid && rolesArr.includes(rawTargetRole)) {
-                memberIdsToAdd.add(mUid);
-              }
-            }
-          } catch (_roleErr) {}
+          const roleMemberIds = await collectRoleMemberIdsSafe(guildId, rawTargetRole);
+          for (const rUid of roleMemberIds) {
+            memberIdsToAdd.add(rUid);
+          }
         }
 
-        if (memberIdsToAdd.size === 0) {
+        if (memberIdsToAdd.size === 0 && !rawTargetRole) {
           await respondToDiscordInteraction(interactionId, interactionToken, {
             type: 4,
             data: {
-              content: "❌ No valid user IDs found for the selected user/role.",
+              content: "❌ No valid user IDs found for the selected user.",
               flags: 64
             }
           });
@@ -1980,7 +2016,7 @@ const handleDiscordInteraction = async (interaction) => {
           try {
             profile = await Promise.race([
               fetchDiscordUserProfile(uid),
-              sleepMs(800).then(() => profile)
+              sleepMs(600).then(() => profile)
             ]);
           } catch (_profErr) {}
           profilesMap.set(uid, profile);
@@ -2066,6 +2102,56 @@ const handleDiscordInteraction = async (interaction) => {
           addedEntries.push({ uid, keyCode: generatedKey, label: profile.fullLabel || uid });
         }
 
+        if (rawTargetRole && memberIdsToAdd.size === 0) {
+          const existingRoleIdx = wl.findIndex(
+            (w) =>
+              String(w.roleId || "") === rawTargetRole &&
+              sanitizeText(w.scriptId, "") === cleanMatchedScriptId
+          );
+          let roleKeyCode =
+            existingRoleIdx >= 0 && wl[existingRoleIdx].keyCode
+              ? String(wl[existingRoleIdx].keyCode)
+              : generateUniqueLicenseKeyCode();
+          while (
+            keys.some(
+              (k) => String(k.code || "").toUpperCase() === roleKeyCode.toUpperCase()
+            )
+          ) {
+            roleKeyCode = generateUniqueLicenseKeyCode();
+          }
+          if (!keys.some((k) => String(k.code || "").toUpperCase() === roleKeyCode.toUpperCase())) {
+            keys.push({
+              id: `key_${crypto.randomBytes(5).toString("hex")}`,
+              code: roleKeyCode,
+              scriptId: cleanMatchedScriptId,
+              claimedBy: "",
+              claimedByTag: `Role @${rawTargetRole}`,
+              claimedByAvatar: "",
+              claimedAt: new Date().toISOString(),
+              resetCount: 0,
+              revoked: false,
+              ownerDiscordId: targetOwnerForWl,
+              createdAt: new Date().toISOString()
+            });
+          }
+          const roleWlRec = {
+            discordId: rawTargetRole,
+            tag: `Role (${rawTargetRole})`,
+            discordName: `Role (${rawTargetRole})`,
+            avatarUrl: "",
+            keyCode: roleKeyCode,
+            scriptId: cleanMatchedScriptId,
+            roleId: rawTargetRole,
+            hwid: "",
+            lockedHwid: "",
+            resetCount: 0,
+            addedAt: new Date().toISOString()
+          };
+          if (existingRoleIdx >= 0) wl[existingRoleIdx] = roleWlRec;
+          else wl.push(roleWlRec);
+          addedEntries.push({ uid: rawTargetRole, keyCode: roleKeyCode, label: `Role (${rawTargetRole})` });
+        }
+
         if (wlAcc) {
           wlAcc.whitelist = wl;
           wlAcc.keys = keys;
@@ -2092,7 +2178,7 @@ const handleDiscordInteraction = async (interaction) => {
         await respondToDiscordInteraction(interactionId, interactionToken, {
           type: 4,
           data: {
-            content: `✅ **Added to Whitelist!**\n• **Script:** \`${matchedScript.name}\`\n• **Added Users:** \`${addedEntries.length}\`\n${summaryLines}`,
+            content: `✅ **Added to Whitelist!**\n• **Script:** \`${matchedScript.name}\`\n• **Role:** ${rawTargetRole ? `<@&${rawTargetRole}>` : "None"}\n• **Added Count:** \`${addedEntries.length}\`\n${summaryLines}`,
             flags: 64
           }
         });
@@ -2152,17 +2238,11 @@ const handleDiscordInteraction = async (interaction) => {
         }
 
         if (rawTargetRole && guildId) {
-          try {
-            const membersRes = await discordApiRequest(`/guilds/${guildId}/members?limit=1000`, "GET");
-            const membersArr = Array.isArray(membersRes && membersRes.data) ? membersRes.data : [];
-            for (const m of membersArr) {
-              const mUid = sanitizeSnowflakeId(m && m.user && m.user.id);
-              const rolesArr = Array.isArray(m && m.roles) ? m.roles : [];
-              if (mUid && rolesArr.includes(rawTargetRole)) {
-                memberIdsToRemove.add(mUid);
-              }
-            }
-          } catch (_roleErr) {}
+          const roleMemberIds = await collectRoleMemberIdsSafe(guildId, rawTargetRole);
+          for (const rUid of roleMemberIds) {
+            memberIdsToRemove.add(rUid);
+          }
+          memberIdsToRemove.add(rawTargetRole);
         }
 
         const wl = getWhitelistForGuild(guildId, effectiveOwnerId);
