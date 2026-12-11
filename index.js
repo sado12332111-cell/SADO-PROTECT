@@ -631,6 +631,58 @@ const syncAccountAndTenant = (ownerDiscordId = "", guildId = "") => {
     if (gid && acc) {
       acc.guildId = gid;
       const tenant = getTenantRecordByGuildId(gid, true, uid);
+      if (tenant && (!tenant.ownerDiscordId || tenant.ownerDiscordId === uid)) {
+        tenant.ownerDiscordId = uid;
+        if (acc.guildName && !tenant.guildName) tenant.guildName = acc.guildName;
+        if (tenant.guildName && !acc.guildName) acc.guildName = tenant.guildName;
+        if (acc.panelChannelId && !tenant.panelChannelId) {
+          tenant.panelChannelId = acc.panelChannelId;
+        }
+        if (tenant.panelChannelId && !acc.panelChannelId) {
+          acc.panelChannelId = tenant.panelChannelId;
+        }
+        if (acc.activePlan && acc.activePlan !== "free") {
+          tenant.activePlan = acc.activePlan;
+        } else if (tenant.activePlan && tenant.activePlan !== "free") {
+          acc.activePlan = tenant.activePlan;
+        }
+        if (acc.activeApiKeyCode && !tenant.activeApiKeyCode) {
+          tenant.activeApiKeyCode = acc.activeApiKeyCode;
+        } else if (tenant.activeApiKeyCode && !acc.activeApiKeyCode) {
+          acc.activeApiKeyCode = tenant.activeApiKeyCode;
+        }
+        acc.scripts = mergeUniqueRecordsByKey(
+          acc.scripts,
+          tenant.scripts,
+          (s) => sanitizeText(s && s.id, "")
+        );
+        tenant.scripts = acc.scripts;
+
+        acc.keys = mergeUniqueRecordsByKey(
+          acc.keys,
+          tenant.keys,
+          (k) => sanitizeText((k && k.code) || (k && k.id), "").toUpperCase()
+        );
+        tenant.keys = acc.keys;
+
+        acc.whitelist = mergeUniqueRecordsByKey(
+          acc.whitelist,
+          tenant.whitelist,
+          (w) => `${sanitizeSnowflakeId(w && w.discordId)}::${sanitizeText(w && w.scriptId, "default")}`
+        );
+        tenant.whitelist = acc.whitelist;
+
+        acc.blacklist = mergeUniqueRecordsByKey(
+          acc.blacklist,
+          tenant.blacklist,
+          (b) => sanitizeSnowflakeId(b && b.discordId)
+        );
+        tenant.blacklist = acc.blacklist;
+      }
+    }
+  }
+};
+
 const fetchDiscordUserProfile = async (userId) => {
   const cleanId = sanitizeSnowflakeId(userId);
   if (!cleanId) {
@@ -2013,23 +2065,6 @@ const handleDiscordInteraction = async (interaction) => {
           if (existingIdx >= 0) wl[existingIdx] = newWlEntry;
           else wl.push(newWlEntry);
           addedEntries.push({ uid, keyCode: generatedKey, label: profile.fullLabel || uid });
-        }
-
-          const newWlEntry = {
-            discordId: uid,
-            tag: (existingRec && existingRec.tag) || `User_${uid}`,
-            keyCode: generatedKey,
-            scriptId: matchedScript.id,
-            roleId: rawTargetRole || "",
-            hwid: existingRec ? existingRec.hwid || "" : "",
-            lockedHwid: existingRec ? existingRec.lockedHwid || "" : "",
-            resetCount: existingRec ? Number(existingRec.resetCount || 0) : 0,
-            addedAt: new Date().toISOString()
-          };
-
-          if (existingIdx >= 0) wl[existingIdx] = newWlEntry;
-          else wl.push(newWlEntry);
-          addedEntries.push({ uid, keyCode: generatedKey });
         }
 
         if (wlAcc) {
