@@ -256,66 +256,66 @@ const buildProtectedVmLuaPayload = (
     `  ${vDecode} = nil`,
     "  if collectgarbage then pcall(collectgarbage, 'collect') end",
     `  if not ${vCompiled} then`,
-    `    warn("[SADO PROTECT] VM Compile Error: " .. tostring(${vCompileErr}))`,
-    "    return",
-    "  end",
-    `  local ${vRunOk}, ${vRunErr} = pcall(${vCompiled})`,
-    `  ${vCompiled} = nil`,
-    `  if not ${vRunOk} then`,
-    `    warn("[SADO PROTECT] Runtime Error: " .. tostring(${vRunErr}))`,
-    "  end",
-    "end"
-  );
-
-  return lines.join("\n");
-};
-
-const runPrometheusCliIfInstalled = (sourceLuaText, preset = "Strong") => {
-  try {
-    const cliPath = path.join(__dirname, "cli.lua");
-    if (!fs.existsSync(cliPath)) return null;
-    const allowedPresets = ["Minify", "Weak", "Medium", "Strong"];
-    const chosenPreset = allowedPresets.includes(preset) ? preset : "Strong";
-    const tmpDir = fs.mkdtempSync(path.join(require("os").tmpdir(), "arx_prom_"));
-    const inFile = path.join(tmpDir, "in.lua");
-    const outFile = path.join(tmpDir, "out.lua");
-    fs.writeFileSync(inFile, sourceLuaText, "utf8");
-
-    for (const luaBin of ["luajit", "lua5.1", "lua"]) {
-      const res = spawnSync(luaBin, [cliPath, "--preset", chosenPreset, "--out", outFile, inFile], {
-        cwd: __dirname,
-        timeout: 8000,
-        encoding: "utf8"
-      });
-      if (res && res.status === 0 && fs.existsSync(outFile)) {
-        const resultLua = fs.readFileSync(outFile, "utf8");
-        try {
-          fs.rmSync(tmpDir, { recursive: true, force: true });
-        } catch (_e) {}
-        if (resultLua && resultLua.trim()) return resultLua;
+      if (userWl && userWl.keyCode && userWl.keyCode !== "MANUAL-WL") {
+        const linkedKey = keys.find(
+          (k) => String(k.code || "").toUpperCase() === String(userWl.keyCode || "").toUpperCase()
+        );
+        if (linkedKey && (linkedKey.revoked || isKeyOrWlRecordExpired(linkedKey))) {
+          userWl = null;
+          userKeyObj = null;
+        }
       }
-    }
-    try {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-    } catch (_e) {}
-  } catch (_err) {}
-  return null;
-};
 
-const obfuscateStandaloneLuaScript = (sourceLuaText, preset = "Strong") => {
-  const promPresetMap = {
-    Light: "Weak",
-    Strong: "Strong",
-    Maximum: "Strong"
-  };
-  const promOutput = runPrometheusCliIfInstalled(
-    sourceLuaText,
-    promPresetMap[preset] || "Strong"
-  );
-  if (promOutput) {
-    return {
-      engine: "Prometheus VM",
-      code: promOutput
+      if (cleanTargetScript) {
+        if (userWl && !doesRecordMatchTargetScript(userWl.scriptId, cleanTargetScript)) {
+          userWl = null;
+        }
+        if (userKeyObj && !doesRecordMatchTargetScript(userKeyObj.scriptId, cleanTargetScript)) {
+          userKeyObj = null;
+        }
+      }
+
+      const isClaimedByThisUser = Boolean(
+        (userKeyObj &&
+          !userKeyObj.revoked &&
+          !isKeyOrWlRecordExpired(userKeyObj) &&
+          String(userKeyObj.claimedBy || "") === uid) ||
+          (userWl &&
+            !isKeyOrWlRecordExpired(userWl) &&
+            String(userWl.discordId || "") === uid)
+      );
+
+      const hasValidWl = Boolean(
+        userWl &&
+          !isKeyOrWlRecordExpired(userWl) &&
+          String(userWl.discordId || "") === uid &&
+          (userWl.keyCode === "MANUAL-WL" ||
+            userKeyObj ||
+            (userWl.keyCode && String(userWl.keyCode).trim().length > 0))
+      );
+      const hasAccess = Boolean(
+        isClaimedByThisUser &&
+          ((userKeyObj && !isKeyOrWlRecordExpired(userKeyObj)) || hasValidWl)
+      );
+      const activeKeyCode = hasAccess
+        ? (userKeyObj && userKeyObj.code) ||
+          (userWl && userWl.keyCode && userWl.keyCode !== "MANUAL-WL" ? userWl.keyCode : "")
+        : "";
+      const resetCount = Number(
+        (userWl && userWl.resetCount) || (userKeyObj && userKeyObj.resetCount) || 0
+      );
+      const durationLabel = formatDurationStatusText(userKeyObj || userWl);
+
+      return {
+        hasAccess,
+        userWl,
+        userKeyObj,
+        userWlList,
+        userKeyList,
+        activeKeyCode,
+        resetCount: Number.isFinite(resetCount) && resetCount >= 0 ? Math.floor(resetCount) : 0,
+        durationLabel
+      };
     };
   }
   return {
@@ -2004,6 +2004,24 @@ const handleDiscordInteraction = async (interaction) => {
         const addedEntries = [];
         const cleanMatchedScriptId = String(matchedScript.id || "");
 
+        const profilesMap = new Map();
+        for (const uid of memberIdsToAdd) {
+          let profile = {
+            discordId: uid,
+            displayName: `User_${uid}`,
+            username: "",
+            fullLabel: `User_${uid}`,
+            avatarUrl: ""
+          };
+          try {
+            profile = await Promise.race([
+              fetchDiscordUserProfile(uid),
+              sleepMs(800).then(() => profile)
+            ]);
+          } catch (_profErr) {}
+          profilesMap.set(uid, profile);
+        }
+
         for (const uid of memberIdsToAdd) {
           const existingIdx = wl.findIndex(
             (w) =>
@@ -2011,9 +2029,14 @@ const handleDiscordInteraction = async (interaction) => {
               sanitizeText(w.scriptId, "") === cleanMatchedScriptId
           );
           const existingRec = existingIdx >= 0 ? wl[existingIdx] : null;
-          const profile = await fetchDiscordUserProfile(uid);
+          const profile = profilesMap.get(uid) || {
+            discordId: uid,
+            displayName: `User_${uid}`,
+            username: "",
+            fullLabel: `User_${uid}`,
+            avatarUrl: ""
+          };
 
-          // Hər skript üçün özünəməxsus açar yarat ki, birinci skriptin açarı ikinci skriptdə bloklanmasın
           let generatedKey =
             existingRec && existingRec.keyCode && existingRec.keyCode !== "MANUAL-WL"
               ? String(existingRec.keyCode)
@@ -2403,6 +2426,8 @@ const handleDiscordInteraction = async (interaction) => {
             ? getKeysForGuild(resolvedGuildForScript, resolvedOwnerForScript).find(
                 (k) =>
                   !k.revoked &&
+                  !isKeyOrWlRecordExpired(k) &&
+                  String(k.claimedBy || "") === actorId &&
                   String(k.code || "").toUpperCase() ===
                     String(activeWlEntry.keyCode || "").toUpperCase() &&
                   doesRecordMatchTargetScript(k.scriptId, boundScriptId)
@@ -2410,7 +2435,15 @@ const handleDiscordInteraction = async (interaction) => {
             : null);
 
         const isExplicitlyWhitelisted = Boolean(
-          activeWlEntry || (activeKeyEntry && String(activeKeyEntry.claimedBy || "") === actorId)
+          (activeWlEntry &&
+            !isKeyOrWlRecordExpired(activeWlEntry) &&
+            String(activeWlEntry.discordId || "") === actorId &&
+            doesRecordMatchTargetScript(activeWlEntry.scriptId, boundScriptId)) ||
+            (activeKeyEntry &&
+              !activeKeyEntry.revoked &&
+              !isKeyOrWlRecordExpired(activeKeyEntry) &&
+              String(activeKeyEntry.claimedBy || "") === actorId &&
+              doesRecordMatchTargetScript(activeKeyEntry.scriptId, boundScriptId))
         );
 
         if (!accessInfo.hasAccess || !isExplicitlyWhitelisted) {
