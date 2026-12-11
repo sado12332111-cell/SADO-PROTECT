@@ -2198,14 +2198,30 @@ const handleDiscordInteraction = async (interaction) => {
         }
 
         const chosenScriptRaw = sanitizeText(String(getOpt("script") || ""), "");
-        const scopedScripts = getScriptsForGuild(guildId, effectiveOwnerId);
-        const matchedScript = chosenScriptRaw
+        let targetOwnerForUnwl = effectiveOwnerId;
+        let scopedScripts = getScriptsForGuild(guildId, targetOwnerForUnwl);
+        let matchedScript = chosenScriptRaw
           ? scopedScripts.find(
               (s) =>
                 String(s.id || "") === chosenScriptRaw ||
                 sanitizeText(s.name, "").toLowerCase() === chosenScriptRaw.toLowerCase()
             ) || null
           : null;
+
+        if (!matchedScript && chosenScriptRaw && APP_STATE.accounts) {
+          for (const [accUid, accRec] of Object.entries(APP_STATE.accounts)) {
+            const found = (Array.isArray(accRec && accRec.scripts) ? accRec.scripts : []).find(
+              (s) =>
+                String(s.id || "") === chosenScriptRaw ||
+                sanitizeText(s.name, "").toLowerCase() === chosenScriptRaw.toLowerCase()
+            );
+            if (found) {
+              matchedScript = found;
+              targetOwnerForUnwl = accUid;
+              break;
+            }
+          }
+        }
 
         if (chosenScriptRaw && !matchedScript) {
           await respondToDiscordInteraction(interactionId, interactionToken, {
@@ -2245,32 +2261,41 @@ const handleDiscordInteraction = async (interaction) => {
           memberIdsToRemove.add(rawTargetRole);
         }
 
-        const wl = getWhitelistForGuild(guildId, effectiveOwnerId);
-        const keys = getKeysForGuild(guildId, effectiveOwnerId);
+        const { acc: unwlAcc, tenant: unwlTenant } = resolveScopedWorkspace(
+          guildId,
+          targetOwnerForUnwl
+        );
+        const wl = getWhitelistForGuild(guildId, targetOwnerForUnwl);
+        const keys = getKeysForGuild(guildId, targetOwnerForUnwl);
         const removedKeyCodes = new Set();
 
-        const nextWl = wl.filter((w) => {
+        const shouldRemoveWlEntry = (w) => {
+          if (!w || typeof w !== "object") return false;
           const idMatch = memberIdsToRemove.has(String(w.discordId || ""));
           const roleMatch = Boolean(rawTargetRole && String(w.roleId || "") === rawTargetRole);
-          if (!idMatch && !roleMatch) return true;
+          if (!idMatch && !roleMatch) return false;
           if (matchedScript) {
-            const sameScript = String(w.scriptId || "") === String(matchedScript.id || "");
-            if (sameScript && w.keyCode && w.keyCode !== "MANUAL-WL") {
-              removedKeyCodes.add(String(w.keyCode).toUpperCase());
-            }
-            return !sameScript;
+            const recSid = sanitizeText(w.scriptId, "");
+            return !recSid || recSid === String(matchedScript.id || "");
           }
-          if (w.keyCode && w.keyCode !== "MANUAL-WL") {
+          return true;
+        };
+
+        for (const w of wl) {
+          if (shouldRemoveWlEntry(w) && w.keyCode && w.keyCode !== "MANUAL-WL") {
             removedKeyCodes.add(String(w.keyCode).toUpperCase());
           }
-          return false;
-        });
+        }
+
+        const nextWl = wl.filter((w) => !shouldRemoveWlEntry(w));
 
         let keysUpdatedCount = 0;
         const nextKeys = keys.filter((k) => {
+          if (!k || typeof k !== "object") return false;
           const codeUp = String(k.code || "").toUpperCase();
           const claimedMatch = memberIdsToRemove.has(String(k.claimedBy || ""));
-          const scriptMatch = !matchedScript || String(k.scriptId || "") === String(matchedScript.id || "");
+          const recSid = sanitizeText(k.scriptId, "");
+          const scriptMatch = !matchedScript || !recSid || recSid === String(matchedScript.id || "");
           if (removedKeyCodes.has(codeUp) || (claimedMatch && scriptMatch)) {
             keysUpdatedCount++;
             return false;
@@ -2279,21 +2304,52 @@ const handleDiscordInteraction = async (interaction) => {
         });
 
         const removedCount = Math.max(wl.length - nextWl.length, keysUpdatedCount);
-        const { acc, tenant } = resolveScopedWorkspace(guildId, effectiveOwnerId);
-        if (acc) {
-          acc.whitelist = nextWl;
-          acc.keys = nextKeys;
+
+        if (unwlAcc) {
+          unwlAcc.whitelist = (Array.isArray(unwlAcc.whitelist) ? unwlAcc.whitelist : []).filter(
+            (w) => !shouldRemoveWlEntry(w)
+          );
+          unwlAcc.keys = (Array.isArray(unwlAcc.keys) ? unwlAcc.keys : []).filter((k) => {
+            const codeUp = String((k && k.code) || "").toUpperCase();
+            const claimedMatch = memberIdsToRemove.has(String((k && k.claimedBy) || ""));
+            const recSid = sanitizeText(k && k.scriptId, "");
+            const scriptMatch = !matchedScript || !recSid || recSid === String(matchedScript.id || "");
+            return !(removedKeyCodes.has(codeUp) || (claimedMatch && scriptMatch));
+          });
         }
-        if (tenant) {
-          tenant.whitelist = nextWl;
-          tenant.keys = nextKeys;
+
+        if (unwlTenant) {
+          unwlTenant.whitelist = (
+            Array.isArray(unwlTenant.whitelist) ? unwlTenant.whitelist : []
+          ).filter((w) => !shouldRemoveWlEntry(w));
+          unwlTenant.keys = (Array.isArray(unwlTenant.keys) ? unwlTenant.keys : []).filter((k) => {
+            const codeUp = String((k && k.code) || "").toUpperCase();
+            const claimedMatch = memberIdsToRemove.has(String((k && k.claimedBy) || ""));
+            const recSid = sanitizeText(k && k.scriptId, "");
+            const scriptMatch = !matchedScript || !recSid || recSid === String(matchedScript.id || "");
+            return !(removedKeyCodes.has(codeUp) || (claimedMatch && scriptMatch));
+          });
         }
+
+        if (Array.isArray(APP_STATE.whitelist)) {
+          APP_STATE.whitelist = APP_STATE.whitelist.filter((w) => !shouldRemoveWlEntry(w));
+        }
+        if (Array.isArray(APP_STATE.keys)) {
+          APP_STATE.keys = APP_STATE.keys.filter((k) => {
+            const codeUp = String((k && k.code) || "").toUpperCase();
+            const claimedMatch = memberIdsToRemove.has(String((k && k.claimedBy) || ""));
+            const recSid = sanitizeText(k && k.scriptId, "");
+            const scriptMatch = !matchedScript || !recSid || recSid === String(matchedScript.id || "");
+            return !(removedKeyCodes.has(codeUp) || (claimedMatch && scriptMatch));
+          });
+        }
+
         saveAppStateToDisk();
         appendAuditLog(
           "SLASH_UNWHITELIST",
           `Removed=${removedCount} Script=${matchedScript ? matchedScript.name : "All"}`,
           guildId,
-          effectiveOwnerId
+          targetOwnerForUnwl
         );
 
         await respondToDiscordInteraction(interactionId, interactionToken, {
