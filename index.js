@@ -1370,6 +1370,36 @@ const fetchGuildInfoFromDiscord = async (guildId) => {
   return null;
 };
 
+const fetchDiscordUserProfileById = async (userId) => {
+  const cleanId = sanitizeSnowflakeId(userId);
+  if (!cleanId) return null;
+  try {
+    const res = await discordApiRequest(`/users/${cleanId}`, "GET");
+    if (res && res.data && res.data.id) {
+      const u = res.data;
+      const username = sanitizeText(u.username, `User_${cleanId}`);
+      const displayName = sanitizeText(u.global_name || u.username, username);
+      const avatarUrl = u.avatar
+        ? `https://cdn.discordapp.com/avatars/${cleanId}/${u.avatar}.png?size=128`
+        : "";
+      return {
+        userId: cleanId,
+        username,
+        displayName,
+        tag: displayName !== username ? `${displayName} (@${username})` : username,
+        avatarUrl
+      };
+    }
+  } catch (_err) {}
+  return {
+    userId: cleanId,
+    username: `User_${cleanId}`,
+    displayName: `User_${cleanId}`,
+    tag: `User_${cleanId}`,
+    avatarUrl: ""
+  };
+};
+
 const getScriptContentForUser = (
   guildId = "",
   userId = "",
@@ -1791,9 +1821,18 @@ const handleDiscordInteraction = async (interaction) => {
         const keyTargetScriptId =
           sanitizeText(foundKey.scriptId, "") ||
           (scopedScripts[0] ? sanitizeText(scopedScripts[0].id, "") : "");
+        const actorAvatarUrl = memberUser.avatar
+          ? `https://cdn.discordapp.com/avatars/${actorId}/${memberUser.avatar}.png?size=128`
+          : "";
+        const fullActorTag =
+          memberUser.global_name && memberUser.username && memberUser.global_name !== memberUser.username
+            ? `${memberUser.global_name} (@${memberUser.username})`
+            : actorTag;
+
         foundKey.scriptId = keyTargetScriptId;
         foundKey.claimedBy = actorId;
-        foundKey.claimedByTag = actorTag;
+        foundKey.claimedByTag = fullActorTag;
+        foundKey.claimedByAvatar = actorAvatarUrl;
         foundKey.claimedAt = new Date().toISOString();
         if (!foundKey.expiresAt && Number(foundKey.durationMs || 0) > 0) {
           foundKey.expiresAt = new Date(Date.now() + Number(foundKey.durationMs)).toISOString();
@@ -1811,7 +1850,8 @@ const handleDiscordInteraction = async (interaction) => {
         );
         const wlRecord = {
           discordId: actorId,
-          tag: actorTag,
+          tag: fullActorTag,
+          avatarUrl: actorAvatarUrl,
           keyCode: foundKey.code,
           scriptId: keyTargetScriptId,
           durationPreset: foundKey.durationPreset || "lifetime",
@@ -1952,6 +1992,9 @@ const handleDiscordInteraction = async (interaction) => {
         const addedEntries = [];
 
         for (const uid of memberIdsToAdd) {
+          const userProf = await fetchDiscordUserProfileById(uid);
+          const resolvedTag = (userProf && userProf.tag) || `User_${uid}`;
+          const resolvedAvatar = (userProf && userProf.avatarUrl) || "";
           const existingIdx = wl.findIndex(
             (w) =>
               String(w.discordId) === uid &&
@@ -1974,7 +2017,8 @@ const handleDiscordInteraction = async (interaction) => {
               code: generatedKey,
               scriptId: matchedScript.id,
               claimedBy: uid,
-              claimedByTag: `User_${uid}`,
+              claimedByTag: resolvedTag,
+              claimedByAvatar: resolvedAvatar,
               claimedAt: new Date().toISOString(),
               resetCount: 0,
               revoked: false,
@@ -1982,6 +2026,24 @@ const handleDiscordInteraction = async (interaction) => {
               createdAt: new Date().toISOString()
             });
           }
+
+          const newWlEntry = {
+            discordId: uid,
+            tag: resolvedTag,
+            avatarUrl: resolvedAvatar,
+            keyCode: generatedKey,
+            scriptId: matchedScript.id,
+            roleId: rawTargetRole || "",
+            hwid: existingRec ? existingRec.hwid || "" : "",
+            lockedHwid: existingRec ? existingRec.lockedHwid || "" : "",
+            resetCount: existingRec ? Number(existingRec.resetCount || 0) : 0,
+            addedAt: new Date().toISOString()
+          };
+
+          if (existingIdx >= 0) wl[existingIdx] = newWlEntry;
+          else wl.push(newWlEntry);
+          addedEntries.push({ uid, tag: resolvedTag, keyCode: generatedKey });
+        }
 
           const newWlEntry = {
             discordId: uid,
@@ -2636,10 +2698,18 @@ const handleDiscordInteraction = async (interaction) => {
           sanitizeText(foundKey.scriptId, "") ||
           sanitizeText(boundScriptId, "") ||
           (scopedScripts[0] ? sanitizeText(scopedScripts[0].id, "") : "");
+        const actorAvatarUrl = memberUser.avatar
+          ? `https://cdn.discordapp.com/avatars/${actorId}/${memberUser.avatar}.png?size=128`
+          : "";
+        const fullActorTag =
+          memberUser.global_name && memberUser.username && memberUser.global_name !== memberUser.username
+            ? `${memberUser.global_name} (@${memberUser.username})`
+            : actorTag;
 
         foundKey.scriptId = resolvedTargetScriptId;
         foundKey.claimedBy = actorId;
-        foundKey.claimedByTag = actorTag;
+        foundKey.claimedByTag = fullActorTag;
+        foundKey.claimedByAvatar = actorAvatarUrl;
         foundKey.claimedAt = new Date().toISOString();
         if (!foundKey.expiresAt && Number(foundKey.durationMs || 0) > 0) {
           foundKey.expiresAt = new Date(Date.now() + Number(foundKey.durationMs)).toISOString();
@@ -2657,7 +2727,8 @@ const handleDiscordInteraction = async (interaction) => {
         );
         const wlEntry = {
           discordId: actorId,
-          tag: actorTag,
+          tag: fullActorTag,
+          avatarUrl: actorAvatarUrl,
           keyCode: foundKey.code,
           scriptId: resolvedTargetScriptId,
           durationPreset: foundKey.durationPreset || "lifetime",
@@ -3931,7 +4002,7 @@ const renderDashboardHtml = () => {
             </div>
             <div style="overflow:auto;">
               <table>
-                <thead><tr><th>Discord ID</th><th>Script</th><th>Action</th></tr></thead>
+                <thead><tr><th>Discord User</th><th>Script</th><th>Action</th></tr></thead>
                 <tbody id="whitelistTableBody"></tbody>
               </table>
             </div>
@@ -4442,6 +4513,14 @@ const renderDashboardHtml = () => {
             : "<span class='pill pill-ok'>" + escapeHtmlClient(durText) + "</span>";
           const toggleLabel = isRevoked ? "Activate" : "Deactivate";
           const toggleClass = isRevoked ? "btn btn-success btn-sm" : "btn btn-ghost btn-sm";
+          const claimedHtml = k.claimedBy
+            ? "<div style='display:flex;align-items:center;gap:8px;'>" +
+              (k.claimedByAvatar
+                ? "<img src='" + escapeHtmlClient(k.claimedByAvatar) + "' alt='' style='width:26px;height:26px;border-radius:50%;object-fit:cover;flex-shrink:0;' />"
+                : "<span style='width:26px;height:26px;border-radius:50%;background:rgba(59,130,246,0.28);display:inline-flex;align-items:center;justify-content:center;font-size:11px;font-weight:700;flex-shrink:0;'>👤</span>") +
+              "<div><div style='font-weight:600;font-size:12.5px;'>" + escapeHtmlClient(k.claimedByTag || k.claimedBy) + "</div>" +
+              "<div style='font-size:11px;color:#94a3b8;'>" + escapeHtmlClient(k.claimedBy) + "</div></div></div>"
+            : "<span style='color:#94a3b8;'>Unclaimed</span>";
           return (
             "<tr>" +
             "<td><code>" +
@@ -4454,7 +4533,7 @@ const renderDashboardHtml = () => {
             statusBadge +
             "</td>" +
             "<td>" +
-            escapeHtmlClient(k.claimedByTag || "Unclaimed") +
+            claimedHtml +
             "</td>" +
             "<td style='display:flex;gap:6px;flex-wrap:wrap;'>" +
             "<button class='" +
@@ -4508,10 +4587,17 @@ const renderDashboardHtml = () => {
         .map(function (w) {
           const matchedScript = scripts.find((sc) => sc.id === w.scriptId);
           const scriptLabel = matchedScript ? matchedScript.name : w.scriptId || "-";
+          const userCellHtml =
+            "<div style='display:flex;align-items:center;gap:8px;'>" +
+            (w.avatarUrl
+              ? "<img src='" + escapeHtmlClient(w.avatarUrl) + "' alt='' style='width:28px;height:28px;border-radius:50%;object-fit:cover;flex-shrink:0;' />"
+              : "<span style='width:28px;height:28px;border-radius:50%;background:rgba(59,130,246,0.28);display:inline-flex;align-items:center;justify-content:center;font-size:12px;font-weight:700;flex-shrink:0;'>👤</span>") +
+            "<div><div style='font-weight:600;font-size:12.5px;'>" + escapeHtmlClient(w.tag || w.discordId) + "</div>" +
+            "<div style='font-size:11px;color:#94a3b8;'>" + escapeHtmlClient(w.discordId) + "</div></div></div>";
           return (
             "<tr>" +
             "<td>" +
-            escapeHtmlClient(w.discordId) +
+            userCellHtml +
             "</td>" +
             "<td>" +
             escapeHtmlClient(scriptLabel) +
@@ -6087,8 +6173,159 @@ const createHttpServer = () => {
       }
 
       if (method === "DELETE" && pathname.startsWith("/api/keys/")) {
+        if (!sessionUid) {
+          sendJsonResponse(res, 401, {
+            error: "Please log in with Discord first!"
+          });
+          return;
+        }
+        const keyId = decodeURIComponent(pathname.replace("/api/keys/", ""));
+        const targetGuildId = resolveRequestGuildId(req, reqUrl, null, sessionUser);
+        const keys = getKeysForGuild(targetGuildId, sessionUid);
+        const removedKey = keys.find((k) => k.id === keyId);
+        const nextKeys = keys.filter((k) => k.id !== keyId);
+
+        let wl = getWhitelistForGuild(targetGuildId, sessionUid);
+        if (removedKey && removedKey.code) {
+          wl = wl.filter(
+            (w) =>
+              String(w.keyCode || "").toUpperCase() !==
+              String(removedKey.code || "").toUpperCase()
+          );
+        }
+
+        const { acc, tenant } = resolveScopedWorkspace(targetGuildId, sessionUid);
+        if (acc) {
+          acc.keys = nextKeys;
+          acc.whitelist = wl;
+        }
+        if (tenant) {
+          tenant.keys = nextKeys;
+          tenant.whitelist = wl;
+        }
+        saveAppStateToDisk();
+        appendAuditLog(
+          "DELETE_KEY",
+          removedKey ? removedKey.code : keyId,
+          targetGuildId,
+          sessionUid
+        );
+        sendJsonResponse(res, 200, { ok: true });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/panel-design") {
+        if (!sessionUid) {
+          sendJsonResponse(res, 401, {
+            error: "Please log in with Discord first!"
+          });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const targetGuildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
+        const normalized = normalizePanelDesign(body.panelDesign || body);
+        const { acc, tenant } = resolveScopedWorkspace(targetGuildId, sessionUid);
+        if (acc) acc.panelDesign = normalized;
+        if (tenant) tenant.panelDesign = normalized;
+        syncAccountAndTenant(sessionUid, targetGuildId);
+        saveAppStateToDisk();
+        appendAuditLog("SAVE_PANEL_DESIGN", normalized.title, targetGuildId, sessionUid);
+        sendJsonResponse(res, 200, { ok: true, panelDesign: normalized });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/whitelist") {
+        if (!sessionUid) {
+          sendJsonResponse(res, 401, {
+            error: "Please log in with Discord first!"
+          });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const targetGuildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
+        const discordId = sanitizeSnowflakeId(body.discordId || "");
+        if (!discordId) {
+          sendJsonResponse(res, 400, { error: "Please enter a valid Discord ID." });
+          return;
+        }
+        const scripts = getScriptsForGuild(targetGuildId, sessionUid);
+        const chosenScriptId =
+          sanitizeText(body.scriptId, "") || (scripts[0] ? sanitizeText(scripts[0].id, "") : "");
+        if (!chosenScriptId) {
+          sendJsonResponse(res, 400, { error: "Please create or select a script first." });
+          return;
+        }
+
+        const userProf = await fetchDiscordUserProfileById(discordId);
+        const resolvedTag = (userProf && userProf.tag) || `User_${discordId}`;
+        const resolvedAvatar = (userProf && userProf.avatarUrl) || "";
+
+        const { acc, tenant } = resolveScopedWorkspace(targetGuildId, sessionUid);
+        const wl = getWhitelistForGuild(targetGuildId, sessionUid);
+        const keys = getKeysForGuild(targetGuildId, sessionUid);
+        const idx = wl.findIndex(
+          (w) =>
+            String(w.discordId) === discordId &&
+            sanitizeText(w.scriptId, "") === chosenScriptId
+        );
+
+        let keyRec =
+          idx >= 0 && wl[idx].keyCode && wl[idx].keyCode !== "MANUAL-WL"
+            ? keys.find(
+                (k) =>
+                  String(k.code || "").toUpperCase() ===
+                    String(wl[idx].keyCode || "").toUpperCase() && !k.revoked
+              )
+            : null;
+
+        if (!keyRec) {
+          keyRec = {
+            id: `key_${crypto.randomBytes(5).toString("hex")}`,
+            code: generateUniqueLicenseKeyCode(),
+            scriptId: chosenScriptId,
+            claimedBy: discordId,
+            claimedByTag: resolvedTag,
+            claimedByAvatar: resolvedAvatar,
+            claimedAt: new Date().toISOString(),
+            resetCount: 0,
+            revoked: false,
+            ownerDiscordId: sessionUid,
+            createdAt: new Date().toISOString()
+          };
+          keys.push(keyRec);
+        } else {
+          keyRec.claimedByTag = resolvedTag;
+          keyRec.claimedByAvatar = resolvedAvatar;
+        }
+
+        const entry = {
+          discordId,
+          tag: resolvedTag,
+          avatarUrl: resolvedAvatar,
+          keyCode: keyRec.code,
+          scriptId: chosenScriptId,
+          hwid: idx >= 0 ? wl[idx].hwid || "" : "",
+          lockedHwid: idx >= 0 ? wl[idx].lockedHwid || "" : "",
+          resetCount: idx >= 0 ? Number(wl[idx].resetCount || 0) : 0,
+          addedAt: new Date().toISOString()
+        };
+        if (idx >= 0) wl[idx] = entry;
+        else wl.push(entry);
+
+        if (acc) {
+          acc.whitelist = wl;
+          acc.keys = keys;
+        }
+        if (tenant) {
+          tenant.whitelist = wl;
+          tenant.keys = keys;
+        }
+
+        syncAccountAndTenant(sessionUid, targetGuildId);
+        saveAppStateToDisk();
+        appendAuditLog(
           "ADD_WHITELIST",
-          `${discordId} -> ${chosenScriptId} (Key: ${keyRec.code})`,
+          `${resolvedTag} (${discordId}) -> ${chosenScriptId} (Key: ${keyRec.code})`,
           targetGuildId,
           sessionUid
         );
