@@ -256,66 +256,29 @@ const buildProtectedVmLuaPayload = (
     `  ${vDecode} = nil`,
     "  if collectgarbage then pcall(collectgarbage, 'collect') end",
     `  if not ${vCompiled} then`,
-      if (userWl && userWl.keyCode && userWl.keyCode !== "MANUAL-WL") {
-        const linkedKey = keys.find(
-          (k) => String(k.code || "").toUpperCase() === String(userWl.keyCode || "").toUpperCase()
-        );
-        if (linkedKey && (linkedKey.revoked || isKeyOrWlRecordExpired(linkedKey))) {
-          userWl = null;
-          userKeyObj = null;
-        }
-      }
+    `    return`,
+    "  end",
+    `  local ${vRunOk}, ${vRunErr} = pcall(${vCompiled})`,
+    `  if not ${vRunOk} then`,
+    `    warn("[SADO PROTECT] Execution Error: " .. tostring(${vRunErr}))`,
+    "  end",
+    "end"
+  ].join("\n");
+};
 
-      if (cleanTargetScript) {
-        if (userWl && !doesRecordMatchTargetScript(userWl.scriptId, cleanTargetScript)) {
-          userWl = null;
-        }
-        if (userKeyObj && !doesRecordMatchTargetScript(userKeyObj.scriptId, cleanTargetScript)) {
-          userKeyObj = null;
-        }
-      }
-
-      const isClaimedByThisUser = Boolean(
-        (userKeyObj &&
-          !userKeyObj.revoked &&
-          !isKeyOrWlRecordExpired(userKeyObj) &&
-          String(userKeyObj.claimedBy || "") === uid) ||
-          (userWl &&
-            !isKeyOrWlRecordExpired(userWl) &&
-            String(userWl.discordId || "") === uid)
-      );
-
-      const hasValidWl = Boolean(
-        userWl &&
-          !isKeyOrWlRecordExpired(userWl) &&
-          String(userWl.discordId || "") === uid &&
-          (userWl.keyCode === "MANUAL-WL" ||
-            userKeyObj ||
-            (userWl.keyCode && String(userWl.keyCode).trim().length > 0))
-      );
-      const hasAccess = Boolean(
-        isClaimedByThisUser &&
-          ((userKeyObj && !isKeyOrWlRecordExpired(userKeyObj)) || hasValidWl)
-      );
-      const activeKeyCode = hasAccess
-        ? (userKeyObj && userKeyObj.code) ||
-          (userWl && userWl.keyCode && userWl.keyCode !== "MANUAL-WL" ? userWl.keyCode : "")
-        : "";
-      const resetCount = Number(
-        (userWl && userWl.resetCount) || (userKeyObj && userKeyObj.resetCount) || 0
-      );
-      const durationLabel = formatDurationStatusText(userKeyObj || userWl);
-
-      return {
-        hasAccess,
-        userWl,
-        userKeyObj,
-        userWlList,
-        userKeyList,
-        activeKeyCode,
-        resetCount: Number.isFinite(resetCount) && resetCount >= 0 ? Math.floor(resetCount) : 0,
-        durationLabel
-      };
+const obfuscateStandaloneLuaScript = (sourceLuaText, preset = "Strong") => {
+  const cleanPreset = ["Light", "Strong", "Maximum"].includes(preset) ? preset : "Strong";
+  if (cleanPreset === "Light") {
+    return {
+      engine: "SADO Bytecode + Anti-Hook Guard",
+      code: buildProtectedVmLuaPayload(
+        sourceLuaText,
+        "SADO_STANDALONE",
+        "",
+        "",
+        "",
+        { enabled: true, preset: "Light" }
+      )
     };
   }
   return {
