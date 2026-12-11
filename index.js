@@ -2002,30 +2002,44 @@ const handleDiscordInteraction = async (interaction) => {
         const wl = getWhitelistForGuild(guildId, targetOwnerForWl);
         const keys = getKeysForGuild(guildId, targetOwnerForWl);
         const addedEntries = [];
+        const cleanMatchedScriptId = String(matchedScript.id || "");
 
         for (const uid of memberIdsToAdd) {
           const existingIdx = wl.findIndex(
             (w) =>
               String(w.discordId) === uid &&
-              sanitizeText(w.scriptId, "") === String(matchedScript.id)
+              sanitizeText(w.scriptId, "") === cleanMatchedScriptId
           );
           const existingRec = existingIdx >= 0 ? wl[existingIdx] : null;
           const profile = await fetchDiscordUserProfile(uid);
-          const generatedKey =
-            existingRec && existingRec.keyCode && existingRec.keyCode !== "MANUAL-WL"
-              ? existingRec.keyCode
-              : generateUniqueLicenseKeyCode();
 
-          if (
-            !keys.some(
-              (k) =>
-                String(k.code || "").toUpperCase() === generatedKey.toUpperCase() && !k.revoked
-            )
-          ) {
+          // Hər skript üçün özünəməxsus açar yarat ki, birinci skriptin açarı ikinci skriptdə bloklanmasın
+          let generatedKey =
+            existingRec && existingRec.keyCode && existingRec.keyCode !== "MANUAL-WL"
+              ? String(existingRec.keyCode)
+              : "";
+          if (!generatedKey) {
+            generatedKey = generateUniqueLicenseKeyCode();
+            while (
+              keys.some(
+                (k) =>
+                  String(k.code || "").toUpperCase() === generatedKey.toUpperCase()
+              )
+            ) {
+              generatedKey = generateUniqueLicenseKeyCode();
+            }
+          }
+
+          const existingKeyObj = keys.find(
+            (k) =>
+              String(k.code || "").toUpperCase() === generatedKey.toUpperCase()
+          );
+
+          if (!existingKeyObj) {
             keys.push({
               id: `key_${crypto.randomBytes(5).toString("hex")}`,
               code: generatedKey,
-              scriptId: matchedScript.id,
+              scriptId: cleanMatchedScriptId,
               claimedBy: uid,
               claimedByTag: profile.fullLabel || `User_${uid}`,
               claimedByAvatar: profile.avatarUrl || "",
@@ -2036,25 +2050,23 @@ const handleDiscordInteraction = async (interaction) => {
               createdAt: new Date().toISOString()
             });
           } else {
-            for (const existingKeyObj of keys) {
-              if (
-                String(existingKeyObj.code || "").toUpperCase() === generatedKey.toUpperCase() &&
-                !existingKeyObj.revoked
-              ) {
-                existingKeyObj.claimedBy = uid;
-                existingKeyObj.claimedByTag = profile.fullLabel || existingKeyObj.claimedByTag || `User_${uid}`;
-                existingKeyObj.claimedByAvatar = profile.avatarUrl || existingKeyObj.claimedByAvatar || "";
-              }
-            }
+            existingKeyObj.scriptId = cleanMatchedScriptId;
+            existingKeyObj.claimedBy = uid;
+            existingKeyObj.claimedByTag =
+              profile.fullLabel || existingKeyObj.claimedByTag || `User_${uid}`;
+            existingKeyObj.claimedByAvatar =
+              profile.avatarUrl || existingKeyObj.claimedByAvatar || "";
+            existingKeyObj.revoked = false;
           }
 
           const newWlEntry = {
             discordId: uid,
             tag: profile.fullLabel || (existingRec && existingRec.tag) || `User_${uid}`,
-            discordName: profile.fullLabel || (existingRec && existingRec.discordName) || `User_${uid}`,
+            discordName:
+              profile.fullLabel || (existingRec && existingRec.discordName) || `User_${uid}`,
             avatarUrl: profile.avatarUrl || (existingRec && existingRec.avatarUrl) || "",
             keyCode: generatedKey,
-            scriptId: matchedScript.id,
+            scriptId: cleanMatchedScriptId,
             roleId: rawTargetRole || "",
             hwid: existingRec ? existingRec.hwid || "" : "",
             lockedHwid: existingRec ? existingRec.lockedHwid || "" : "",
@@ -6122,14 +6134,20 @@ const createHttpServer = () => {
             ? keys.find(
                 (k) =>
                   String(k.code || "").toUpperCase() ===
-                    String(wl[idx].keyCode || "").toUpperCase() && !k.revoked
+                  String(wl[idx].keyCode || "").toUpperCase()
               )
             : null;
 
         if (!keyRec) {
+          let newCode = generateUniqueLicenseKeyCode();
+          while (
+            keys.some((k) => String(k.code || "").toUpperCase() === newCode.toUpperCase())
+          ) {
+            newCode = generateUniqueLicenseKeyCode();
+          }
           keyRec = {
             id: `key_${crypto.randomBytes(5).toString("hex")}`,
-            code: generateUniqueLicenseKeyCode(),
+            code: newCode,
             scriptId: chosenScriptId,
             claimedBy: discordId,
             claimedByTag: profile.fullLabel || `User_${discordId}`,
@@ -6142,9 +6160,11 @@ const createHttpServer = () => {
           };
           keys.push(keyRec);
         } else {
+          keyRec.scriptId = chosenScriptId;
           keyRec.claimedBy = discordId;
           keyRec.claimedByTag = profile.fullLabel || keyRec.claimedByTag || `User_${discordId}`;
           keyRec.claimedByAvatar = profile.avatarUrl || keyRec.claimedByAvatar || "";
+          keyRec.revoked = false;
         }
 
         const entry = {
