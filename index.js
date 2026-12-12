@@ -1756,20 +1756,8 @@ const handleDiscordInteraction = async (interaction) => {
     `User_${actorId}`
   );
 
-  const guildOwnerId = guildId ? resolveOwnerDiscordIdForGuild(guildId) : "";
-  const effectiveOwnerId = guildOwnerId || actorId || "";
-
-  if (guildId && actorId && !guildOwnerId) {
-    const tRec = getTenantRecordByGuildId(guildId, true, actorId);
-    if (tRec && !tRec.ownerDiscordId) {
-      tRec.ownerDiscordId = actorId;
-      syncAccountAndTenant(actorId, guildId);
-      saveAppStateToDisk();
-    }
-  }
-
-  try {
-    if (interactionType === 4) {
+  if (interactionType === 4) {
+    try {
       const focusedOption = Array.isArray(interaction.data && interaction.data.options)
         ? interaction.data.options.find((o) => o && o.focused)
         : null;
@@ -1779,7 +1767,7 @@ const handleDiscordInteraction = async (interaction) => {
 
       const candidateScripts = [];
       const seenScriptIds = new Set();
-      const collectUniqueScripts = (list) => {
+      const pushUniqueScripts = (list) => {
         if (!Array.isArray(list)) return;
         for (const s of list) {
           if (!s || typeof s !== "object") continue;
@@ -1791,17 +1779,28 @@ const handleDiscordInteraction = async (interaction) => {
         }
       };
 
-      if (guildOwnerId) {
-        collectUniqueScripts(getScriptsForGuild(guildId, guildOwnerId));
+      const rawGuildOwnerId = guildId ? resolveOwnerDiscordIdForGuild(guildId) : "";
+      if (rawGuildOwnerId && APP_STATE.accounts && APP_STATE.accounts[rawGuildOwnerId]) {
+        pushUniqueScripts(APP_STATE.accounts[rawGuildOwnerId].scripts);
       }
-      if (actorId && actorId !== guildOwnerId) {
-        collectUniqueScripts(getScriptsForGuild(guildId, actorId));
+      if (actorId && APP_STATE.accounts && APP_STATE.accounts[actorId]) {
+        pushUniqueScripts(APP_STATE.accounts[actorId].scripts);
       }
-      if (candidateScripts.length === 0 && guildId && APP_STATE.tenants && APP_STATE.tenants[guildId]) {
-        collectUniqueScripts(APP_STATE.tenants[guildId].scripts);
+      if (guildId && APP_STATE.tenants && APP_STATE.tenants[guildId]) {
+        pushUniqueScripts(APP_STATE.tenants[guildId].scripts);
       }
       if (candidateScripts.length === 0) {
-        collectUniqueScripts(getAllKnownScriptsAcrossState(guildId, effectiveOwnerId));
+        if (APP_STATE.accounts && typeof APP_STATE.accounts === "object") {
+          for (const accRec of Object.values(APP_STATE.accounts)) {
+            if (accRec) pushUniqueScripts(accRec.scripts);
+          }
+        }
+        if (APP_STATE.tenants && typeof APP_STATE.tenants === "object") {
+          for (const tRec of Object.values(APP_STATE.tenants)) {
+            if (tRec) pushUniqueScripts(tRec.scripts);
+          }
+        }
+        pushUniqueScripts(APP_STATE.scripts);
       }
 
       const filteredChoices = candidateScripts
@@ -1822,9 +1821,23 @@ const handleDiscordInteraction = async (interaction) => {
           choices: filteredChoices
         }
       });
-      return;
-    }
+    } catch (_acErr) {}
+    return;
+  }
 
+  const guildOwnerId = guildId ? resolveOwnerDiscordIdForGuild(guildId) : "";
+  const effectiveOwnerId = guildOwnerId || actorId || "";
+
+  if (guildId && actorId && !guildOwnerId) {
+    const tRec = getTenantRecordByGuildId(guildId, true, actorId);
+    if (tRec && !tRec.ownerDiscordId) {
+      tRec.ownerDiscordId = actorId;
+      syncAccountAndTenant(actorId, guildId);
+      saveAppStateToDisk();
+    }
+  }
+
+  try {
     if (interactionType === 2) {
       const cmdName = sanitizeText(interaction.data && interaction.data.name, "").toLowerCase();
       const optionsArr = Array.isArray(interaction.data && interaction.data.options)
