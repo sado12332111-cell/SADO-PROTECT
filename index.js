@@ -1105,8 +1105,19 @@ const getPublicServiceBaseUrl = () => {
 
 const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+let DISCORD_REST_BLOCKED_UNTIL = 0;
+
 const discordApiRequest = (endpointPath, method = "GET", bodyPayload = null, overrideToken = "") => {
   return new Promise((resolve, reject) => {
+    if (
+      Date.now() < DISCORD_REST_BLOCKED_UNTIL &&
+      !String(endpointPath).startsWith("/interactions/")
+    ) {
+      const e = new Error("Discord REST temporarily paused (IP rate-limit block). Waiting before retry.");
+      e.statusCode = 429;
+      reject(e);
+      return;
+    }
     const botToken = overrideToken || resolveDiscordBotToken();
     if (!botToken) {
       reject(new Error("DISCORD_BOT_TOKEN is not configured."));
@@ -1158,6 +1169,14 @@ const discordApiRequest = (endpointPath, method = "GET", bodyPayload = null, ove
           const err = new Error(errMsg);
           err.statusCode = res.statusCode;
           err.retryAfterSec = retryAfterSec;
+          if (res.statusCode === 429) {
+            const globalBlock =
+              typeof parsed === "string" ||
+              (parsed && typeof parsed === "object" && (parsed.global || /blocked|global/i.test(String(parsed.message || ""))));
+            const waitSec = Math.max(retryAfterSec || 0, globalBlock ? 300 : 5);
+            DISCORD_REST_BLOCKED_UNTIL = Date.now() + waitSec * 1000;
+            console.error(`[discord-rest] 429 on ${method} ${endpointPath} -> pausing REST calls for ${waitSec}s`);
+          }
           reject(err);
         }
       });
@@ -1501,23 +1520,31 @@ const exchangeOAuthCodeForDiscordAccount = async (code, redirectUri) => {
   return null;
 };
 
+const GUILD_INFO_CACHE = new Map();
+
 const fetchGuildInfoFromDiscord = async (guildId) => {
   const cleanId = sanitizeSnowflakeId(guildId);
   if (!cleanId) return null;
+
+  const cached = GUILD_INFO_CACHE.get(cleanId);
+  if (cached && cached.until > Date.now()) return cached.value;
 
   try {
     const res = await discordApiRequest(`/guilds/${cleanId}`, "GET");
     if (res && res.data && res.data.id) {
       const realName = sanitizeText(res.data.name, "");
       if (realName) {
-        return {
+        const value = {
           id: String(res.data.id),
           name: realName,
           icon: res.data.icon || ""
         };
+        GUILD_INFO_CACHE.set(cleanId, { value, until: Date.now() + 10 * 60 * 1000 });
+        return value;
       }
     }
   } catch (_err) {}
+  GUILD_INFO_CACHE.set(cleanId, { value: null, until: Date.now() + 2 * 60 * 1000 });
   return null;
 };
 
@@ -3482,6 +3509,7 @@ const startDiscordGatewayListener = () => {
 
       if (eventName === "READY") {
         console.log("[gateway] READY - bot is connected and will receive commands");
+        BOT_RUNTIME.reconnectAttempts = 0;
         BOT_RUNTIME.connected = true;
         BOT_RUNTIME.sessionId = String(eventData.session_id || "");
         BOT_RUNTIME.resumeGatewayUrl = eventData.resume_gateway_url
@@ -3532,9 +3560,12 @@ const startDiscordGatewayListener = () => {
     if (BOT_RUNTIME.reconnectTimer) {
       clearTimeout(BOT_RUNTIME.reconnectTimer);
     }
+    BOT_RUNTIME.reconnectAttempts = (BOT_RUNTIME.reconnectAttempts || 0) + 1;
+    const backoffMs = Math.min(60000, 3000 * Math.pow(2, Math.min(BOT_RUNTIME.reconnectAttempts - 1, 5)));
+    console.error(`[gateway] reconnecting in ${Math.round(backoffMs / 1000)}s (attempt ${BOT_RUNTIME.reconnectAttempts})`);
     BOT_RUNTIME.reconnectTimer = setTimeout(() => {
       startDiscordGatewayListener();
-    }, 3000);
+    }, backoffMs);
   });
 
   socket.on("error", (err) => {
