@@ -5904,6 +5904,21 @@ const createHttpServer = () => {
           res.end(`warn("[SADO PROTECT] ${safeReason}")`);
         };
 
+        const logLoaderKick = (reason) => {
+          try {
+            console.error(
+              `[loader-kick] reason="${reason}" ` +
+                `script=${cleanRequestedScript || "-"} ` +
+                `providedKey=${providedKey || "-"} providedUid=${providedUid || "-"} providedGid=${providedGid || "-"} ` +
+                `matchedGuildId=${matchedGuildId || "-"} matchedOwnerId=${matchedOwnerId || "-"} ` +
+                `matchedKey.code=${(matchedKey && matchedKey.code) || "-"} matchedKey.claimedBy=${(matchedKey && matchedKey.claimedBy) || "-"} ` +
+                `matchedKey.revoked=${Boolean(matchedKey && matchedKey.revoked)} matchedKey.scriptId=${(matchedKey && matchedKey.scriptId) || "-"} ` +
+                `wlEntry.discordId=${(wlEntry && wlEntry.discordId) || "-"} wlEntry.keyCode=${(wlEntry && wlEntry.keyCode) || "-"} wlEntry.scriptId=${(wlEntry && wlEntry.scriptId) || "-"} ` +
+                `freeMode=${activeFreeModeForLoader} ip=${clientIpRaw || "-"} effectiveHwid=${effectiveHwid ? effectiveHwid.slice(0, 20) : "-"}`
+            );
+          } catch (_e) {}
+        };
+
         const sendLuaKick = (kickReason) => {
           const safeKick = String(kickReason || "HWID is bound to another device!")
             .replace(/\\/g, "\\\\")
@@ -6071,6 +6086,7 @@ const createHttpServer = () => {
         }
 
         if (matchedKey && matchedKey.revoked && !activeFreeModeForLoader) {
+          logLoaderKick("Your license key has been deactivated by the owner!");
           sendLuaKick("Your license key has been deactivated by the owner!");
           return;
         }
@@ -6079,11 +6095,13 @@ const createHttpServer = () => {
           !activeFreeModeForLoader &&
           ((matchedKey && isKeyOrWlRecordExpired(matchedKey)) || (wlEntry && isKeyOrWlRecordExpired(wlEntry)))
         ) {
+          logLoaderKick("Your license key has expired! Please renew your key.");
           sendLuaKick("Your license key has expired! Please renew your key.");
           return;
         }
 
         if (!matchedKey && !wlEntry && !activeFreeModeForLoader) {
+          logLoaderKick("No active whitelist or valid key found for this script!");
           sendLuaKick("No active whitelist or valid key found for this script!");
           return;
         }
@@ -6115,6 +6133,7 @@ const createHttpServer = () => {
           effectiveUid &&
           String(matchedKey.claimedBy) !== effectiveUid
         ) {
+          logLoaderKick("This key is bound to another Discord ID!");
           sendLuaKick("This key is bound to another Discord ID!");
           return;
         }
@@ -6126,6 +6145,7 @@ const createHttpServer = () => {
           effectiveUid &&
           String(wlEntry.discordId) !== effectiveUid
         ) {
+          logLoaderKick("This whitelist entry belongs to another Discord ID!");
           sendLuaKick("This whitelist entry belongs to another Discord ID!");
           return;
         }
@@ -6164,6 +6184,10 @@ const createHttpServer = () => {
               matchedKey.lockedHwid = lockIdToSave;
               matchedKey.lastBoundAt = new Date().toISOString();
             }
+            console.log(
+              `[loader-bind] FIRST BIND uid=${effectiveUid || "-"} key=${effectiveKey} ip=${clientIpRaw || "-"} ` +
+                `hwid=${lockIdToSave.slice(0, 20)} script=${cleanRequestedScript || "-"} wlEntry=${Boolean(wlEntry)} matchedKey=${Boolean(matchedKey)}`
+            );
             appendAuditLog(
               "HWID_BOUND_FIRST_RUN",
               `UserID=${effectiveUid || "-"} Key=${effectiveKey} -> ${lockIdToSave.slice(0, 14)}`,
@@ -6177,6 +6201,7 @@ const createHttpServer = () => {
               matchedGuildId,
               matchedOwnerId
             );
+            logLoaderKick("HWID is locked to another device! Please Reset HWID to re-bind.");
             sendLuaKick("HWID is locked to another device! Please Reset HWID to re-bind.");
             return;
           }
