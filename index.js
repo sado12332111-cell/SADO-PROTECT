@@ -104,6 +104,60 @@ const normalizePanelDesign = (rawDesign) => {
   };
 };
 
+const DEFAULT_FREE_MODE = {
+  enabled: false,
+  scriptId: "",
+  durationPreset: "1h",
+  durationLabel: "1 Hour",
+  expiresAt: "",
+  enabledBy: "",
+  updatedAt: ""
+};
+
+const normalizeFreeModeState = (rawFm) => {
+  const src = rawFm && typeof rawFm === "object" ? rawFm : {};
+  let enabled = Boolean(src.enabled);
+  const expiresAt = sanitizeText(src.expiresAt, "");
+  if (enabled && expiresAt) {
+    const expMs = Date.parse(expiresAt);
+    if (Number.isFinite(expMs) && expMs <= Date.now()) {
+      enabled = false;
+    }
+  }
+  return {
+    enabled,
+    scriptId: sanitizeText(src.scriptId, ""),
+    durationPreset: sanitizeText(src.durationPreset, "1h"),
+    durationLabel: sanitizeText(src.durationLabel, "1 Hour"),
+    expiresAt: enabled ? expiresAt : "",
+    enabledBy: sanitizeText(src.enabledBy, ""),
+    updatedAt: sanitizeText(src.updatedAt, "")
+  };
+};
+
+const isFreeModeActiveForScript = (fmObj, targetScriptId = "") => {
+  const fm = normalizeFreeModeState(fmObj);
+  if (!fm.enabled) return false;
+  if (!fm.scriptId || !targetScriptId) return true;
+  return String(fm.scriptId) === String(targetScriptId);
+};
+
+const formatFreeModeRemaining = (fmObj) => {
+  const fm = normalizeFreeModeState(fmObj);
+  if (!fm.enabled) return "Inactive";
+  if (!fm.expiresAt) return "Active";
+  const expMs = Date.parse(fm.expiresAt);
+  if (!Number.isFinite(expMs)) return fm.durationLabel || "Active";
+  const diff = expMs - Date.now();
+  if (diff <= 0) return "Expired";
+  const mins = Math.ceil(diff / 60000);
+  if (mins < 60) return `${mins} min(s) left`;
+  const hrs = Math.ceil(diff / 3600000);
+  if (hrs < 48) return `${hrs} hour(s) left`;
+  const days = Math.ceil(diff / 86400000);
+  return `${days} day(s) left`;
+};
+
 const buildProtectedVmLuaPayload = (
   sourceLuaText,
   safeKeyEsc,
@@ -147,7 +201,6 @@ const buildProtectedVmLuaPayload = (
   const vStateReg = v();
   const vPc = v();
 
-  // Dinamik 256-baytlıq S-Box generasiyası (Kingmor səviyyəli baytkod qarışdırma)
   const sbox = Array.from({ length: 256 }, (_, idx) => idx);
   for (let i = 255; i > 0; i--) {
     const j = crypto.randomBytes(2).readUInt16BE(0) % (i + 1);
@@ -346,6 +399,7 @@ const createEmptyAccountWorkspace = (discordId = "", guildId = "") => {
     panelChannelId: "",
     activePlan: "free",
     activeApiKeyCode: "",
+    freeMode: normalizeFreeModeState(DEFAULT_FREE_MODE),
     scripts: [],
     keys: [],
     whitelist: [],
@@ -493,6 +547,7 @@ const getAccountWorkspace = (discordId = "", guildId = "", createIfMissing = tru
   acc.panelChannelId = sanitizeSnowflakeId(acc.panelChannelId || "");
   acc.activePlan = normalizePlanId(acc.activePlan || "free");
   acc.activeApiKeyCode = sanitizeText(acc.activeApiKeyCode, "");
+  acc.freeMode = normalizeFreeModeState(acc.freeMode);
   acc.scripts = Array.isArray(acc.scripts) ? acc.scripts : [];
   acc.keys = Array.isArray(acc.keys) ? acc.keys : [];
   acc.whitelist = Array.isArray(acc.whitelist) ? acc.whitelist : [];
@@ -573,6 +628,7 @@ const getTenantRecordByGuildId = (guildId, createIfMissing = true, ownerDiscordI
       botAddedBy: null,
       activePlan: ownerAcc ? normalizePlanId(ownerAcc.activePlan) : "free",
       activeApiKeyCode: ownerAcc ? sanitizeText(ownerAcc.activeApiKeyCode, "") : "",
+      freeMode: normalizeFreeModeState(ownerAcc ? ownerAcc.freeMode : DEFAULT_FREE_MODE),
       scripts: ownerAcc ? ownerAcc.scripts : [],
       keys: ownerAcc ? ownerAcc.keys : [],
       whitelist: ownerAcc ? ownerAcc.whitelist : [],
@@ -595,6 +651,7 @@ const getTenantRecordByGuildId = (guildId, createIfMissing = true, ownerDiscordI
       rec.botAddedBy && typeof rec.botAddedBy === "object" ? rec.botAddedBy : null;
     rec.activePlan = normalizePlanId(rec.activePlan || "free");
     rec.activeApiKeyCode = sanitizeText(rec.activeApiKeyCode, "");
+    rec.freeMode = normalizeFreeModeState(rec.freeMode);
     rec.scripts = Array.isArray(rec.scripts) ? rec.scripts : [];
     rec.keys = Array.isArray(rec.keys) ? rec.keys : [];
     rec.whitelist = Array.isArray(rec.whitelist) ? rec.whitelist : [];
@@ -648,6 +705,12 @@ const syncAccountAndTenant = (ownerDiscordId = "", guildId = "") => {
         } else if (tenant.activeApiKeyCode && !acc.activeApiKeyCode) {
           acc.activeApiKeyCode = tenant.activeApiKeyCode;
         }
+        const accFm = normalizeFreeModeState(acc.freeMode);
+        const tenFm = normalizeFreeModeState(tenant.freeMode);
+        const activeFm = accFm.enabled ? accFm : tenFm.enabled ? tenFm : accFm;
+        acc.freeMode = activeFm;
+        tenant.freeMode = activeFm;
+
         acc.scripts = mergeUniqueRecordsByKey(
           acc.scripts,
           tenant.scripts,
@@ -678,6 +741,43 @@ const syncAccountAndTenant = (ownerDiscordId = "", guildId = "") => {
       }
     }
   }
+};
+
+const getFreeModeForWorkspace = (guildId = "", ownerDiscordId = "") => {
+  const cleanUid = sanitizeSnowflakeId(ownerDiscordId || "");
+  const cleanGid = sanitizeSnowflakeId(guildId || "");
+  const acc = cleanUid ? getAccountWorkspace(cleanUid, cleanGid, false) : null;
+  const tenant = cleanGid ? getTenantRecordByGuildId(cleanGid, false, cleanUid) : null;
+  if (acc && acc.freeMode) {
+    const norm = normalizeFreeModeState(acc.freeMode);
+    if (acc.freeMode.enabled && !norm.enabled) {
+      acc.freeMode = norm;
+      if (tenant) tenant.freeMode = norm;
+      saveAppStateToDisk();
+    }
+    return norm;
+  }
+  if (tenant && tenant.freeMode) {
+    const norm = normalizeFreeModeState(tenant.freeMode);
+    if (tenant.freeMode.enabled && !norm.enabled) {
+      tenant.freeMode = norm;
+      saveAppStateToDisk();
+    }
+    return norm;
+  }
+  return normalizeFreeModeState(DEFAULT_FREE_MODE);
+};
+
+const setFreeModeForWorkspace = (guildId = "", ownerDiscordId = "", nextFreeMode = {}) => {
+  const cleanUid = sanitizeSnowflakeId(ownerDiscordId || "");
+  const cleanGid = sanitizeSnowflakeId(guildId || "");
+  const norm = normalizeFreeModeState(nextFreeMode);
+  const acc = cleanUid ? getAccountWorkspace(cleanUid, cleanGid, true) : null;
+  const tenant = cleanGid ? getTenantRecordByGuildId(cleanGid, true, cleanUid) : null;
+  if (acc) acc.freeMode = norm;
+  if (tenant) tenant.freeMode = norm;
+  saveAppStateToDisk();
+  return norm;
 };
 
 const fetchDiscordUserProfile = async (userId) => {
@@ -792,8 +892,10 @@ const resolveDurationPresetMeta = (rawPreset = "lifetime") => {
     "1h": { id: "1h", label: "1 Hour", hours: 1, ms: 1 * 3600 * 1000 },
     "3h": { id: "3h", label: "3 Hours", hours: 3, ms: 3 * 3600 * 1000 },
     "5h": { id: "5h", label: "5 Hours", hours: 5, ms: 5 * 3600 * 1000 },
+    "12h": { id: "12h", label: "12 Hours", hours: 12, ms: 12 * 3600 * 1000 },
     "1d": { id: "1d", label: "1 Day", hours: 24, ms: 24 * 3600 * 1000 },
     "3d": { id: "3d", label: "3 Days", hours: 72, ms: 72 * 3600 * 1000 },
+    "5d": { id: "5d", label: "5 Days", hours: 120, ms: 120 * 3600 * 1000 },
     "7d": { id: "7d", label: "7 Days", hours: 168, ms: 168 * 3600 * 1000 },
     "1m": { id: "1m", label: "1 Month", hours: 720, ms: 30 * 24 * 3600 * 1000 },
     lifetime: { id: "lifetime", label: "Lifetime", hours: 0, ms: 0 }
@@ -1798,6 +1900,98 @@ const handleDiscordInteraction = async (interaction) => {
         return;
       }
 
+      if (cmdName === "freemode") {
+        if (!isAdminOrOwnerUser(guildId, actorId)) {
+          await respondToDiscordInteraction(interactionId, interactionToken, {
+            type: 4,
+            data: {
+              content: `❌ You do not have permission to manage Free Mode (ID: \`${actorId}\`).`,
+              flags: 64
+            }
+          });
+          return;
+        }
+
+        const modeAction = sanitizeText(String(getOpt("mode") || "on"), "on").toLowerCase();
+        const durationChoice = sanitizeText(String(getOpt("duration") || "1h"), "1h").toLowerCase();
+        const chosenScriptRaw = sanitizeText(String(getOpt("script") || ""), "");
+        const scopedScripts = getScriptsForGuild(guildId, effectiveOwnerId);
+        const matchedScript = chosenScriptRaw
+          ? scopedScripts.find(
+              (s) =>
+                String(s.id || "") === chosenScriptRaw ||
+                sanitizeText(s.name, "").toLowerCase() === chosenScriptRaw.toLowerCase()
+            ) || null
+          : null;
+
+        if (chosenScriptRaw && !matchedScript) {
+          await respondToDiscordInteraction(interactionId, interactionToken, {
+            type: 4,
+            data: {
+              content: `❌ Script \`${chosenScriptRaw}\` was not found in your dashboard.`,
+              flags: 64
+            }
+          });
+          return;
+        }
+
+        if (modeAction === "off" || modeAction === "disable") {
+          const disabledFm = setFreeModeForWorkspace(guildId, effectiveOwnerId, {
+            enabled: false,
+            scriptId: "",
+            durationPreset: "1h",
+            durationLabel: "1 Hour",
+            expiresAt: "",
+            enabledBy: actorId,
+            updatedAt: new Date().toISOString()
+          });
+          appendAuditLog("FREEMODE_OFF", `By=${actorId}`, guildId, effectiveOwnerId);
+          await respondToDiscordInteraction(interactionId, interactionToken, {
+            type: 4,
+            data: {
+              content: `🔒 **Free Mode Disabled!**\nOnly whitelisted users or valid license key holders can access the script now.`,
+              flags: 64
+            }
+          });
+          return;
+        }
+
+        const durMeta = resolveDurationPresetMeta(
+          durationChoice === "lifetime" ? "1h" : durationChoice
+        );
+        const expiresAt =
+          durMeta.ms > 0 ? new Date(Date.now() + durMeta.ms).toISOString() : "";
+        const enabledFm = setFreeModeForWorkspace(guildId, effectiveOwnerId, {
+          enabled: true,
+          scriptId: matchedScript ? String(matchedScript.id) : "",
+          durationPreset: durMeta.id,
+          durationLabel: durMeta.label,
+          expiresAt,
+          enabledBy: actorId,
+          updatedAt: new Date().toISOString()
+        });
+
+        appendAuditLog(
+          "FREEMODE_ON",
+          `Duration=${durMeta.label} Script=${matchedScript ? matchedScript.name : "All"} By=${actorId}`,
+          guildId,
+          effectiveOwnerId
+        );
+
+        await respondToDiscordInteraction(interactionId, interactionToken, {
+          type: 4,
+          data: {
+            content:
+              `🎉 **Free Mode Enabled!**\n` +
+              `• **Duration:** \`${durMeta.label}\` (${formatFreeModeRemaining(enabledFm)})\n` +
+              `• **Target Script:** \`${matchedScript ? matchedScript.name : "All Scripts"}\`\n` +
+              `Everyone can now click **Get Script** on the panel and use the script without a key!`,
+            flags: 64
+          }
+        });
+        return;
+      }
+
       if (cmdName === "key") {
         const inputKey = sanitizeText(String(getOpt("key") || ""), "").toUpperCase();
         if (!inputKey) {
@@ -2324,18 +2518,16 @@ const handleDiscordInteraction = async (interaction) => {
         const nextWl = wl.filter((w) => !shouldRemoveWlEntry(w));
 
         let keysUpdatedCount = 0;
-        const nextKeys = keys.filter((k) => {
-          if (!k || typeof k !== "object") return false;
+        for (const k of keys) {
+          if (!k || typeof k !== "object") continue;
           const codeUp = String(k.code || "").toUpperCase();
           const claimedMatch = memberIdsToRemove.has(String(k.claimedBy || ""));
           const recSid = sanitizeText(k.scriptId, "");
           const scriptMatch = !matchedScript || !recSid || recSid === String(matchedScript.id || "");
           if (removedKeyCodes.has(codeUp) || (claimedMatch && scriptMatch)) {
             keysUpdatedCount++;
-            return false;
           }
-          return true;
-        });
+        }
 
         const removedCount = Math.max(wl.length - nextWl.length, keysUpdatedCount);
 
@@ -2509,6 +2701,9 @@ const handleDiscordInteraction = async (interaction) => {
       if (baseId === "btn_get_script") {
         let resolvedOwnerForScript = effectiveOwnerId;
         let resolvedGuildForScript = guildId;
+        const workspaceFm = getFreeModeForWorkspace(guildId, effectiveOwnerId);
+        const freeModeGranted = isFreeModeActiveForScript(workspaceFm, boundScriptId);
+
         let accessInfo = getUserAccessSummary(
           guildId,
           actorId,
@@ -2516,7 +2711,7 @@ const handleDiscordInteraction = async (interaction) => {
           boundScriptId
         );
 
-        if (!accessInfo.hasAccess && APP_STATE.accounts && typeof APP_STATE.accounts === "object") {
+        if (!freeModeGranted && !accessInfo.hasAccess && APP_STATE.accounts && typeof APP_STATE.accounts === "object") {
           for (const [accUid, accRec] of Object.entries(APP_STATE.accounts)) {
             if (!accRec) continue;
             const tryInfo = getUserAccessSummary(
@@ -2534,7 +2729,7 @@ const handleDiscordInteraction = async (interaction) => {
           }
         }
 
-        if (!accessInfo.hasAccess && APP_STATE.tenants && typeof APP_STATE.tenants === "object") {
+        if (!freeModeGranted && !accessInfo.hasAccess && APP_STATE.tenants && typeof APP_STATE.tenants === "object") {
           for (const [tGid, tRec] of Object.entries(APP_STATE.tenants)) {
             if (!tRec) continue;
             const tOwner = sanitizeSnowflakeId(tRec.ownerDiscordId || effectiveOwnerId);
@@ -2569,10 +2764,11 @@ const handleDiscordInteraction = async (interaction) => {
             : null);
 
         const isExplicitlyWhitelisted = Boolean(
-          (activeWlEntry &&
-            !isKeyOrWlRecordExpired(activeWlEntry) &&
-            String(activeWlEntry.discordId || "") === actorId &&
-            doesRecordMatchTargetScript(activeWlEntry.scriptId, boundScriptId)) ||
+          freeModeGranted ||
+            (activeWlEntry &&
+              !isKeyOrWlRecordExpired(activeWlEntry) &&
+              String(activeWlEntry.discordId || "") === actorId &&
+              doesRecordMatchTargetScript(activeWlEntry.scriptId, boundScriptId)) ||
             (activeKeyEntry &&
               !activeKeyEntry.revoked &&
               !isKeyOrWlRecordExpired(activeKeyEntry) &&
@@ -2580,7 +2776,7 @@ const handleDiscordInteraction = async (interaction) => {
               doesRecordMatchTargetScript(activeKeyEntry.scriptId, boundScriptId))
         );
 
-        if (!accessInfo.hasAccess || !isExplicitlyWhitelisted) {
+        if ((!accessInfo.hasAccess && !freeModeGranted) || !isExplicitlyWhitelisted) {
           const boundScriptObj = boundScriptId
             ? scopedScripts.find((s) => s.id === boundScriptId)
             : null;
@@ -2599,26 +2795,31 @@ const handleDiscordInteraction = async (interaction) => {
 
         const chosenScriptId =
           boundScriptId ||
-          (activeWlEntry && activeWlEntry.scriptId) ||
+          (freeModeGranted && workspaceFm.scriptId) ||
+          (activeWlEntry && accessInfo.userWl.scriptId) ||
           (activeKeyEntry && activeKeyEntry.scriptId) ||
           "";
+
+        const keyToPass =
+          accessInfo.activeKeyCode || (freeModeGranted ? "FREEMODE" : "");
 
         const built = getScriptContentForUser(
           resolvedGuildForScript,
           actorId,
           chosenScriptId,
-          accessInfo.activeKeyCode,
+          keyToPass,
           getPublicServiceBaseUrl(),
           resolvedOwnerForScript
         );
 
         const copyCustomId = buildSafeCustomId("btn_copy_script", chosenScriptId);
+        const fmBadge = freeModeGranted && !accessInfo.hasAccess ? " • 🎉 Free Mode" : "";
 
         await respondToDiscordInteraction(interactionId, interactionToken, {
           type: 4,
           data: {
             content:
-              `📜 **${built.scriptName}** (ID: \`${actorId}\`)\n` +
+              `📜 **${built.scriptName}** (ID: \`${actorId}\`${fmBadge})\n` +
               `\`\`\`lua\n${built.code}\n\`\`\`\n` +
               `Click **Copy Script** below to get the raw copyable loader.`,
             components: [
@@ -2642,13 +2843,15 @@ const handleDiscordInteraction = async (interaction) => {
       }
 
       if (baseId === "btn_copy_script") {
+        const workspaceFm = getFreeModeForWorkspace(guildId, effectiveOwnerId);
+        const freeModeGranted = isFreeModeActiveForScript(workspaceFm, boundScriptId);
         const accessInfo = getUserAccessSummary(
           guildId,
           actorId,
           effectiveOwnerId,
           boundScriptId
         );
-        if (!accessInfo.hasAccess) {
+        if (!accessInfo.hasAccess && !freeModeGranted) {
           await respondToDiscordInteraction(interactionId, interactionToken, {
             type: 4,
             data: {
@@ -2661,15 +2864,19 @@ const handleDiscordInteraction = async (interaction) => {
 
         const chosenScriptId =
           boundScriptId ||
+          (freeModeGranted && workspaceFm.scriptId) ||
           (accessInfo.userWl && accessInfo.userWl.scriptId) ||
           (accessInfo.userKeyObj && accessInfo.userKeyObj.scriptId) ||
           "";
+
+        const keyToPass =
+          accessInfo.activeKeyCode || (freeModeGranted ? "FREEMODE" : "");
 
         const built = getScriptContentForUser(
           guildId,
           actorId,
           chosenScriptId,
-          accessInfo.activeKeyCode,
+          keyToPass,
           getPublicServiceBaseUrl(),
           effectiveOwnerId
         );
@@ -2741,6 +2948,8 @@ const handleDiscordInteraction = async (interaction) => {
       }
 
       if (baseId === "btn_stats") {
+        const workspaceFm = getFreeModeForWorkspace(guildId, effectiveOwnerId);
+        const freeModeGranted = isFreeModeActiveForScript(workspaceFm, boundScriptId);
         const accessInfo = getUserAccessSummary(
           guildId,
           actorId,
@@ -2753,15 +2962,20 @@ const handleDiscordInteraction = async (interaction) => {
             "",
           ""
         );
+        const statusText = accessInfo.hasAccess
+          ? "Active ✅"
+          : freeModeGranted
+            ? `Free Mode 🎉 (${formatFreeModeRemaining(workspaceFm)})`
+            : "Inactive ❌";
         await respondToDiscordInteraction(interactionId, interactionToken, {
           type: 4,
           data: {
             content:
               `📊 **Your Statistics**\n` +
               `• **Discord ID:** \`${actorId}\`\n` +
-              `• **Status:** ${accessInfo.hasAccess ? "Active ✅" : "Inactive ❌"}\n` +
-              `• **Key:** \`${accessInfo.activeKeyCode || "None"}\`\n` +
-              `• **Duration:** ${accessInfo.durationLabel}\n` +
+              `• **Status:** ${statusText}\n` +
+              `• **Key:** \`${accessInfo.activeKeyCode || (freeModeGranted ? "FREEMODE" : "None")}\`\n` +
+              `• **Duration:** ${accessInfo.hasAccess ? accessInfo.durationLabel : freeModeGranted ? formatFreeModeRemaining(workspaceFm) : "None"}\n` +
               `• **HWID:** \`${boundHwid ? `${boundHwid.slice(0, 14)}...` : "Unbound"}\`\n` +
               `• **Reset Count:** \`${accessInfo.resetCount}\``,
             flags: 64
@@ -2974,6 +3188,41 @@ const buildSlashCommandsPayload = () => {
       description: "Send the license and script panel to the current channel",
       type: 1,
       options: [scriptOption(false)]
+    },
+    {
+      name: "freemode",
+      description: "Enable or disable Free Mode for everyone for a set duration",
+      type: 1,
+      options: [
+        {
+          name: "mode",
+          description: "Enable or disable Free Mode",
+          type: 3,
+          required: true,
+          choices: [
+            { name: "Enable (ON)", value: "on" },
+            { name: "Disable (OFF)", value: "off" }
+          ]
+        },
+        {
+          name: "duration",
+          description: "How long Free Mode stays active",
+          type: 3,
+          required: false,
+          choices: [
+            { name: "1 Hour", value: "1h" },
+            { name: "3 Hours", value: "3h" },
+            { name: "5 Hours", value: "5h" },
+            { name: "12 Hours", value: "12h" },
+            { name: "1 Day", value: "1d" },
+            { name: "3 Days", value: "3d" },
+            { name: "5 Days", value: "5d" },
+            { name: "7 Days", value: "7d" },
+            { name: "1 Month", value: "1m" }
+          ]
+        },
+        scriptOption(false)
+      ]
     },
     {
       name: "key",
@@ -3329,6 +3578,7 @@ const buildPublicSnapshotPayload = async (
         scriptCount: 0,
         activeApiKeyCode: ""
       },
+      freeMode: normalizeFreeModeState(DEFAULT_FREE_MODE),
       plansCatalog: Object.values(PLAN_CONFIGS),
       scripts: [],
       keys: [],
@@ -3387,6 +3637,7 @@ const buildPublicSnapshotPayload = async (
   const wlList = getWhitelistForGuild(cleanGuildId, sessionUid);
   const blList = getBlacklistForGuild(cleanGuildId, sessionUid);
   const panelDesign = getPanelDesignForGuild(cleanGuildId, sessionUid);
+  const freeModeObj = getFreeModeForWorkspace(cleanGuildId, sessionUid);
 
   const logsList = acc ? acc.auditLogs || [] : [];
 
@@ -3425,6 +3676,10 @@ const buildPublicSnapshotPayload = async (
       scriptCount: scriptsList.length,
       activeApiKeyCode:
         (acc && acc.activeApiKeyCode) || (tenant && tenant.activeApiKeyCode) || ""
+    },
+    freeMode: {
+      ...freeModeObj,
+      remainingText: formatFreeModeRemaining(freeModeObj)
     },
     plansCatalog: Object.values(PLAN_CONFIGS),
     scripts: scriptsList,
@@ -3855,15 +4110,47 @@ const renderDashboardHtml = () => {
           </div>
 
           <div class="card">
-            <div class="card-title">📋 Recent Activity Logs</div>
-            <div style="max-height:220px;overflow:auto;">
-              <table>
-                <thead>
-                  <tr><th>Action</th><th>Details</th><th>Time</th></tr>
-                </thead>
-                <tbody id="auditLogsBody"></tbody>
-              </table>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+              <div class="card-title">🎉 Free Mode (Public Access)</div>
+              <span id="freeModeStatusPill" class="pill">Inactive</span>
             </div>
+            <div class="stat-label">Allow everyone on your panel to use the script without a key or whitelist for a limited time (also works via <code>/freemode</code> in Discord).</div>
+            <div class="field-group">
+              <label for="freeModeDurationSelect">Free Mode Duration</label>
+              <select id="freeModeDurationSelect">
+                <option value="1h">1 Hour</option>
+                <option value="3h">3 Hours</option>
+                <option value="5h">5 Hours</option>
+                <option value="12h">12 Hours</option>
+                <option value="1d">1 Day</option>
+                <option value="3d">3 Days</option>
+                <option value="5d">5 Days</option>
+                <option value="7d">7 Days</option>
+                <option value="1m">1 Month</option>
+              </select>
+            </div>
+            <div class="field-group">
+              <label for="freeModeScriptSelect">Target Script</label>
+              <select id="freeModeScriptSelect">
+                <option value="">All Scripts</option>
+              </select>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button id="enableFreeModeBtn" type="button" class="btn btn-success">🎉 Enable Free Mode</button>
+              <button id="disableFreeModeBtn" type="button" class="btn btn-danger">🔒 Disable Free Mode</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">📋 Recent Activity Logs</div>
+          <div style="max-height:220px;overflow:auto;">
+            <table>
+              <thead>
+                <tr><th>Action</th><th>Details</th><th>Time</th></tr>
+              </thead>
+              <tbody id="auditLogsBody"></tbody>
+            </table>
           </div>
         </div>
       </section>
@@ -4104,8 +4391,10 @@ const renderDashboardHtml = () => {
                 <option value="1h">1 Hour</option>
                 <option value="3h">3 Hours</option>
                 <option value="5h">5 Hours</option>
+                <option value="12h">12 Hours</option>
                 <option value="1d">1 Day</option>
                 <option value="3d">3 Days</option>
+                <option value="5d">5 Days</option>
                 <option value="7d">7 Days</option>
                 <option value="1m">1 Month</option>
                 <option value="lifetime" selected>Lifetime</option>
@@ -4519,6 +4808,22 @@ const renderDashboardHtml = () => {
       const keys = snap.keys || [];
       const wl = snap.whitelist || [];
       const bl = snap.blacklist || [];
+      const fm = snap.freeMode || {};
+
+      const fmPill = document.getElementById("freeModeStatusPill");
+      if (fmPill) {
+        if (fm.enabled) {
+          fmPill.className = "pill pill-ok";
+          fmPill.textContent = "ON • " + (fm.remainingText || fm.durationLabel || "Active");
+        } else {
+          fmPill.className = "pill";
+          fmPill.textContent = "Inactive";
+        }
+      }
+      const fmDurSel = document.getElementById("freeModeDurationSelect");
+      if (fmDurSel && fm.durationPreset && document.activeElement !== fmDurSel) {
+        fmDurSel.value = fm.durationPreset;
+      }
 
       const scriptsEl = document.getElementById("statScriptsCount");
       const keysEl = document.getElementById("statKeysCount");
@@ -4578,6 +4883,26 @@ const renderDashboardHtml = () => {
         panelScriptSelectEl.innerHTML = panelScriptOptionsHtml;
         if (prevSelectedPanelScript && scripts.some((s) => s.id === prevSelectedPanelScript)) {
           panelScriptSelectEl.value = prevSelectedPanelScript;
+        }
+      }
+
+      const freeModeScriptSelectEl = document.getElementById("freeModeScriptSelect");
+      if (freeModeScriptSelectEl) {
+        const prevFmScript = fm.scriptId || freeModeScriptSelectEl.value || "";
+        freeModeScriptSelectEl.innerHTML =
+          "<option value=''>All Scripts</option>" +
+          scripts
+            .map(
+              (s) =>
+                "<option value='" +
+                escapeHtmlClient(s.id) +
+                "'>" +
+                escapeHtmlClient(s.name) +
+                "</option>"
+            )
+            .join("");
+        if (prevFmScript && scripts.some((s) => s.id === prevFmScript)) {
+          freeModeScriptSelectEl.value = prevFmScript;
         }
       }
 
@@ -5011,6 +5336,38 @@ const renderDashboardHtml = () => {
               document.getElementById("headerGuildName").textContent = saveRes.guildName;
             }
             showToast("Server and channel settings saved");
+            await refreshDashboardSnapshot();
+          } catch (err) {
+            showToast(err.message);
+          }
+        };
+      }
+
+      const enableFreeModeBtn = document.getElementById("enableFreeModeBtn");
+      if (enableFreeModeBtn) {
+        enableFreeModeBtn.onclick = async () => {
+          try {
+            const durationPreset = document.getElementById("freeModeDurationSelect").value;
+            const scriptId = document.getElementById("freeModeScriptSelect").value;
+            const res = await apiRequest("/api/freemode", "POST", {
+              enabled: true,
+              durationPreset,
+              scriptId
+            });
+            showToast("Free Mode enabled (" + (res && res.freeMode ? res.freeMode.durationLabel : durationPreset) + ")");
+            await refreshDashboardSnapshot();
+          } catch (err) {
+            showToast(err.message);
+          }
+        };
+      }
+
+      const disableFreeModeBtn = document.getElementById("disableFreeModeBtn");
+      if (disableFreeModeBtn) {
+        disableFreeModeBtn.onclick = async () => {
+          try {
+            await apiRequest("/api/freemode", "POST", { enabled: false });
+            showToast("Free Mode disabled");
             await refreshDashboardSnapshot();
           } catch (err) {
             showToast(err.message);
@@ -5551,17 +5908,41 @@ const createHttpServer = () => {
                 String(w.keyCode || "").toUpperCase() === String(matchedKey.code || "").toUpperCase()))
         );
 
-        if (matchedKey && matchedKey.revoked) {
+        let activeFreeModeForLoader = isFreeModeActiveForScript(
+          getFreeModeForWorkspace(matchedGuildId, matchedOwnerId),
+          cleanRequestedScript
+        );
+
+        if (!activeFreeModeForLoader && cleanRequestedScript) {
+          if (APP_STATE.accounts && typeof APP_STATE.accounts === "object") {
+            for (const [accUid, accRec] of Object.entries(APP_STATE.accounts)) {
+              if (!accRec || !Array.isArray(accRec.scripts)) continue;
+              if (accRec.scripts.some((s) => s && s.id === cleanRequestedScript)) {
+                if (isFreeModeActiveForScript(accRec.freeMode, cleanRequestedScript)) {
+                  activeFreeModeForLoader = true;
+                  matchedOwnerId = accUid;
+                  matchedGuildId = matchedGuildId || sanitizeSnowflakeId(accRec.guildId);
+                  break;
+                }
+              }
+            }
+          }
+        }
+
+        if (matchedKey && matchedKey.revoked && !activeFreeModeForLoader) {
           sendLuaKick("Your license key has been deactivated by the owner!");
           return;
         }
 
-        if ((matchedKey && isKeyOrWlRecordExpired(matchedKey)) || (wlEntry && isKeyOrWlRecordExpired(wlEntry))) {
+        if (
+          !activeFreeModeForLoader &&
+          ((matchedKey && isKeyOrWlRecordExpired(matchedKey)) || (wlEntry && isKeyOrWlRecordExpired(wlEntry)))
+        ) {
           sendLuaKick("Your license key has expired! Please renew your key.");
           return;
         }
 
-        if (!matchedKey && !wlEntry) {
+        if (!matchedKey && !wlEntry && !activeFreeModeForLoader) {
           sendLuaKick("No active whitelist or valid key found for this script!");
           return;
         }
@@ -5571,7 +5952,9 @@ const createHttpServer = () => {
           (matchedKey && matchedKey.code) ||
           (wlEntry && wlEntry.keyCode && wlEntry.keyCode !== "MANUAL-WL"
             ? wlEntry.keyCode
-            : "SADO-ACTIVE-KEY");
+            : activeFreeModeForLoader
+              ? "FREEMODE"
+              : "SADO-ACTIVE-KEY");
         const effectiveUid =
           providedUid ||
           sanitizeSnowflakeId(
@@ -5585,6 +5968,7 @@ const createHttpServer = () => {
         }
 
         if (
+          !activeFreeModeForLoader &&
           matchedKey &&
           matchedKey.claimedBy &&
           effectiveUid &&
@@ -5594,63 +5978,71 @@ const createHttpServer = () => {
           return;
         }
 
-        if (wlEntry && wlEntry.discordId && effectiveUid && String(wlEntry.discordId) !== effectiveUid) {
+        if (
+          !activeFreeModeForLoader &&
+          wlEntry &&
+          wlEntry.discordId &&
+          effectiveUid &&
+          String(wlEntry.discordId) !== effectiveUid
+        ) {
           sendLuaKick("This whitelist entry belongs to another Discord ID!");
           return;
         }
 
-        if (!wlEntry && effectiveUid) {
-          wlEntry = {
-            discordId: effectiveUid,
-            tag: (matchedKey && matchedKey.claimedByTag) || `User_${effectiveUid}`,
-            keyCode: effectiveKey,
-            scriptId: cleanRequestedScript || (matchedKey && matchedKey.scriptId) || "",
-            hwid: "",
-            lockedHwid: "",
-            resetCount: 0,
-            addedAt: new Date().toISOString()
-          };
-          wlList.push(wlEntry);
-        }
-
-        const boundHwid = sanitizeText(
-          (wlEntry && (wlEntry.lockedHwid || wlEntry.hwid)) ||
-            (matchedKey && (matchedKey.lockedHwid || matchedKey.hwid)) ||
-            "",
-          ""
-        );
-
-        if (!boundHwid && hasExplicitDeviceHwid) {
-          const lockIdToSave = effectiveHwid;
-          if (wlEntry) {
-            wlEntry.hwid = lockIdToSave;
-            wlEntry.lockedHwid = lockIdToSave;
-            wlEntry.lastBoundAt = new Date().toISOString();
+        if (!activeFreeModeForLoader) {
+          if (!wlEntry && effectiveUid) {
+            wlEntry = {
+              discordId: effectiveUid,
+              tag: (matchedKey && matchedKey.claimedByTag) || `User_${effectiveUid}`,
+              keyCode: effectiveKey,
+              scriptId: cleanRequestedScript || (matchedKey && matchedKey.scriptId) || "",
+              hwid: "",
+              lockedHwid: "",
+              resetCount: 0,
+              addedAt: new Date().toISOString()
+            };
+            wlList.push(wlEntry);
           }
-          if (matchedKey) {
-            matchedKey.hwid = lockIdToSave;
-            matchedKey.lockedHwid = lockIdToSave;
-            matchedKey.lastBoundAt = new Date().toISOString();
-          }
-          appendAuditLog(
-            "HWID_BOUND_FIRST_RUN",
-            `UserID=${effectiveUid || "-"} Key=${effectiveKey} -> ${lockIdToSave.slice(0, 14)}`,
-            matchedGuildId,
-            matchedOwnerId
-          );
-        } else if (boundHwid && hasExplicitDeviceHwid && boundHwid !== effectiveHwid) {
-          appendAuditLog(
-            "HWID_MISMATCH_KICK",
-            `UserID=${effectiveUid || "-"} Key=${effectiveKey} blocked on another device`,
-            matchedGuildId,
-            matchedOwnerId
-          );
-          sendLuaKick("HWID is locked to another device! Please Reset HWID to re-bind.");
-          return;
-        }
 
-        syncAccountAndTenant(matchedOwnerId, matchedGuildId);
-        saveAppStateToDisk();
+          const boundHwid = sanitizeText(
+            (wlEntry && (wlEntry.lockedHwid || wlEntry.hwid)) ||
+              (matchedKey && (matchedKey.lockedHwid || matchedKey.hwid)) ||
+              "",
+            ""
+          );
+
+          if (!boundHwid && hasExplicitDeviceHwid) {
+            const lockIdToSave = effectiveHwid;
+            if (wlEntry) {
+              wlEntry.hwid = lockIdToSave;
+              wlEntry.lockedHwid = lockIdToSave;
+              wlEntry.lastBoundAt = new Date().toISOString();
+            }
+            if (matchedKey) {
+              matchedKey.hwid = lockIdToSave;
+              matchedKey.lockedHwid = lockIdToSave;
+              matchedKey.lastBoundAt = new Date().toISOString();
+            }
+            appendAuditLog(
+              "HWID_BOUND_FIRST_RUN",
+              `UserID=${effectiveUid || "-"} Key=${effectiveKey} -> ${lockIdToSave.slice(0, 14)}`,
+              matchedGuildId,
+              matchedOwnerId
+            );
+          } else if (boundHwid && hasExplicitDeviceHwid && boundHwid !== effectiveHwid) {
+            appendAuditLog(
+              "HWID_MISMATCH_KICK",
+              `UserID=${effectiveUid || "-"} Key=${effectiveKey} blocked on another device`,
+              matchedGuildId,
+              matchedOwnerId
+            );
+            sendLuaKick("HWID is locked to another device! Please Reset HWID to re-bind.");
+            return;
+          }
+
+          syncAccountAndTenant(matchedOwnerId, matchedGuildId);
+          saveAppStateToDisk();
+        }
 
         const scripts = getAllKnownScriptsAcrossState(matchedGuildId, matchedOwnerId);
         const targetScript =
@@ -5786,6 +6178,56 @@ const createHttpServer = () => {
           sessionUser
         );
         sendJsonResponse(res, 200, snapshot);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/freemode") {
+        if (!sessionUid) {
+          sendJsonResponse(res, 401, {
+            error: "Please log in with Discord first!"
+          });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const targetGuildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
+        const enabled = Boolean(body.enabled);
+        if (!enabled) {
+          const updatedFm = setFreeModeForWorkspace(targetGuildId, sessionUid, {
+            enabled: false,
+            scriptId: "",
+            durationPreset: "1h",
+            durationLabel: "1 Hour",
+            expiresAt: "",
+            enabledBy: sessionUid,
+            updatedAt: new Date().toISOString()
+          });
+          appendAuditLog("FREEMODE_OFF_WEB", `By=${sessionUid}`, targetGuildId, sessionUid);
+          sendJsonResponse(res, 200, { ok: true, freeMode: updatedFm });
+          return;
+        }
+
+        const durChoice = sanitizeText(String(body.durationPreset || "1h"), "1h").toLowerCase();
+        const durMeta = resolveDurationPresetMeta(durChoice === "lifetime" ? "1h" : durChoice);
+        const scriptId = sanitizeText(body.scriptId || "", "");
+        const expiresAt =
+          durMeta.ms > 0 ? new Date(Date.now() + durMeta.ms).toISOString() : "";
+
+        const updatedFm = setFreeModeForWorkspace(targetGuildId, sessionUid, {
+          enabled: true,
+          scriptId,
+          durationPreset: durMeta.id,
+          durationLabel: durMeta.label,
+          expiresAt,
+          enabledBy: sessionUid,
+          updatedAt: new Date().toISOString()
+        });
+        appendAuditLog(
+          "FREEMODE_ON_WEB",
+          `Duration=${durMeta.label} Script=${scriptId || "All"}`,
+          targetGuildId,
+          sessionUid
+        );
+        sendJsonResponse(res, 200, { ok: true, freeMode: updatedFm });
         return;
       }
 
