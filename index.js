@@ -1776,9 +1776,35 @@ const handleDiscordInteraction = async (interaction) => {
       const typedQuery = focusedOption
         ? String(focusedOption.value || "").trim().toLowerCase()
         : "";
-      const scopedScripts = getScriptsForGuild(guildId, effectiveOwnerId);
-      const filteredChoices = scopedScripts
-        .filter((s) => s && s.id && sanitizeText(s.name, ""))
+
+      const candidateScripts = [];
+      const seenScriptIds = new Set();
+      const collectUniqueScripts = (list) => {
+        if (!Array.isArray(list)) return;
+        for (const s of list) {
+          if (!s || typeof s !== "object") continue;
+          const sid = sanitizeText(s.id, "");
+          const sname = sanitizeText(s.name, "");
+          if (!sid || !sname || seenScriptIds.has(sid)) continue;
+          seenScriptIds.add(sid);
+          candidateScripts.push(s);
+        }
+      };
+
+      if (guildOwnerId) {
+        collectUniqueScripts(getScriptsForGuild(guildId, guildOwnerId));
+      }
+      if (actorId && actorId !== guildOwnerId) {
+        collectUniqueScripts(getScriptsForGuild(guildId, actorId));
+      }
+      if (candidateScripts.length === 0 && guildId && APP_STATE.tenants && APP_STATE.tenants[guildId]) {
+        collectUniqueScripts(APP_STATE.tenants[guildId].scripts);
+      }
+      if (candidateScripts.length === 0) {
+        collectUniqueScripts(getAllKnownScriptsAcrossState(guildId, effectiveOwnerId));
+      }
+
+      const filteredChoices = candidateScripts
         .filter((s) => {
           if (!typedQuery) return true;
           const n = sanitizeText(s.name, "").toLowerCase();
