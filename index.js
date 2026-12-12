@@ -1743,6 +1743,8 @@ const collectRoleMemberIdsSafe = async (guildId, roleId) => {
   return foundIds;
 };
 
+const NO_SCRIPT_CHOICE_VALUE = "__no_script__";
+
 const handleDiscordInteraction = async (interaction) => {
   if (!interaction || !interaction.id || !interaction.token) return;
   const interactionId = String(interaction.id);
@@ -1789,18 +1791,22 @@ const handleDiscordInteraction = async (interaction) => {
       if (guildId && APP_STATE.tenants && APP_STATE.tenants[guildId]) {
         pushUniqueScripts(APP_STATE.tenants[guildId].scripts);
       }
-      if (APP_STATE.accounts && typeof APP_STATE.accounts === "object") {
-        for (const accRec of Object.values(APP_STATE.accounts)) {
-          if (accRec) pushUniqueScripts(accRec.scripts);
+      if (candidateScripts.length === 0) {
+        if (APP_STATE.accounts && typeof APP_STATE.accounts === "object") {
+          for (const accRec of Object.values(APP_STATE.accounts)) {
+            if (accRec) pushUniqueScripts(accRec.scripts);
+          }
         }
-      }
-      if (APP_STATE.tenants && typeof APP_STATE.tenants === "object") {
-        for (const tRec of Object.values(APP_STATE.tenants)) {
-          if (tRec) pushUniqueScripts(tRec.scripts);
+        if (APP_STATE.tenants && typeof APP_STATE.tenants === "object") {
+          for (const tRec of Object.values(APP_STATE.tenants)) {
+            if (tRec) pushUniqueScripts(tRec.scripts);
+          }
         }
+        pushUniqueScripts(APP_STATE.scripts);
       }
-      pushUniqueScripts(APP_STATE.scripts);
 
+      // Discord rules: name 1-100 chars, value 1-100 chars, max 25 choices.
+      // value = script ID (unique), name = script name (what the user sees).
       let filteredChoices = candidateScripts
         .filter((s) => {
           if (!typedQuery) return true;
@@ -1809,13 +1815,26 @@ const handleDiscordInteraction = async (interaction) => {
         })
         .slice(0, 25)
         .map((s) => ({
-          name: sanitizeText(s.name, "").slice(0, 100),
-          value: sanitizeText(s.name, "").slice(0, 100)
-        }));
+          name: sanitizeText(s.name, "Script").slice(0, 100),
+          value: sanitizeText(s.id, "").slice(0, 100)
+        }))
+        .filter((c) => c.name.length > 0 && c.value.length > 0);
 
       if (filteredChoices.length === 0) {
-        filteredChoices = [{ name: "Default Panel", value: "default" }];
+        filteredChoices = [
+          {
+            name: candidateScripts.length === 0
+              ? "No scripts found - add one in the dashboard first"
+              : "No script matches your search",
+            value: NO_SCRIPT_CHOICE_VALUE
+          }
+        ];
       }
+
+      console.log(
+        `[autocomplete] guild=${guildId || "-"} user=${actorId || "-"} ` +
+          `known=${candidateScripts.length} returned=${filteredChoices.length}`
+      );
 
       await respondToDiscordInteraction(interactionId, interactionToken, {
         type: 8,
@@ -1823,7 +1842,12 @@ const handleDiscordInteraction = async (interaction) => {
           choices: filteredChoices
         }
       });
-    } catch (_acErr) {}
+    } catch (acErr) {
+      console.error(
+        "[autocomplete] FAILED:",
+        acErr && acErr.message ? acErr.message : acErr
+      );
+    }
     return;
   }
 
@@ -1847,7 +1871,8 @@ const handleDiscordInteraction = async (interaction) => {
         : [];
       const getOpt = (optName) => {
         const found = optionsArr.find((o) => o && o.name === optName);
-        return found ? found.value : undefined;
+        if (!found || found.value === NO_SCRIPT_CHOICE_VALUE) return undefined;
+        return found.value;
       };
 
       if (!actorId) {
@@ -1886,20 +1911,16 @@ const handleDiscordInteraction = async (interaction) => {
 
       if (cmdName === "panel") {
         const chosenScriptRaw = sanitizeText(String(getOpt("script") || ""), "");
-        const isDefaultPlaceholder =
-          chosenScriptRaw.toLowerCase() === "default" ||
-          chosenScriptRaw.toLowerCase() === "default panel";
-        const scopedScripts = getAllKnownScriptsAcrossState(guildId, effectiveOwnerId);
-        const matchedScript =
-          chosenScriptRaw && !isDefaultPlaceholder
-            ? scopedScripts.find(
-                (s) =>
-                  String(s.id || "") === chosenScriptRaw ||
-                  sanitizeText(s.name, "").toLowerCase() === chosenScriptRaw.toLowerCase()
-              ) || null
-            : null;
+        const scopedScripts = getScriptsForGuild(guildId, effectiveOwnerId);
+        const matchedScript = chosenScriptRaw
+          ? scopedScripts.find(
+              (s) =>
+                String(s.id || "") === chosenScriptRaw ||
+                sanitizeText(s.name, "").toLowerCase() === chosenScriptRaw.toLowerCase()
+            ) || null
+          : null;
 
-        if (chosenScriptRaw && !isDefaultPlaceholder && !matchedScript) {
+        if (chosenScriptRaw && !matchedScript) {
           await respondToDiscordInteraction(interactionId, interactionToken, {
             type: 4,
             data: {
@@ -3315,7 +3336,11 @@ const syncSlashCommandsWithDiscord = async () => {
   const token = resolveDiscordBotToken();
   if (!token) return;
   if (!BOT_RUNTIME.botUserId) await fetchBotUserIdentity();
-  if (!BOT_RUNTIME.botUserId) return;
+  if (!BOT_RUNTIME.botUserId) {
+    console.error("[slash-sync] bot user id unknown, cannot register commands");
+    return;
+  }
+  if (BOT_RUNTIME.commandsSynced) return;
 
   const commands = buildSlashCommandsPayload();
   for (let attempt = 1; attempt <= 3; attempt++) {
@@ -3323,15 +3348,3806 @@ const syncSlashCommandsWithDiscord = async () => {
       await discordApiRequest(`/applications/${BOT_RUNTIME.botUserId}/commands`, "PUT", commands);
       BOT_RUNTIME.commandsSynced = true;
       BOT_RUNTIME.lastError = "";
+      console.log(`[slash-sync] OK: ${commands.length} commands registered (autocomplete enabled)`);
       return;
     } catch (err) {
+      console.error(`[slash-sync] attempt ${attempt} failed:`, err && err.message);
       if (err && err.statusCode === 429) {
         const waitMs = Math.min(20000, Math.max(2500, (err.retryAfterSec || 5) * 1000));
         await sleepMs(waitMs);
       } else {
         BOT_RUNTIME.lastError = err ? err.message : "Slash sync failed";
-        return;
+        await sleepMs(2000);
       }
     }
   }
 };
+
+const startDiscordGatewayListener = () => {
+  const token = resolveDiscordBotToken();
+  if (!token) {
+    BOT_RUNTIME.connected = false;
+    return;
+  }
+
+  BOT_RUNTIME.connected = true;
+
+  let WebSocketCtor = null;
+  try {
+    WebSocketCtor = require("ws");
+  } catch (_err) {
+    return;
+  }
+
+  if (BOT_RUNTIME.ws) {
+    try {
+      BOT_RUNTIME.ws.terminate();
+    } catch (_err) {}
+    BOT_RUNTIME.ws = null;
+  }
+
+  const gatewayEndpoint = BOT_RUNTIME.resumeGatewayUrl || DISCORD_GATEWAY_URL;
+  const socket = new WebSocketCtor(gatewayEndpoint);
+  BOT_RUNTIME.ws = socket;
+
+  const clearHeartbeat = () => {
+    if (BOT_RUNTIME.heartbeatTimer) {
+      clearInterval(BOT_RUNTIME.heartbeatTimer);
+      BOT_RUNTIME.heartbeatTimer = null;
+    }
+  };
+
+  socket.on("open", () => {
+    BOT_RUNTIME.connected = true;
+    BOT_RUNTIME.lastError = "";
+  });
+
+  socket.on("message", async (rawData) => {
+    let payload = null;
+    try {
+      payload = JSON.parse(String(rawData));
+    } catch (_err) {
+      return;
+    }
+
+    if (!payload || typeof payload !== "object") return;
+    if (typeof payload.s === "number") {
+      BOT_RUNTIME.seq = payload.s;
+    }
+
+    const op = Number(payload.op);
+    if (op === 10) {
+      const intervalMs = Number(payload.d && payload.d.heartbeat_interval) || 41250;
+      clearHeartbeat();
+      BOT_RUNTIME.heartbeatTimer = setInterval(() => {
+        if (socket.readyState === 1) {
+          BOT_RUNTIME.lastHeartbeatAt = Date.now();
+          socket.send(JSON.stringify({ op: 1, d: BOT_RUNTIME.seq }));
+        }
+      }, intervalMs);
+
+      if (BOT_RUNTIME.sessionId && BOT_RUNTIME.resumeGatewayUrl && BOT_RUNTIME.seq !== null) {
+        socket.send(
+          JSON.stringify({
+            op: 6,
+            d: {
+              token,
+              session_id: BOT_RUNTIME.sessionId,
+              seq: BOT_RUNTIME.seq
+            }
+          })
+        );
+      } else {
+        socket.send(
+          JSON.stringify({
+            op: 2,
+            d: {
+              token,
+              intents: 1 | 2,
+              properties: {
+                os: "linux",
+                browser: "arx-auth",
+                device: "arx-auth"
+              }
+            }
+          })
+        );
+      }
+      return;
+    }
+
+    if (op === 11) {
+      BOT_RUNTIME.lastHeartbeatAt = Date.now();
+      return;
+    }
+
+    if (op === 7 || op === 9) {
+      if (op === 9) {
+        BOT_RUNTIME.sessionId = "";
+        BOT_RUNTIME.resumeGatewayUrl = "";
+      }
+      try {
+        socket.close(4000);
+      } catch (_err) {}
+      return;
+    }
+
+    if (op === 0) {
+      const eventName = String(payload.t || "");
+      const eventData = payload.d || {};
+
+      if (eventName === "READY") {
+        BOT_RUNTIME.connected = true;
+        BOT_RUNTIME.sessionId = String(eventData.session_id || "");
+        BOT_RUNTIME.resumeGatewayUrl = eventData.resume_gateway_url
+          ? `${eventData.resume_gateway_url}?v=10&encoding=json`
+          : "";
+        if (eventData.user && eventData.user.id) {
+          BOT_RUNTIME.botUserId = String(eventData.user.id);
+          BOT_RUNTIME.botUsername = sanitizeText(
+            eventData.user.global_name || eventData.user.username,
+            "SADO PROTECT"
+          );
+        }
+
+        const guildsArr = Array.isArray(eventData.guilds) ? eventData.guilds : [];
+        if (guildsArr.length > 0) {
+          for (const g of guildsArr) {
+            const gid = sanitizeSnowflakeId(g && g.id);
+            if (gid) {
+              const tRec = getTenantRecordByGuildId(gid, true, "");
+              const gInfo = await fetchGuildInfoFromDiscord(gid);
+              if (tRec && gInfo && gInfo.name) {
+                tRec.guildName = gInfo.name;
+                if (tRec.ownerDiscordId) {
+                  const acc = getAccountWorkspace(tRec.ownerDiscordId, gid, false);
+                  if (acc) acc.guildName = gInfo.name;
+                }
+              }
+            }
+          }
+          saveAppStateToDisk();
+        }
+
+        await syncSlashCommandsWithDiscord();
+        return;
+      }
+
+      if (eventName === "INTERACTION_CREATE") {
+        await handleDiscordInteraction(eventData);
+      }
+    }
+  });
+
+  socket.on("close", (code) => {
+    console.error(`[gateway] closed, code=${code}` + (code === 4014 ? " (privileged intent not enabled in Developer Portal)" : ""));
+    clearHeartbeat();
+    BOT_RUNTIME.connected = Boolean(resolveDiscordBotToken());
+    if (BOT_RUNTIME.reconnectTimer) {
+      clearTimeout(BOT_RUNTIME.reconnectTimer);
+    }
+    BOT_RUNTIME.reconnectTimer = setTimeout(() => {
+      startDiscordGatewayListener();
+    }, 3000);
+  });
+
+  socket.on("error", (err) => {
+    BOT_RUNTIME.lastError = err ? err.message : "Gateway error";
+  });
+};
+
+const getBaseUrlFromRequest = (req) => {
+  const proto = sanitizeText(req.headers["x-forwarded-proto"], "https");
+  const host = sanitizeText(
+    req.headers["x-forwarded-host"] || req.headers.host,
+    `localhost:${PORT}`
+  );
+  const computed = `${proto}://${host}`;
+  if (
+    host &&
+    !host.startsWith("localhost") &&
+    !host.startsWith("127.0.0.1") &&
+    APP_STATE.detectedBaseUrl !== computed
+  ) {
+    APP_STATE.detectedBaseUrl = computed;
+    saveAppStateToDisk();
+  }
+  return computed;
+};
+
+const buildDiscordLoginUrl = (redirectUri = "") => {
+  const clientId = sanitizeText(process.env.DISCORD_CLIENT_ID || DEFAULT_CLIENT_ID, "");
+  if (!clientId) return "";
+  const params = new URLSearchParams({
+    client_id: clientId,
+    response_type: "code",
+    scope: "identify",
+    prompt: "consent"
+  });
+  if (redirectUri) {
+    params.set("redirect_uri", redirectUri);
+  }
+  return `https://discord.com/oauth2/authorize?${params.toString()}`;
+};
+
+const buildDiscordAuthorizeUrl = () => {
+  return DISCORD_INVITE_URL;
+};
+
+const resolveRequestGuildId = (req, reqUrl, bodyObj = null, sessionUser = null) => {
+  const uid = sanitizeSnowflakeId(sessionUser && sessionUser.userId);
+  const rawCandidate =
+    (bodyObj && bodyObj.guildId ? String(bodyObj.guildId).trim() : "") ||
+    (reqUrl && reqUrl.searchParams
+      ? String(reqUrl.searchParams.get("guildId") || "").trim()
+      : "") ||
+    (req && req.headers ? String(req.headers["x-guild-id"] || "").trim() : "");
+
+  const cleanCandidate = sanitizeSnowflakeId(rawCandidate);
+  if (cleanCandidate) {
+    return cleanCandidate;
+  }
+
+  if (uid && APP_STATE.accounts && APP_STATE.accounts[uid]) {
+    const accGid = sanitizeSnowflakeId(APP_STATE.accounts[uid].guildId || "");
+    if (accGid) return accGid;
+  }
+
+  return "";
+};
+
+const buildPublicSnapshotPayload = async (
+  requestedGuildId = "",
+  isAdminView = false,
+  baseUrl = "",
+  sessionUser = null
+) => {
+  const tokenPresent = Boolean(resolveDiscordBotToken());
+  const sessionUid = sanitizeSnowflakeId(sessionUser && sessionUser.userId);
+
+  const apiKeysSanitized = (APP_STATE.apiKeys || []).map((k) => ({
+    id: k.id,
+    code: k.code,
+    planId: normalizePlanId(k.planId),
+    planName: getPlanMeta(k.planId).name,
+    label: sanitizeText(k.label, ""),
+    revoked: Boolean(k.revoked),
+    createdAt: k.createdAt || "",
+    usedByUser: k.usedByUser || null,
+    usedByGuildId: k.usedByGuildId || "",
+    usedAt: k.usedAt || ""
+  }));
+
+  if (!sessionUid) {
+    return {
+      bot: {
+        connected: Boolean(BOT_RUNTIME.connected || tokenPresent),
+        tokenConfigured: tokenPresent,
+        botUserId: BOT_RUNTIME.botUserId,
+        botUsername: BOT_RUNTIME.botUsername,
+        lastError: BOT_RUNTIME.lastError || ""
+      },
+      guild: {
+        guildId: "",
+        guildName: "",
+        displayName: "Not Signed In",
+        ownerDiscordId: "",
+        panelChannelId: ""
+      },
+      discordAccount: {
+        connected: false,
+        user: null,
+        loginUrl: buildDiscordLoginUrl(baseUrl ? `${baseUrl}/auth/discord/callback` : "")
+      },
+      oauth: {
+        authorizeUrl: buildDiscordAuthorizeUrl()
+      },
+      plan: {
+        id: "free",
+        name: "Free",
+        priceLabel: "Free",
+        scriptLimit: 1,
+        scriptCount: 0,
+        activeApiKeyCode: ""
+      },
+      freeMode: normalizeFreeModeState(DEFAULT_FREE_MODE),
+      plansCatalog: Object.values(PLAN_CONFIGS),
+      scripts: [],
+      keys: [],
+      whitelist: [],
+      blacklist: [],
+      panelDesign: normalizePanelDesign(DEFAULT_PANEL_DESIGN),
+      isAdminView: Boolean(isAdminView),
+      apiKeys: isAdminView ? apiKeysSanitized : [],
+      auditLogs: []
+    };
+  }
+
+  const acc = getAccountWorkspace(sessionUid, requestedGuildId, true);
+
+  const cleanGuildId = sanitizeSnowflakeId(
+    requestedGuildId || (acc ? acc.guildId : "") || ""
+  );
+  const tenant = cleanGuildId ? getTenantRecordByGuildId(cleanGuildId, true, sessionUid) : null;
+
+  if (cleanGuildId && acc) {
+    acc.guildId = cleanGuildId;
+    if (tenant && !tenant.ownerDiscordId) {
+      tenant.ownerDiscordId = sessionUid;
+    }
+    syncAccountAndTenant(sessionUid, cleanGuildId);
+  }
+
+  let resolvedGuildName =
+    (acc && sanitizeText(acc.guildName, "")) ||
+    (tenant && sanitizeText(tenant.guildName, "")) ||
+    "";
+  if (
+    resolvedGuildName &&
+    (/^Server\s*\(/i.test(resolvedGuildName) ||
+      /^Sunucu\s*\(/i.test(resolvedGuildName) ||
+      /^Sunucu\s*#/i.test(resolvedGuildName) ||
+      /^Sunucu$/i.test(resolvedGuildName) ||
+      /^Discord Sunucusu/i.test(resolvedGuildName))
+  ) {
+    resolvedGuildName = "";
+  }
+  if (cleanGuildId) {
+    const info = await fetchGuildInfoFromDiscord(cleanGuildId);
+    if (info && info.name) {
+      resolvedGuildName = info.name;
+      if (tenant) tenant.guildName = info.name;
+      if (acc) acc.guildName = info.name;
+      saveAppStateToDisk();
+    }
+  }
+
+  const planId = getEffectivePlanForGuild(cleanGuildId, sessionUid);
+  const planMeta = getPlanMeta(planId);
+  const scriptsList = getScriptsForGuild(cleanGuildId, sessionUid);
+  const keysList = getKeysForGuild(cleanGuildId, sessionUid);
+  const wlList = getWhitelistForGuild(cleanGuildId, sessionUid);
+  const blList = getBlacklistForGuild(cleanGuildId, sessionUid);
+  const panelDesign = getPanelDesignForGuild(cleanGuildId, sessionUid);
+  const freeModeObj = getFreeModeForWorkspace(cleanGuildId, sessionUid);
+
+  const logsList = acc ? acc.auditLogs || [] : [];
+
+  const resolvedChannelId = sanitizeSnowflakeId(
+    (acc && acc.panelChannelId) || (tenant && tenant.panelChannelId) || ""
+  );
+
+  return {
+    bot: {
+      connected: Boolean(BOT_RUNTIME.connected || tokenPresent),
+      tokenConfigured: tokenPresent,
+      botUserId: BOT_RUNTIME.botUserId,
+      botUsername: BOT_RUNTIME.botUsername,
+      lastError: BOT_RUNTIME.lastError || ""
+    },
+    guild: {
+      guildId: cleanGuildId,
+      guildName: resolvedGuildName,
+      displayName: resolvedGuildName || "No Server Linked",
+      ownerDiscordId: sessionUid,
+      panelChannelId: resolvedChannelId
+    },
+    discordAccount: {
+      connected: true,
+      user: sessionUser,
+      loginUrl: buildDiscordLoginUrl(baseUrl ? `${baseUrl}/auth/discord/callback` : "")
+    },
+    oauth: {
+      authorizeUrl: buildDiscordAuthorizeUrl()
+    },
+    plan: {
+      id: planMeta.id,
+      name: planMeta.name,
+      priceLabel: planMeta.priceLabel,
+      scriptLimit: planMeta.scriptLimit,
+      scriptCount: scriptsList.length,
+      activeApiKeyCode:
+        (acc && acc.activeApiKeyCode) || (tenant && tenant.activeApiKeyCode) || ""
+    },
+    freeMode: {
+      ...freeModeObj,
+      remainingText: formatFreeModeRemaining(freeModeObj)
+    },
+    plansCatalog: Object.values(PLAN_CONFIGS),
+    scripts: scriptsList,
+    keys: keysList,
+    whitelist: wlList,
+    blacklist: blList,
+    panelDesign,
+    isAdminView: Boolean(isAdminView),
+    apiKeys: isAdminView ? apiKeysSanitized : [],
+    auditLogs: logsList.slice(0, 40)
+  };
+};
+
+const sendJsonResponse = (res, statusCode, payload) => {
+  const body = JSON.stringify(payload);
+  res.writeHead(statusCode, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store"
+  });
+  res.end(body);
+};
+
+const readJsonBody = (req) => {
+  return new Promise((resolve, reject) => {
+    let raw = "";
+    req.on("data", (chunk) => {
+      raw += chunk;
+      if (raw.length > 2 * 1024 * 1024) {
+        reject(new Error("Request payload too large."));
+      }
+    });
+    req.on("end", () => {
+      if (!raw) {
+        resolve({});
+        return;
+      }
+      try {
+        resolve(JSON.parse(raw));
+      } catch (_err) {
+        reject(new Error("Invalid JSON format."));
+      }
+    });
+    req.on("error", reject);
+  });
+};
+
+const renderDashboardHtml = () => {
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SADO PROTECT • License & Script Guard</title>
+  <style>
+    :root {
+      --bg: #040914;
+      --surface: #0b1326;
+      --surface-2: #111d3a;
+      --border: rgba(59, 130, 246, 0.25);
+      --text: #f8fafc;
+      --muted: #93b4d8;
+      --primary: #2563eb;
+      --primary-2: #1d4ed8;
+      --success: #10b981;
+      --danger: #ef4444;
+      --warning: #f59e0b;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: radial-gradient(circle at top right, rgba(37, 99, 235, 0.24), transparent 45%), radial-gradient(circle at bottom left, rgba(14, 165, 233, 0.2), transparent 50%), var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      display: flex;
+    }
+    .sidebar {
+      width: 260px;
+      background: linear-gradient(180deg, rgba(8, 16, 36, 0.97) 0%, rgba(4, 9, 20, 0.99) 100%);
+      border-right: 1px solid rgba(59, 130, 246, 0.28);
+      padding: 18px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+      position: sticky;
+      top: 0;
+      height: 100vh;
+    }
+    .sidebar-top-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .corner-profile-btn {
+      width: 38px;
+      height: 38px;
+      border-radius: 50%;
+      border: 1px solid rgba(59, 130, 246, 0.55);
+      background: rgba(15, 28, 58, 0.95);
+      color: #f8fafc;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      font-size: 15px;
+      font-weight: 700;
+      overflow: hidden;
+      flex-shrink: 0;
+      padding: 0;
+    }
+    .corner-profile-btn img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+    }
+    .account-popover {
+      position: fixed;
+      top: 64px;
+      right: 18px;
+      width: 265px;
+      background: #0c1730;
+      border: 1px solid rgba(59, 130, 246, 0.38);
+      border-radius: 14px;
+      padding: 14px;
+      box-shadow: 0 16px 36px rgba(0, 0, 0, 0.65);
+      z-index: 9500;
+      display: none;
+    }
+    .account-popover.open {
+      display: block;
+    }
+    .brand-box {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 8px 10px;
+      border-radius: 14px;
+      background: rgba(37, 99, 235, 0.18);
+      border: 1px solid rgba(59, 130, 246, 0.38);
+      flex: 1;
+    }
+    .brand-icon {
+      width: 38px;
+      height: 38px;
+      border-radius: 11px;
+      background: linear-gradient(135deg, #2563eb, #0284c7);
+      display: grid;
+      place-items: center;
+      font-weight: 800;
+      font-size: 15px;
+      flex-shrink: 0;
+    }
+    .brand-title { font-weight: 700; font-size: 14px; }
+    .brand-sub { font-size: 11px; color: var(--muted); }
+    .nav-list { display: flex; flex-direction: column; gap: 6px; }
+    .nav-btn {
+      width: 100%;
+      text-align: left;
+      background: transparent;
+      border: 1px solid transparent;
+      color: var(--muted);
+      padding: 10px 12px;
+      border-radius: 11px;
+      font-size: 13.5px;
+      font-weight: 500;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      transition: 0.15s ease;
+    }
+    .nav-btn:hover { background: rgba(37, 99, 235, 0.14); color: var(--text); }
+    .nav-btn.active {
+      background: linear-gradient(90deg, rgba(37, 99, 235, 0.32), rgba(2, 132, 199, 0.16));
+      border-color: rgba(59, 130, 246, 0.5);
+      color: #fff;
+    }
+    .main-area {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+    }
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 14px 22px;
+      border-bottom: 1px solid var(--border);
+      background: rgba(7, 14, 32, 0.85);
+      backdrop-filter: blur(10px);
+    }
+    .topbar-left { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+    .topbar-right { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 11px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+    }
+    .pill-ok { background: rgba(16, 185, 129, 0.15); border-color: rgba(16, 185, 129, 0.35); color: #6ee7b7; }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 9px 14px;
+      border-radius: 10px;
+      border: 1px solid transparent;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      text-decoration: none;
+      transition: 0.15s ease;
+    }
+    .btn-sm { padding: 6px 11px; font-size: 12px; border-radius: 8px; }
+    .btn-primary { background: var(--primary); color: #fff; }
+    .btn-primary:hover { background: var(--primary-2); }
+    .btn-success { background: var(--success); color: #04130d; }
+    .btn-danger { background: rgba(239, 68, 68, 0.16); color: #fca5a5; border-color: rgba(239, 68, 68, 0.35); }
+    .btn-ghost { background: var(--surface-2); color: var(--text); border-color: var(--border); }
+    .content { padding: 22px; display: flex; flex-direction: column; gap: 18px; max-width: 1280px; width: 100%; margin: 0 auto; }
+    .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 14px; }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .card-title { font-size: 15px; font-weight: 700; }
+    .stat-label { font-size: 12px; color: var(--muted); }
+    .stat-value { font-size: 24px; font-weight: 800; }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; }
+    .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px; }
+    .field-group { display: flex; flex-direction: column; gap: 6px; }
+    label { font-size: 12px; color: var(--muted); font-weight: 600; }
+    input, select, textarea {
+      width: 100%;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-radius: 10px;
+      padding: 9px 11px;
+      font-size: 13px;
+      font-family: inherit;
+    }
+    textarea { min-height: 92px; resize: vertical; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-size: 12px; font-weight: 600; }
+    .tab-pane { display: none; flex-direction: column; gap: 16px; }
+    .tab-pane.active { display: flex; }
+    .design-btn-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      padding: 10px;
+      border-radius: 12px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+    }
+    .preview-box {
+      background: #0d1833;
+      border-left: 4px solid #3b82f6;
+      border-radius: 10px;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .preview-btns { display: flex; flex-wrap: wrap; gap: 8px; }
+    .preview-btn-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 12px;
+      border-radius: 8px;
+      font-size: 12px;
+      font-weight: 600;
+      color: #ffffff;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+    }
+    .toast {
+      position: fixed;
+      bottom: 20px;
+      right: 20px;
+      background: #0f1d3d;
+      color: #fff;
+      border: 1px solid rgba(59, 130, 246, 0.55);
+      padding: 11px 16px;
+      border-radius: 12px;
+      font-size: 13px;
+      font-weight: 600;
+      box-shadow: 0 12px 28px rgba(0, 0, 0, 0.55);
+      opacity: 0;
+      transform: translateY(10px);
+      transition: 0.2s ease;
+      z-index: 9999;
+      pointer-events: none;
+    }
+    .toast.show { opacity: 1; transform: translateY(0); }
+    @media (max-width: 820px) {
+      body { flex-direction: column; }
+      .sidebar { width: 100%; height: auto; position: static; }
+    }
+  </style>
+</head>
+<body>
+  <aside class="sidebar">
+    <div class="sidebar-top-row">
+      <div class="brand-box">
+        <div class="brand-icon">SP</div>
+        <div>
+          <div class="brand-title">SADO PROTECT</div>
+          <div class="brand-sub">License & Script Guard</div>
+        </div>
+      </div>
+      <button id="cornerProfileBtn" type="button" class="corner-profile-btn" title="Discord Profile" aria-label="Discord Profile">
+        👤
+      </button>
+    </div>
+
+    <div id="discordAccountPopover" class="account-popover">
+      <div id="accountPopoverConnected" style="display:none;">
+        <div style="display:flex;align-items:center;gap:10px;margin-bottom:10px;">
+          <img id="popoverUserAvatar" src="" alt="" style="width:38px;height:38px;border-radius:50%;display:none;object-fit:cover;" />
+          <div>
+            <div id="popoverUserName" style="font-size:14px;font-weight:700;color:#f8fafc;"></div>
+            <div id="popoverUserId" style="font-size:11px;color:#94a3b8;"></div>
+          </div>
+        </div>
+        <button id="disconnectDiscordBtn" type="button" class="btn btn-ghost btn-sm" style="width:100%;">Disconnect Account</button>
+      </div>
+      <div id="accountPopoverGuest">
+        <div style="font-size:13px;font-weight:700;color:#f8fafc;margin-bottom:4px;">Discord to continue</div>
+        <div style="font-size:12px;color:#94a3b8;margin-bottom:10px;">Sign in with Discord to manage your scripts and keys.</div>
+        <a id="discordLoginContinueBtn" href="/auth/discord" class="btn btn-primary btn-sm" style="width:100%;">Continue with Discord</a>
+      </div>
+    </div>
+
+    <nav class="nav-list">
+      <button class="nav-btn active" data-tab="overview">📊 Dashboard</button>
+      <button class="nav-btn" data-tab="plans">💎 Plans & API</button>
+      <button class="nav-btn" data-tab="scripts">📜 Scripts</button>
+      <button class="nav-btn" data-tab="obfuscation">🛡️ Obfuscation</button>
+      <button class="nav-btn" data-tab="keys">🔑 Keys</button>
+      <button class="nav-btn" data-tab="design">🎨 Panel Design</button>
+      <button class="nav-btn" data-tab="access">🔒 Whitelist / Blacklist</button>
+    </nav>
+  </aside>
+
+  <div class="main-area">
+    <header class="topbar">
+      <div class="topbar-left">
+        <span id="botStatusPill" class="pill pill-ok">● Bot: Online</span>
+        <span class="pill">🏰 Server: <strong id="headerGuildName">No Server Linked</strong></span>
+        <span class="pill">💎 Plan: <strong id="headerPlanName">Free</strong></span>
+      </div>
+      <div class="topbar-right">
+        <a id="topJoinDiscordLink" class="btn btn-primary btn-sm" href="https://discord.com/oauth2/authorize?client_id=1562080654282199121&permissions=8&scope=bot%20applications.commands" target="_blank" rel="noopener noreferrer">
+          ➕ Invite Bot
+        </a>
+        <button id="refreshSnapshotBtn" class="btn btn-ghost btn-sm">🔄 Refresh</button>
+      </div>
+    </header>
+
+    <main class="content">
+      <div id="loginRequiredBanner" class="card" style="display:none;border-color:rgba(245,158,11,0.5);background:rgba(245,158,11,0.1);flex-direction:row;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;">
+        <div>
+          <div style="font-weight:700;font-size:14px;color:#fbbf24;">🔒 Please log in with Discord first!</div>
+          <div style="font-size:12.5px;color:#e2e8f0;margin-top:3px;">Scripts, keys, plans, and whitelist records are hidden and locked until you sign in with Discord (ID verification active).</div>
+        </div>
+        <a href="/auth/discord" class="btn btn-primary btn-sm">Log in with Discord</a>
+      </div>
+
+      <section id="tab-overview" class="tab-pane active">
+        <div class="stats-grid">
+          <div class="card">
+            <div class="stat-label">Scripts</div>
+            <div class="stat-value" id="statScriptsCount">0</div>
+          </div>
+          <div class="card">
+            <div class="stat-label">License Keys</div>
+            <div class="stat-value" id="statKeysCount">0</div>
+          </div>
+          <div class="card">
+            <div class="stat-label">Whitelist</div>
+            <div class="stat-value" id="statWlCount">0</div>
+          </div>
+          <div class="card">
+            <div class="stat-label">Blacklist</div>
+            <div class="stat-value" id="statBlCount">0</div>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-title">🏰 Server & Channel Configuration</div>
+            <div class="field-group">
+              <label for="guildIdInput">Server ID (Guild ID)</label>
+              <input id="guildIdInput" type="text" placeholder="e.g. 123456789012345678" />
+            </div>
+            <div class="field-group">
+              <label for="panelChannelInput">Panel Channel ID</label>
+              <input id="panelChannelInput" type="text" placeholder="e.g. 123456789012345679" />
+            </div>
+            <div class="field-group">
+              <label for="panelScriptSelect">Panel Script (Optional)</label>
+              <select id="panelScriptSelect">
+                <option value="">Default Panel (All / Unbound)</option>
+              </select>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button id="saveGuildSettingsBtn" class="btn btn-primary">Save Settings</button>
+              <button id="sendPanelQuickBtn" class="btn btn-success">📤 Send Panel to Channel</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+              <div class="card-title">🎉 Free Mode (Public Access)</div>
+              <span id="freeModeStatusPill" class="pill">Inactive</span>
+            </div>
+            <div class="stat-label">Allow everyone on your panel to use the script without a key or whitelist for a limited time (also works via <code>/freemode</code> in Discord).</div>
+            <div class="field-group">
+              <label for="freeModeDurationSelect">Free Mode Duration</label>
+              <select id="freeModeDurationSelect">
+                <option value="1h">1 Hour</option>
+                <option value="3h">3 Hours</option>
+                <option value="5h">5 Hours</option>
+                <option value="12h">12 Hours</option>
+                <option value="1d">1 Day</option>
+                <option value="3d">3 Days</option>
+                <option value="5d">5 Days</option>
+                <option value="7d">7 Days</option>
+                <option value="1m">1 Month</option>
+              </select>
+            </div>
+            <div class="field-group">
+              <label for="freeModeScriptSelect">Target Script</label>
+              <select id="freeModeScriptSelect">
+                <option value="">All Scripts</option>
+              </select>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button id="enableFreeModeBtn" type="button" class="btn btn-success">🎉 Enable Free Mode</button>
+              <button id="disableFreeModeBtn" type="button" class="btn btn-danger">🔒 Disable Free Mode</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">📋 Recent Activity Logs</div>
+          <div style="max-height:220px;overflow:auto;">
+            <table>
+              <thead>
+                <tr><th>Action</th><th>Details</th><th>Time</th></tr>
+              </thead>
+              <tbody id="auditLogsBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section id="tab-plans" class="tab-pane">
+        <div class="grid-3">
+          <div class="card">
+            <div class="stat-label">Free</div>
+            <div class="stat-value">1 Script</div>
+            <div class="stat-label">Starter plan</div>
+          </div>
+          <div class="card">
+            <div class="stat-label">Pro (1$)</div>
+            <div class="stat-value">5 Scripts</div>
+            <div class="stat-label">Activated via API key</div>
+          </div>
+          <div class="card">
+            <div class="stat-label">Premium (2$)</div>
+            <div class="stat-value">Unlimited Scripts</div>
+            <div class="stat-label">Activated via API key</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">🔑 Activate Plan via API Key</div>
+          <div class="field-group">
+            <label for="userApiKeyInput">Your API Key</label>
+            <input id="userApiKeyInput" type="text" placeholder="SADO-API-XXXX-XXXX-XXXX" />
+          </div>
+          <div class="field-group">
+            <label for="apiUserDiscordNameInput">Discord Username / ID (optional)</label>
+            <input id="apiUserDiscordNameInput" type="text" placeholder="e.g. sado / ID" />
+          </div>
+          <div>
+            <button id="activateUserApiKeyBtn" class="btn btn-primary">Activate Plan</button>
+          </div>
+        </div>
+
+        <div id="adminApiKeySection" class="card" style="display:none;">
+          <div class="card-title">👑 Admin API Key Generator</div>
+          <div class="grid-2">
+            <div class="field-group">
+              <label for="adminApiPlanSelect">Select Plan</label>
+              <select id="adminApiPlanSelect">
+                <option value="free">Free (1 Script)</option>
+                <option value="premium_1" selected>Pro (1$) (5 Scripts)</option>
+                <option value="premium_2">Premium (2$) (Unlimited Scripts)</option>
+              </select>
+            </div>
+            <div class="field-group">
+              <label for="adminApiLabelInput">Label / Note</label>
+              <input id="adminApiLabelInput" type="text" placeholder="e.g. Customer 1" />
+            </div>
+          </div>
+          <div>
+            <button id="createAdminApiKeyBtn" class="btn btn-success">➕ Generate New API Key</button>
+          </div>
+          <div style="overflow:auto;">
+            <table>
+              <thead>
+                <tr>
+                  <th>API Key</th>
+                  <th>Plan</th>
+                  <th>Label</th>
+                  <th>Redeemed By</th>
+                  <th>Status</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody id="adminApiKeysBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section id="tab-scripts" class="tab-pane">
+        <div class="card">
+          <div class="card-title">📜 Add New Protected Script</div>
+          <div class="grid-2">
+            <div class="field-group">
+              <label for="scriptNameInput">Script Name</label>
+              <input id="scriptNameInput" type="text" placeholder="Enter script name" />
+            </div>
+            <div class="field-group">
+              <label for="scriptModeSelect">Source Type</label>
+              <select id="scriptModeSelect">
+                <option value="code">Lua Code</option>
+                <option value="url">Raw URL</option>
+                <option value="file">Upload File (.lua / .txt)</option>
+              </select>
+            </div>
+          </div>
+          <div id="scriptFileRow" class="field-group" style="display:none;">
+            <label for="scriptFileInput">Select File</label>
+            <input id="scriptFileInput" type="file" accept=".lua,.txt,.js,.json,text/*" />
+          </div>
+          <div class="field-group">
+            <label for="scriptUrlInput">Raw URL (if URL selected)</label>
+            <input id="scriptUrlInput" type="text" placeholder="https://..." />
+          </div>
+          <div class="field-group">
+            <label for="scriptCodeInput">Lua Script Source / File Content</label>
+            <textarea id="scriptCodeInput" placeholder="-- Paste your Lua script here or upload a file"></textarea>
+          </div>
+          <div class="grid-2" style="align-items:center;">
+            <div class="field-group">
+              <label for="scriptObfuscationToggle" style="display:flex;align-items:center;gap:8px;cursor:pointer;color:var(--text);">
+                <input id="scriptObfuscationToggle" type="checkbox" checked style="width:16px;height:16px;accent-color:var(--primary);" />
+                <span>Enable Obfuscation (VM & Anti-Hook Protection)</span>
+              </label>
+            </div>
+            <div class="field-group" id="scriptObfPresetRow">
+              <label for="scriptObfPresetSelect">Obfuscation Level</label>
+              <select id="scriptObfPresetSelect">
+                <option value="Light">Light (Fast)</option>
+                <option value="Strong" selected>Strong (Recommended)</option>
+                <option value="Maximum">Maximum (Heavy VM)</option>
+              </select>
+            </div>
+          </div>
+          <div>
+            <button id="createScriptBtn" class="btn btn-primary">Create Script</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">Existing Scripts</div>
+          <div id="editScriptModalBox" style="display:none;padding:12px;border:1px solid rgba(99,102,241,0.4);border-radius:12px;background:rgba(22,32,51,0.85);flex-direction:column;gap:10px;">
+            <div style="font-size:13px;font-weight:700;">✏️ Update Script</div>
+            <input id="editScriptIdInput" type="hidden" />
+            <div class="grid-2">
+              <div class="field-group">
+                <label for="editScriptNameInput">Script Name</label>
+                <input id="editScriptNameInput" type="text" />
+              </div>
+              <div class="field-group">
+                <label for="editScriptModeSelect">Source Type</label>
+                <select id="editScriptModeSelect">
+                  <option value="code">Lua Code</option>
+                  <option value="url">Raw URL</option>
+                  <option value="file">File (.lua / .txt)</option>
+                </select>
+              </div>
+            </div>
+            <div class="field-group">
+              <label for="editScriptFileInput">Load from File (.lua / .txt)</label>
+              <input id="editScriptFileInput" type="file" accept=".lua,.txt,.js,.json,text/*" />
+            </div>
+            <div class="field-group">
+              <label for="editScriptUrlInput">Raw URL</label>
+              <input id="editScriptUrlInput" type="text" placeholder="https://..." />
+            </div>
+            <div class="field-group">
+              <label for="editScriptCodeInput">Lua Script Source</label>
+              <textarea id="editScriptCodeInput"></textarea>
+            </div>
+            <div class="grid-2" style="align-items:center;">
+              <div class="field-group">
+                <label for="editScriptObfToggle" style="display:flex;align-items:center;gap:8px;cursor:pointer;color:var(--text);">
+                  <input id="editScriptObfToggle" type="checkbox" checked style="width:16px;height:16px;accent-color:var(--primary);" />
+                  <span>Obfuscation Enabled</span>
+                </label>
+              </div>
+              <div class="field-group" id="editScriptObfPresetRow">
+                <label for="editScriptObfPresetSelect">Obfuscation Level</label>
+                <select id="editScriptObfPresetSelect">
+                  <option value="Light">Light (Fast)</option>
+                  <option value="Strong" selected>Strong (Recommended)</option>
+                  <option value="Maximum">Maximum (Heavy VM)</option>
+                </select>
+              </div>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button id="saveUpdatedScriptBtn" type="button" class="btn btn-success btn-sm">💾 Save Update</button>
+              <button id="cancelEditScriptBtn" type="button" class="btn btn-ghost btn-sm">Cancel</button>
+            </div>
+          </div>
+          <div style="overflow:auto;">
+            <table>
+              <thead>
+                <tr><th>Name</th><th>Type</th><th>Obfuscation</th><th>Actions</th></tr>
+              </thead>
+              <tbody id="scriptsTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section id="tab-obfuscation" class="tab-pane">
+        <div class="card">
+          <div class="card-title">🛡️ Lua Script Obfuscator</div>
+          <div class="stat-label">Protect any Lua script with multi-layer bytecode encryption, variable randomization, and anti-loadstring hook guards.</div>
+          <div class="grid-2">
+            <div class="field-group">
+              <label for="obfPresetSelect">Protection Preset</label>
+              <select id="obfPresetSelect">
+                <option value="Light">Light (Fast Execution)</option>
+                <option value="Strong" selected>Strong (VM + Rolling XOR + Anti-Hook)</option>
+                <option value="Maximum">Maximum (Polymorphic VM + Heavy Layers)</option>
+              </select>
+            </div>
+            <div class="field-group">
+              <label for="obfFileInput">Upload Lua File (.lua / .txt)</label>
+              <input id="obfFileInput" type="file" accept=".lua,.txt,text/*" />
+            </div>
+          </div>
+          <div class="field-group">
+            <label for="obfSourceInput">Raw Lua Source Code</label>
+            <textarea id="obfSourceInput" style="min-height:150px;" placeholder="print('Hello from SADO PROTECT!')"></textarea>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button id="runObfuscateBtn" type="button" class="btn btn-primary">⚡ Obfuscate Script</button>
+            <button id="copyObfuscatedBtn" type="button" class="btn btn-success">📋 Copy Result</button>
+            <button id="downloadObfuscatedBtn" type="button" class="btn btn-ghost">⬇️ Download .lua</button>
+          </div>
+          <div class="field-group">
+            <label for="obfOutputCode">Obfuscated Output <span id="obfEngineBadge" style="color:#6ee7b7;"></span></label>
+            <textarea id="obfOutputCode" readonly style="min-height:160px;font-family:monospace;" placeholder="Obfuscated Lua output will appear here..."></textarea>
+          </div>
+        </div>
+      </section>
+
+      <section id="tab-keys" class="tab-pane">
+        <div class="card">
+          <div class="card-title">🔑 Generate New License Key</div>
+          <div class="grid-3">
+            <div class="field-group">
+              <label for="keyCustomCodeInput">Custom Key (leave empty to auto-generate)</label>
+              <input id="keyCustomCodeInput" type="text" placeholder="SADO-HUB-XXXX-XXXX-XXXX" />
+            </div>
+            <div class="field-group">
+              <label for="keyScriptSelect">Assigned Script</label>
+              <select id="keyScriptSelect"></select>
+            </div>
+            <div class="field-group">
+              <label for="keyDurationSelect">Duration</label>
+              <select id="keyDurationSelect">
+                <option value="1h">1 Hour</option>
+                <option value="3h">3 Hours</option>
+                <option value="5h">5 Hours</option>
+                <option value="12h">12 Hours</option>
+                <option value="1d">1 Day</option>
+                <option value="3d">3 Days</option>
+                <option value="5d">5 Days</option>
+                <option value="7d">7 Days</option>
+                <option value="1m">1 Month</option>
+                <option value="lifetime" selected>Lifetime</option>
+              </select>
+            </div>
+          </div>
+          <div>
+            <button id="createLicenseKeyBtn" type="button" class="btn btn-success">Generate Key</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">License Keys</div>
+          <div style="overflow:auto;">
+            <table>
+              <thead>
+                <tr><th>Key</th><th>Script</th><th>Duration / Status</th><th>Claimed By</th><th>Action</th></tr>
+              </thead>
+              <tbody id="keysTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section id="tab-design" class="tab-pane">
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-title">🎨 Panel Design & Button Order</div>
+            <div class="field-group">
+              <label for="designTitleInput">Embed Title</label>
+              <input id="designTitleInput" type="text" />
+            </div>
+            <div class="field-group">
+              <label for="designDescInput">Description</label>
+              <textarea id="designDescInput"></textarea>
+            </div>
+            <div class="field-group">
+              <label for="designFooterInput">Footer Text</label>
+              <input id="designFooterInput" type="text" />
+            </div>
+            <div id="designButtonsEditor" style="display:flex;flex-direction:column;gap:8px;"></div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button id="savePanelDesignBtn" class="btn btn-primary">Save Design</button>
+              <button id="sendDesignedPanelBtn" class="btn btn-success">📤 Send Panel</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">👁️ Live Preview</div>
+            <div id="panelLivePreview" class="preview-box"></div>
+          </div>
+        </div>
+      </section>
+
+      <section id="tab-access" class="tab-pane">
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-title">🛡️ Add to Whitelist</div>
+            <div class="field-group">
+              <label for="wlDiscordIdInput">Discord User ID</label>
+              <input id="wlDiscordIdInput" type="text" placeholder="123456789012345678" />
+            </div>
+            <div class="field-group">
+              <label for="wlScriptSelect">Select Script</label>
+              <select id="wlScriptSelect"></select>
+            </div>
+            <div>
+              <button id="addWhitelistBtn" class="btn btn-success">Add to Whitelist</button>
+            </div>
+            <div style="overflow:auto;">
+              <table>
+                <thead><tr><th>Discord ID</th><th>Script</th><th>Action</th></tr></thead>
+                <tbody id="whitelistTableBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">⛔ Add to Blacklist</div>
+            <div class="field-group">
+              <label for="blDiscordIdInput">Discord User ID</label>
+              <input id="blDiscordIdInput" type="text" placeholder="123456789012345678" />
+            </div>
+            <div>
+              <button id="addBlacklistBtn" class="btn btn-danger">Add to Blacklist</button>
+            </div>
+            <div style="overflow:auto;">
+              <table>
+                <thead><tr><th>Discord ID</th><th>Action</th></tr></thead>
+                <tbody id="blacklistTableBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div id="toastEl" class="toast"></div>
+
+  <script>
+    const CLIENT_GUILD_STORAGE_KEY = "arx_auth_active_guild_id";
+    const urlParams = new URLSearchParams(window.location.search);
+    const isAdminQuery = urlParams.get("admin") === "1";
+
+    const clientState = {
+      deviceGuildId: localStorage.getItem(CLIENT_GUILD_STORAGE_KEY) || "",
+      snapshot: null,
+      draftDesign: null
+    };
+
+    const escapeHtmlClient = (str) => {
+      return String(str || "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    };
+
+    const showToast = (msg) => {
+      const el = document.getElementById("toastEl");
+      if (!el) return;
+      el.textContent = msg;
+      el.classList.add("show");
+      setTimeout(() => el.classList.remove("show"), 2600);
+    };
+
+    const apiRequest = async (endpoint, method = "GET", payload = null) => {
+      const headers = { "Content-Type": "application/json" };
+      if (clientState.deviceGuildId) {
+        headers["x-guild-id"] = clientState.deviceGuildId;
+      }
+      const opts = { method, headers };
+      if (payload !== null) {
+        opts.body = JSON.stringify(payload);
+      }
+      const res = await fetch(endpoint, opts);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || "Request failed (" + res.status + ")");
+      }
+      return data;
+    };
+
+    const styleLabelMap = {
+      1: "Primary (Blue)",
+      2: "Secondary (Gray)",
+      3: "Success (Green)",
+      4: "Danger (Red)"
+    };
+
+    const renderDesignEditor = () => {
+      const editorEl = document.getElementById("designButtonsEditor");
+      const previewEl = document.getElementById("panelLivePreview");
+      if (!editorEl || !previewEl || !clientState.draftDesign) return;
+
+      const d = clientState.draftDesign;
+      document.getElementById("designTitleInput").value = d.title || "";
+      document.getElementById("designDescInput").value = d.description || "";
+      document.getElementById("designFooterInput").value = d.footerText || "";
+
+      editorEl.innerHTML = "";
+      (d.buttons || []).forEach((btn, idx) => {
+        const row = document.createElement("div");
+        row.className = "design-btn-row";
+        row.innerHTML =
+          "<span style='font-size:12px;color:#94a3b8;min-width:22px;'>#" +
+          (idx + 1) +
+          "</span>" +
+          "<input type='text' data-btn-idx='" +
+          idx +
+          "' data-field='emoji' value='" +
+          escapeHtmlClient(btn.emoji || "") +
+          "' placeholder='Emoji' style='width:62px;text-align:center;' />" +
+          "<input type='text' data-btn-idx='" +
+          idx +
+          "' data-field='label' value='" +
+          escapeHtmlClient(btn.label) +
+          "' placeholder='Button label' style='flex:1;min-width:120px;' />" +
+          "<select data-btn-idx='" +
+          idx +
+          "' data-field='style' style='width:155px;'>" +
+          "<option value='1' " +
+          (btn.style === 1 ? "selected" : "") +
+          ">" +
+          styleLabelMap[1] +
+          "</option>" +
+          "<option value='2' " +
+          (btn.style === 2 ? "selected" : "") +
+          ">" +
+          styleLabelMap[2] +
+          "</option>" +
+          "<option value='3' " +
+          (btn.style === 3 ? "selected" : "") +
+          ">" +
+          styleLabelMap[3] +
+          "</option>" +
+          "<option value='4' " +
+          (btn.style === 4 ? "selected" : "") +
+          ">" +
+          styleLabelMap[4] +
+          "</option>" +
+          "</select>" +
+          "<button type='button' class='btn btn-ghost btn-sm' data-move-up='" +
+          idx +
+          "' " +
+          (idx === 0 ? "disabled" : "") +
+          ">▲</button>" +
+          "<button type='button' class='btn btn-ghost btn-sm' data-move-down='" +
+          idx +
+          "' " +
+          (idx === d.buttons.length - 1 ? "disabled" : "") +
+          ">▼</button>";
+        editorEl.appendChild(row);
+      });
+
+      editorEl.querySelectorAll("input, select").forEach((el) => {
+        el.addEventListener("input", () => {
+          const i = Number(el.getAttribute("data-btn-idx"));
+          const f = el.getAttribute("data-field");
+          if (clientState.draftDesign.buttons[i]) {
+            clientState.draftDesign.buttons[i][f] = f === "style" ? Number(el.value) : el.value;
+            renderLivePreview();
+          }
+        });
+      });
+
+      editorEl.querySelectorAll("[data-move-up]").forEach((el) => {
+        el.addEventListener("click", () => {
+          const i = Number(el.getAttribute("data-move-up"));
+          if (i > 0) {
+            const arr = clientState.draftDesign.buttons;
+            const tmp = arr[i - 1];
+            arr[i - 1] = arr[i];
+            arr[i] = tmp;
+            renderDesignEditor();
+          }
+        });
+      });
+
+      editorEl.querySelectorAll("[data-move-down]").forEach((el) => {
+        el.addEventListener("click", () => {
+          const i = Number(el.getAttribute("data-move-down"));
+          const arr = clientState.draftDesign && clientState.draftDesign.buttons ? clientState.draftDesign.buttons : [];
+          if (i < arr.length - 1) {
+            const tmp = arr[i + 1];
+            arr[i + 1] = arr[i];
+            arr[i] = tmp;
+            renderDesignEditor();
+          }
+        });
+      });
+
+      renderLivePreview();
+    };
+
+    const styleColorMap = {
+      1: "#5865f2",
+      2: "#4f545c",
+      3: "#2d7d46",
+      4: "#d83c3e"
+    };
+
+    const renderLivePreview = () => {
+      const previewEl = document.getElementById("panelLivePreview");
+      if (!previewEl || !clientState.draftDesign) return;
+      const d = clientState.draftDesign;
+      const btnsHtml = (d.buttons || [])
+        .map((b) => {
+          const stNum = Number(b.style || 1);
+          const bgVal = styleColorMap[stNum] || styleColorMap[1];
+          return (
+            "<span class='preview-btn-item' style='background:" +
+            bgVal +
+            ";'>" +
+            escapeHtmlClient(b.emoji || "") +
+            " " +
+            escapeHtmlClient(b.label) +
+            "</span>"
+          );
+        })
+        .join("");
+
+      previewEl.innerHTML =
+        "<div style='font-weight:700;font-size:15px;'>" +
+        escapeHtmlClient(d.title) +
+        "</div>" +
+        "<div style='font-size:13px;color:#cbd5e1;'>" +
+        escapeHtmlClient(d.description) +
+        "</div>" +
+        "<div class='preview-btns'>" +
+        btnsHtml +
+        "</div>" +
+        "<div style='font-size:11px;color:#94a3b8;'>" +
+        escapeHtmlClient(d.footerText) +
+        "</div>";
+    };
+
+    const applySnapshotToUi = (snap) => {
+      const prevOwnerId =
+        clientState.snapshot &&
+        clientState.snapshot.discordAccount &&
+        clientState.snapshot.discordAccount.user
+          ? clientState.snapshot.discordAccount.user.userId
+          : "";
+      const nextOwnerId =
+        snap && snap.discordAccount && snap.discordAccount.user
+          ? snap.discordAccount.user.userId
+          : "";
+
+      clientState.snapshot = snap;
+      const guild = snap.guild || {};
+      const plan = snap.plan || {};
+
+      if (guild.guildId) {
+        clientState.deviceGuildId = guild.guildId;
+        localStorage.setItem(CLIENT_GUILD_STORAGE_KEY, guild.guildId);
+      } else if (prevOwnerId !== nextOwnerId) {
+        clientState.deviceGuildId = "";
+        localStorage.removeItem(CLIENT_GUILD_STORAGE_KEY);
+      }
+
+      const botPill = document.getElementById("botStatusPill");
+      if (botPill) {
+        botPill.className = "pill pill-ok";
+        botPill.textContent = "● Bot: Online";
+      }
+
+      if (document.getElementById("headerGuildName")) {
+        const gText =
+          guild.guildName &&
+          !/^Discord Sunucusu/i.test(guild.guildName) &&
+          !/^Sunucu\\s*#/i.test(guild.guildName) &&
+          !/^Sunucu$/i.test(guild.guildName)
+            ? guild.guildName
+            : guild.guildId
+              ? "Server (" + String(guild.guildId).slice(-4) + ")"
+              : "No Server Linked";
+        document.getElementById("headerGuildName").textContent = gText;
+      }
+      if (document.getElementById("headerPlanName")) {
+        document.getElementById("headerPlanName").textContent = plan.name || "Free";
+      }
+
+      const accInfo = snap.discordAccount || {};
+      const loginBanner = document.getElementById("loginRequiredBanner");
+      if (loginBanner) {
+        loginBanner.style.display = accInfo.connected && accInfo.user ? "none" : "flex";
+      }
+      const cornerBtn = document.getElementById("cornerProfileBtn");
+      const connBox = document.getElementById("accountPopoverConnected");
+      const guestBox = document.getElementById("accountPopoverGuest");
+      const loginLink = document.getElementById("discordLoginContinueBtn");
+      if (loginLink) {
+        loginLink.href = "/auth/discord";
+      }
+
+      if (accInfo.connected && accInfo.user) {
+        if (cornerBtn) {
+          if (accInfo.user.avatarUrl) {
+            cornerBtn.innerHTML = "<img src='" + escapeHtmlClient(accInfo.user.avatarUrl) + "' alt='Avatar' />";
+          } else {
+            const ch = (accInfo.user.displayName || accInfo.user.username || "D")
+              .charAt(0)
+              .toUpperCase();
+            cornerBtn.textContent = ch;
+          }
+        }
+        if (connBox) connBox.style.display = "block";
+        if (guestBox) guestBox.style.display = "none";
+        const displayAcctName =
+          accInfo.user.displayName ||
+          accInfo.user.username ||
+          accInfo.user.userId ||
+          "Discord User";
+        if (document.getElementById("popoverUserName")) {
+          document.getElementById("popoverUserName").textContent = displayAcctName;
+        }
+        if (document.getElementById("popoverUserId")) {
+          document.getElementById("popoverUserId").textContent =
+            "ID: " +
+            accInfo.user.userId +
+            (accInfo.user.username ? " (@" + accInfo.user.username + ")" : "");
+        }
+        const avImg = document.getElementById("popoverUserAvatar");
+        if (avImg) {
+          if (accInfo.user.avatarUrl) {
+            avImg.src = accInfo.user.avatarUrl;
+            avImg.style.display = "block";
+          } else {
+            avImg.style.display = "none";
+          }
+        }
+      } else {
+        if (cornerBtn) cornerBtn.innerHTML = "👤";
+        if (connBox) connBox.style.display = "none";
+        if (guestBox) guestBox.style.display = "block";
+      }
+
+      const guildInp = document.getElementById("guildIdInput");
+      if (guildInp && document.activeElement !== guildInp) {
+        guildInp.value = guild.guildId || "";
+      }
+      const chInp = document.getElementById("panelChannelInput");
+      if (chInp && document.activeElement !== chInp) {
+        chInp.value = guild.panelChannelId || "";
+      }
+
+      const scripts = snap.scripts || [];
+      const keys = snap.keys || [];
+      const wl = snap.whitelist || [];
+      const bl = snap.blacklist || [];
+      const fm = snap.freeMode || {};
+
+      const fmPill = document.getElementById("freeModeStatusPill");
+      if (fmPill) {
+        if (fm.enabled) {
+          fmPill.className = "pill pill-ok";
+          fmPill.textContent = "ON • " + (fm.remainingText || fm.durationLabel || "Active");
+        } else {
+          fmPill.className = "pill";
+          fmPill.textContent = "Inactive";
+        }
+      }
+      const fmDurSel = document.getElementById("freeModeDurationSelect");
+      if (fmDurSel && fm.durationPreset && document.activeElement !== fmDurSel) {
+        fmDurSel.value = fm.durationPreset;
+      }
+
+      const scriptsEl = document.getElementById("statScriptsCount");
+      const keysEl = document.getElementById("statKeysCount");
+      const wlEl = document.getElementById("statWlCount");
+      const blEl = document.getElementById("statBlCount");
+      if (scriptsEl) scriptsEl.textContent = String(scripts.length);
+      if (keysEl) keysEl.textContent = String(keys.length);
+      if (wlEl) wlEl.textContent = String(wl.length);
+      if (blEl) blEl.textContent = String(bl.length);
+
+      const scriptOptionsHtml =
+        scripts.length > 0
+          ? scripts
+              .map(
+                (s) =>
+                  "<option value='" +
+                  escapeHtmlClient(s.id) +
+                  "'>" +
+                  escapeHtmlClient(s.name) +
+                  "</option>"
+              )
+              .join("")
+          : "<option value=''>Create a script first</option>";
+      const keyScriptSelectEl = document.getElementById("keyScriptSelect");
+      const prevKeyScriptVal = keyScriptSelectEl ? keyScriptSelectEl.value : "";
+      if (keyScriptSelectEl) {
+        keyScriptSelectEl.innerHTML = scriptOptionsHtml;
+        if (prevKeyScriptVal && scripts.some((s) => s.id === prevKeyScriptVal)) {
+          keyScriptSelectEl.value = prevKeyScriptVal;
+        }
+      }
+
+      const wlScriptSelectEl = document.getElementById("wlScriptSelect");
+      const prevWlScriptVal = wlScriptSelectEl ? wlScriptSelectEl.value : "";
+      if (wlScriptSelectEl) {
+        wlScriptSelectEl.innerHTML = scriptOptionsHtml;
+        if (prevWlScriptVal && scripts.some((s) => s.id === prevWlScriptVal)) {
+          wlScriptSelectEl.value = prevWlScriptVal;
+        }
+      }
+
+      const panelScriptSelectEl = document.getElementById("panelScriptSelect");
+      if (panelScriptSelectEl) {
+        const prevSelectedPanelScript = panelScriptSelectEl.value || "";
+        const panelScriptOptionsHtml =
+          "<option value=''>Default Panel (All / Unbound)</option>" +
+          scripts
+            .map(
+              (s) =>
+                "<option value='" +
+                escapeHtmlClient(s.id) +
+                "'>" +
+                escapeHtmlClient(s.name) +
+                "</option>"
+            )
+            .join("");
+        panelScriptSelectEl.innerHTML = panelScriptOptionsHtml;
+        if (prevSelectedPanelScript && scripts.some((s) => s.id === prevSelectedPanelScript)) {
+          panelScriptSelectEl.value = prevSelectedPanelScript;
+        }
+      }
+
+      const freeModeScriptSelectEl = document.getElementById("freeModeScriptSelect");
+      if (freeModeScriptSelectEl) {
+        const prevFmScript = fm.scriptId || freeModeScriptSelectEl.value || "";
+        freeModeScriptSelectEl.innerHTML =
+          "<option value=''>All Scripts</option>" +
+          scripts
+            .map(
+              (s) =>
+                "<option value='" +
+                escapeHtmlClient(s.id) +
+                "'>" +
+                escapeHtmlClient(s.name) +
+                "</option>"
+            )
+            .join("");
+        if (prevFmScript && scripts.some((s) => s.id === prevFmScript)) {
+          freeModeScriptSelectEl.value = prevFmScript;
+        }
+      }
+
+      document.getElementById("scriptsTableBody").innerHTML = scripts
+        .map(function (s) {
+          const modeLabel = s.mode === "url" ? "URL" : s.mode === "file" ? "File" : "Code";
+          const obfEnabled = s.obfuscationEnabled !== false;
+          const obfLabel = obfEnabled ? "ON (" + (s.obfuscationPreset || "Strong") + ")" : "OFF";
+          return (
+            "<tr>" +
+            "<td>" +
+            escapeHtmlClient(s.name) +
+            "</td>" +
+            "<td>" +
+            escapeHtmlClient(modeLabel) +
+            "</td>" +
+            "<td><span class='pill " +
+            (obfEnabled ? "pill-ok" : "") +
+            "'>" +
+            escapeHtmlClient(obfLabel) +
+            "</span></td>" +
+            "<td style='display:flex;gap:6px;flex-wrap:wrap;'>" +
+            "<button type='button' class='btn btn-primary btn-sm' data-edit-script='" +
+            escapeHtmlClient(s.id) +
+            "'>Update</button>" +
+            "<button type='button' class='btn btn-danger btn-sm' data-del-script='" +
+            escapeHtmlClient(s.id) +
+            "'>Delete</button>" +
+            "</td>" +
+            "</tr>"
+          );
+        })
+        .join("");
+
+      document.querySelectorAll("[data-edit-script]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const targetId = btn.getAttribute("data-edit-script");
+          const foundScript = ((clientState.snapshot && clientState.snapshot.scripts) || []).find(
+            (item) => item.id === targetId
+          );
+          const box = document.getElementById("editScriptModalBox");
+          if (foundScript && box) {
+            document.getElementById("editScriptIdInput").value = foundScript.id;
+            document.getElementById("editScriptNameInput").value = foundScript.name || "";
+            document.getElementById("editScriptModeSelect").value = foundScript.mode || "code";
+            document.getElementById("editScriptUrlInput").value = foundScript.url || "";
+            document.getElementById("editScriptCodeInput").value = foundScript.code || "";
+            const editObfChk = document.getElementById("editScriptObfToggle");
+            const editObfPreset = document.getElementById("editScriptObfPresetSelect");
+            const editObfRow = document.getElementById("editScriptObfPresetRow");
+            if (editObfChk) {
+              editObfChk.checked = foundScript.obfuscationEnabled !== false;
+              if (editObfRow) editObfRow.style.display = editObfChk.checked ? "flex" : "none";
+            }
+            if (editObfPreset) {
+              editObfPreset.value = foundScript.obfuscationPreset || "Strong";
+            }
+            const editFileInp = document.getElementById("editScriptFileInput");
+            if (editFileInp) editFileInp.value = "";
+            box.style.display = "flex";
+            box.scrollIntoView({ behavior: "smooth", block: "nearest" });
+          }
+        });
+      });
+
+      document.querySelectorAll("[data-del-script]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          try {
+            await apiRequest(
+              "/api/scripts/" + encodeURIComponent(btn.getAttribute("data-del-script")),
+              "DELETE"
+            );
+            showToast("Script deleted");
+            await refreshDashboardSnapshot();
+          } catch (err) {
+            showToast(err.message);
+          }
+        });
+      });
+
+      document.getElementById("keysTableBody").innerHTML = keys
+        .map(function (k) {
+          const matchedSc = scripts.find((sc) => sc.id === k.scriptId);
+          const scName = matchedSc ? matchedSc.name : k.scriptId || "-";
+          const isRevoked = Boolean(k.revoked);
+          let durText = k.durationLabel || "Lifetime";
+          if (k.expiresAt) {
+            const expMs = Date.parse(String(k.expiresAt));
+            if (Number.isFinite(expMs)) {
+              const diff = expMs - Date.now();
+              if (diff <= 0) {
+                durText = "Expired ❌";
+              } else {
+                const minsLeft = Math.ceil(diff / 60000);
+                const hrsLeft = Math.ceil(diff / 3600000);
+                const daysLeft = Math.ceil(diff / 86400000);
+                durText =
+                  minsLeft < 60
+                    ? minsLeft + "m left"
+                    : hrsLeft < 48
+                      ? hrsLeft + "h left"
+                      : daysLeft + "d left";
+              }
+            }
+          }
+          const statusBadge = isRevoked
+            ? "<span class='pill' style='background:rgba(239,68,68,0.16);border-color:rgba(239,68,68,0.4);color:#fca5a5;'>Deactivated</span>"
+            : "<span class='pill pill-ok'>" + escapeHtmlClient(durText) + "</span>";
+          const toggleLabel = isRevoked ? "Activate" : "Deactivate";
+          const toggleClass = isRevoked ? "btn btn-success btn-sm" : "btn btn-ghost btn-sm";
+          const claimedLabel = k.claimedByTag || k.claimedBy || "Unclaimed";
+          const claimedAvatarHtml = k.claimedByAvatar
+            ? "<img src='" +
+              escapeHtmlClient(k.claimedByAvatar) +
+              "' alt='' style='width:22px;height:22px;border-radius:50%;object-fit:cover;vertical-align:middle;margin-right:6px;' />"
+            : "";
+          return (
+            "<tr>" +
+            "<td><code>" +
+            escapeHtmlClient(k.code) +
+            "</code></td>" +
+            "<td>" +
+            escapeHtmlClient(scName) +
+            "</td>" +
+            "<td>" +
+            statusBadge +
+            "</td>" +
+            "<td>" +
+            claimedAvatarHtml +
+            escapeHtmlClient(claimedLabel) +
+            "</td>" +
+            "<td style='display:flex;gap:6px;flex-wrap:wrap;'>" +
+            "<button class='" +
+            toggleClass +
+            "' data-toggle-key='" +
+            escapeHtmlClient(k.id) +
+            "'>" +
+            toggleLabel +
+            "</button>" +
+            "<button class='btn btn-danger btn-sm' data-del-key='" +
+            escapeHtmlClient(k.id) +
+            "'>Delete</button>" +
+            "</td>" +
+            "</tr>"
+          );
+        })
+        .join("");
+
+      document.querySelectorAll("[data-toggle-key]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          try {
+            const res = await apiRequest(
+              "/api/keys/" + encodeURIComponent(btn.getAttribute("data-toggle-key")) + "/toggle",
+              "POST",
+              {}
+            );
+            showToast(res && res.revoked ? "Key deactivated" : "Key activated");
+            await refreshDashboardSnapshot();
+          } catch (err) {
+            showToast(err.message);
+          }
+        });
+      });
+
+      document.querySelectorAll("[data-del-key]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          try {
+            await apiRequest(
+              "/api/keys/" + encodeURIComponent(btn.getAttribute("data-del-key")),
+              "DELETE"
+            );
+            showToast("Key deleted");
+            await refreshDashboardSnapshot();
+          } catch (err) {
+            showToast(err.message);
+          }
+        });
+      });
+
+      document.getElementById("whitelistTableBody").innerHTML = wl
+        .map(function (w) {
+          const matchedScript = scripts.find((sc) => sc.id === w.scriptId);
+          const scriptLabel = matchedScript ? matchedScript.name : w.scriptId || "-";
+          const userLabel = w.discordName || w.tag || w.discordId;
+          const avatarHtml = w.avatarUrl
+            ? "<img src='" +
+              escapeHtmlClient(w.avatarUrl) +
+              "' alt='' style='width:24px;height:24px;border-radius:50%;object-fit:cover;vertical-align:middle;margin-right:8px;' />"
+            : "";
+          return (
+            "<tr>" +
+            "<td>" +
+            avatarHtml +
+            "<span>" +
+            escapeHtmlClient(userLabel) +
+            "</span> <code style='font-size:11px;opacity:0.75;'>" +
+            escapeHtmlClient(w.discordId) +
+            "</code></td>" +
+            "<td>" +
+            escapeHtmlClient(scriptLabel) +
+            "</td>" +
+            "<td><button class='btn btn-danger btn-sm' data-del-wl='" +
+            escapeHtmlClient(w.discordId) +
+            "' data-del-wl-script='" +
+            escapeHtmlClient(w.scriptId || "") +
+            "'>Remove</button></td>" +
+            "</tr>"
+          );
+        })
+        .join("");
+
+      document.querySelectorAll("[data-del-wl]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          try {
+            const uidVal = encodeURIComponent(btn.getAttribute("data-del-wl"));
+            const sidVal = btn.getAttribute("data-del-wl-script") || "";
+            const q = sidVal ? "?scriptId=" + encodeURIComponent(sidVal) : "";
+            await apiRequest("/api/whitelist/" + uidVal + q, "DELETE");
+            showToast("Removed from whitelist");
+            await refreshDashboardSnapshot();
+          } catch (err) {
+            showToast(err.message);
+          }
+        });
+      });
+
+      document.getElementById("blacklistTableBody").innerHTML = bl
+        .map(function (b) {
+          return (
+            "<tr>" +
+            "<td>" +
+            escapeHtmlClient(b.discordId) +
+            "</td>" +
+            "<td><button class='btn btn-danger btn-sm' data-del-bl='" +
+            escapeHtmlClient(b.discordId) +
+            "'>Remove</button></td>" +
+            "</tr>"
+          );
+        })
+        .join("");
+
+      document.querySelectorAll("[data-del-bl]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          try {
+            await apiRequest(
+              "/api/blacklist/" + encodeURIComponent(btn.getAttribute("data-del-bl")),
+              "DELETE"
+            );
+            showToast("Removed from blacklist");
+            await refreshDashboardSnapshot();
+          } catch (err) {
+            showToast(err.message);
+          }
+        });
+      });
+
+      document.getElementById("auditLogsBody").innerHTML = (snap.auditLogs || [])
+        .slice(0, 12)
+        .map(function (l) {
+          return (
+            "<tr>" +
+            "<td>" +
+            escapeHtmlClient(l.action) +
+            "</td>" +
+            "<td>" +
+            escapeHtmlClient(l.details) +
+            "</td>" +
+            "<td>" +
+            escapeHtmlClient(l.timestamp ? new Date(l.timestamp).toLocaleTimeString() : "") +
+            "</td>" +
+            "</tr>"
+          );
+        })
+        .join("");
+
+      const adminSection = document.getElementById("adminApiKeySection");
+      if (adminSection) {
+        adminSection.style.display = snap.isAdminView ? "flex" : "none";
+      }
+      if (snap.isAdminView) {
+        document.getElementById("adminApiKeysBody").innerHTML = (snap.apiKeys || [])
+          .map(function (ak) {
+            const whoUsed = ak.usedByUser
+              ? ak.usedByUser.displayName || ak.usedByUser.username || ak.usedByUser.userId || ""
+              : "Unused";
+            return (
+              "<tr>" +
+              "<td><code>" +
+              escapeHtmlClient(ak.code) +
+              "</code></td>" +
+              "<td>" +
+              escapeHtmlClient(ak.planName) +
+              "</td>" +
+              "<td>" +
+              escapeHtmlClient(ak.label || "-") +
+              "</td>" +
+              "<td>" +
+              escapeHtmlClient(whoUsed) +
+              "</td>" +
+              "<td>" +
+              (ak.revoked ? "Revoked" : "Active") +
+              "</td>" +
+              "<td><button class='btn btn-danger btn-sm' data-revoke-api='" +
+              escapeHtmlClient(ak.id) +
+              "'>Delete</button></td>" +
+              "</tr>"
+            );
+          })
+          .join("");
+
+        document.querySelectorAll("[data-revoke-api]").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            try {
+              await apiRequest(
+                "/api/admin/api-keys/" + encodeURIComponent(btn.getAttribute("data-revoke-api")),
+                "DELETE"
+              );
+              showToast("API key deleted");
+              await refreshDashboardSnapshot();
+            } catch (err) {
+              showToast(err.message);
+            }
+          });
+        });
+      }
+
+      const defaultDesignFallback = {
+        title: "SADO PROTECT • License & Script Panel",
+        description:
+          "Use the buttons below to redeem your license key, reset your HWID, or retrieve your protected script.",
+        color: 3899382,
+        footerText: "SADO PROTECT • Premium Security System",
+        imageUrl: "",
+        buttons: [
+          { id: "btn_redeem_key", label: "Redeem Key", style: 1, emoji: "🔑" },
+          { id: "btn_get_script", label: "Get Script", style: 3, emoji: "📜" },
+          { id: "btn_reset_hwid", label: "Reset HWID", style: 4, emoji: "⚙️" },
+          { id: "btn_stats", label: "My Stats", style: 2, emoji: "📊" }
+        ]
+      };
+
+      const incomingDesign =
+        snap.panelDesign &&
+        typeof snap.panelDesign === "object" &&
+        Array.isArray(snap.panelDesign.buttons) &&
+        snap.panelDesign.buttons.length > 0
+          ? snap.panelDesign
+          : defaultDesignFallback;
+
+      if (
+        prevOwnerId !== nextOwnerId ||
+        !clientState.draftDesign ||
+        !Array.isArray(clientState.draftDesign.buttons) ||
+        clientState.draftDesign.buttons.length === 0
+      ) {
+        clientState.draftDesign = JSON.parse(JSON.stringify(incomingDesign));
+        renderDesignEditor();
+      }
+    };
+
+    const refreshDashboardSnapshot = async () => {
+      try {
+        const queryStr = isAdminQuery ? "?admin=1" : "";
+        const snap = await apiRequest("/api/snapshot" + queryStr, "GET");
+        applySnapshotToUi(snap);
+      } catch (err) {
+        showToast(err.message);
+      }
+    };
+
+    const bindDashboardEvents = () => {
+      document.querySelectorAll(".nav-btn").forEach((btn) => {
+        btn.onclick = () => {
+          document.querySelectorAll(".nav-btn").forEach((b) => b.classList.remove("active"));
+          btn.classList.add("active");
+          const tabName = btn.getAttribute("data-tab");
+          document.querySelectorAll(".tab-pane").forEach((p) => p.classList.remove("active"));
+          const pane = document.getElementById("tab-" + tabName);
+          if (pane) pane.classList.add("active");
+          if (pane && window.innerWidth <= 820) pane.scrollIntoView({ behavior: "smooth" });
+        };
+      });
+
+      const cornerProfileBtn = document.getElementById("cornerProfileBtn");
+      const accountPopover = document.getElementById("discordAccountPopover");
+      if (cornerProfileBtn && accountPopover) {
+        cornerProfileBtn.onclick = (ev) => {
+          ev.stopPropagation();
+          accountPopover.classList.toggle("open");
+        };
+        document.addEventListener("click", (ev) => {
+          if (!accountPopover.contains(ev.target) && ev.target !== cornerProfileBtn) {
+            accountPopover.classList.remove("open");
+          }
+        });
+      }
+
+      const disconnectBtn = document.getElementById("disconnectDiscordBtn");
+      if (disconnectBtn) {
+        disconnectBtn.onclick = async () => {
+          try {
+            await apiRequest("/api/auth/discord/logout", "POST", {});
+            clientState.deviceGuildId = "";
+            localStorage.removeItem(CLIENT_GUILD_STORAGE_KEY);
+            showToast("Discord account disconnected");
+            await refreshDashboardSnapshot();
+          } catch (err) {
+            showToast(err.message);
+          }
+        };
+      }
+
+      const refreshBtn = document.getElementById("refreshSnapshotBtn");
+      if (refreshBtn) refreshBtn.onclick = refreshDashboardSnapshot;
+
+      const saveGuildBtn = document.getElementById("saveGuildSettingsBtn");
+      if (saveGuildBtn) {
+        saveGuildBtn.onclick = async () => {
+          try {
+            const guildId = document.getElementById("guildIdInput").value.trim();
+            const panelChannelId = document.getElementById("panelChannelInput").value.trim();
+            if (guildId) {
+              clientState.deviceGuildId = guildId;
+              localStorage.setItem(CLIENT_GUILD_STORAGE_KEY, guildId);
+            }
+            const saveRes = await apiRequest("/api/guild/settings", "POST", {
+              guildId,
+              panelChannelId
+            });
+            if (saveRes && saveRes.guildName && document.getElementById("headerGuildName")) {
+              document.getElementById("headerGuildName").textContent = saveRes.guildName;
+            }
+            showToast("Server and channel settings saved");
+            await refreshDashboardSnapshot();
+          } catch (err) {
+            showToast(err.message);
+          }
+        };
+      }
+
+      const enableFreeModeBtn = document.getElementById("enableFreeModeBtn");
+      if (enableFreeModeBtn) {
+        enableFreeModeBtn.onclick = async () => {
+          try {
+            const durationPreset = document.getElementById("freeModeDurationSelect").value;
+            const scriptId = document.getElementById("freeModeScriptSelect").value;
+            const res = await apiRequest("/api/freemode", "POST", {
+              enabled: true,
+              durationPreset,
+              scriptId
+            });
+            showToast("Free Mode enabled (" + (res && res.freeMode ? res.freeMode.durationLabel : durationPreset) + ")");
+            await refreshDashboardSnapshot();
+          } catch (err) {
+            showToast(err.message);
+          }
+        };
+      }
+
+      const disableFreeModeBtn = document.getElementById("disableFreeModeBtn");
+      if (disableFreeModeBtn) {
+        disableFreeModeBtn.onclick = async () => {
+          try {
+            await apiRequest("/api/freemode", "POST", { enabled: false });
+            showToast("Free Mode disabled");
+            await refreshDashboardSnapshot();
+          } catch (err) {
+            showToast(err.message);
+          }
+        };
+      }
+
+      const triggerSendPanel = async () => {
+        try {
+          const guildId = document.getElementById("guildIdInput").value.trim();
+          const channelId = document.getElementById("panelChannelInput").value.trim();
+          const panelScriptSel = document.getElementById("panelScriptSelect");
+          const scriptId = panelScriptSel ? panelScriptSel.value.trim() : "";
+          await apiRequest("/api/panel/send", "POST", { guildId, channelId, scriptId });
+          showToast(scriptId ? "Script-specific panel sent to channel" : "Panel sent to channel");
+          await refreshDashboardSnapshot();
+        } catch (err) {
+          showToast(err.message);
+        }
+      };
+
+      const sendQuickBtn = document.getElementById("sendPanelQuickBtn");
+      if (sendQuickBtn) sendQuickBtn.onclick = triggerSendPanel;
+      const sendDesignedBtn = document.getElementById("sendDesignedPanelBtn");
+      if (sendDesignedBtn) sendDesignedBtn.onclick = triggerSendPanel;
+
+      const scriptObfToggle = document.getElementById("scriptObfuscationToggle");
+      const scriptObfPresetRow = document.getElementById("scriptObfPresetRow");
+      if (scriptObfToggle && scriptObfPresetRow) {
+        scriptObfToggle.onchange = () => {
+          scriptObfPresetRow.style.display = scriptObfToggle.checked ? "flex" : "none";
+        };
+      }
+
+      const scriptModeSelect = document.getElementById("scriptModeSelect");
+      const scriptFileRow = document.getElementById("scriptFileRow");
+      const scriptFileInput = document.getElementById("scriptFileInput");
+      if (scriptModeSelect && scriptFileRow) {
+        const syncCreateScriptModeUi = () => {
+          const isFileMode = scriptModeSelect.value === "file";
+          scriptFileRow.style.display = isFileMode ? "flex" : "none";
+          if (isFileMode && scriptFileInput) {
+            scriptFileInput.click();
+          }
+        };
+        scriptModeSelect.onchange = syncCreateScriptModeUi;
+      }
+
+      if (scriptFileInput) {
+        scriptFileInput.onchange = async () => {
+          const file = scriptFileInput.files && scriptFileInput.files[0];
+          if (!file) return;
+          const text = await file.text();
+          document.getElementById("scriptCodeInput").value = text;
+          const nameInp = document.getElementById("scriptNameInput");
+          if (nameInp && !nameInp.value.trim()) {
+            nameInp.value = file.name.replace(/\.[^/.]+$/, "");
+          }
+          showToast("File loaded: " + file.name);
+        };
+      }
+
+      const editScriptObfToggle = document.getElementById("editScriptObfToggle");
+      const editScriptObfPresetRow = document.getElementById("editScriptObfPresetRow");
+      if (editScriptObfToggle && editScriptObfPresetRow) {
+        editScriptObfToggle.onchange = () => {
+          editScriptObfPresetRow.style.display = editScriptObfToggle.checked ? "flex" : "none";
+        };
+      }
+
+      const createScriptBtn = document.getElementById("createScriptBtn");
+      if (createScriptBtn) {
+        createScriptBtn.onclick = async () => {
+          try {
+            const name = document.getElementById("scriptNameInput").value.trim();
+            const mode = document.getElementById("scriptModeSelect").value;
+            const url = document.getElementById("scriptUrlInput").value.trim();
+            const code = document.getElementById("scriptCodeInput").value;
+            const obfuscationEnabled = scriptObfToggle ? scriptObfToggle.checked : true;
+            const obfuscationPreset = document.getElementById("scriptObfPresetSelect")
+              ? document.getElementById("scriptObfPresetSelect").value
+              : "Strong";
+            const fileName =
+              scriptFileInput && scriptFileInput.files && scriptFileInput.files[0]
+                ? scriptFileInput.files[0].name
+                : "";
+            await apiRequest("/api/scripts", "POST", {
+              name,
+              mode,
+              url,
+              code,
+              fileName,
+              obfuscationEnabled,
+              obfuscationPreset
+            });
+            document.getElementById("scriptNameInput").value = "";
+            document.getElementById("scriptUrlInput").value = "";
+            document.getElementById("scriptCodeInput").value = "";
+            if (scriptFileInput) scriptFileInput.value = "";
+            showToast("Script created");
+            await refreshDashboardSnapshot();
+          } catch (err) {
+            showToast(err.message);
+          }
+        };
+      }
+
+      const editScriptFileInput = document.getElementById("editScriptFileInput");
+      if (editScriptFileInput) {
+        editScriptFileInput.onchange = async () => {
+          const file = editScriptFileInput.files && editScriptFileInput.files[0];
+          if (!file) return;
+          const text = await file.text();
+          document.getElementById("editScriptCodeInput").value = text;
+          document.getElementById("editScriptModeSelect").value = "file";
+          const editNameInp = document.getElementById("editScriptNameInput");
+          if (editNameInp && !editNameInp.value.trim()) {
+            editNameInp.value = file.name.replace(/\.[^/.]+$/, "");
+          }
+          showToast("File loaded: " + file.name);
+        };
+      }
+
+      const saveUpdatedScriptBtn = document.getElementById("saveUpdatedScriptBtn");
+      const cancelEditScriptBtn = document.getElementById("cancelEditScriptBtn");
+      if (cancelEditScriptBtn) {
+        cancelEditScriptBtn.onclick = () => {
+          const box = document.getElementById("editScriptModalBox");
+          if (box) box.style.display = "none";
+        };
+      }
+      if (saveUpdatedScriptBtn) {
+        saveUpdatedScriptBtn.onclick = async () => {
+          try {
+            const scriptId = document.getElementById("editScriptIdInput").value.trim();
+            const name = document.getElementById("editScriptNameInput").value.trim();
+            const mode = document.getElementById("editScriptModeSelect").value;
+            const url = document.getElementById("editScriptUrlInput").value.trim();
+            const code = document.getElementById("editScriptCodeInput").value;
+            const obfuscationEnabled = editScriptObfToggle ? editScriptObfToggle.checked : true;
+            const obfuscationPreset = document.getElementById("editScriptObfPresetSelect")
+              ? document.getElementById("editScriptObfPresetSelect").value
+              : "Strong";
+            const fileName =
+              editScriptFileInput && editScriptFileInput.files && editScriptFileInput.files[0]
+                ? editScriptFileInput.files[0].name
+                : "";
+            await apiRequest("/api/scripts/" + encodeURIComponent(scriptId), "PUT", {
+              name,
+              mode,
+              url,
+              code,
+              fileName,
+              obfuscationEnabled,
+              obfuscationPreset
+            });
+            const box = document.getElementById("editScriptModalBox");
+            if (box) box.style.display = "none";
+            showToast("Script updated");
+            await refreshDashboardSnapshot();
+          } catch (err) {
+            showToast(err.message);
+          }
+        };
+      }
+
+      const obfFileInput = document.getElementById("obfFileInput");
+      if (obfFileInput) {
+        obfFileInput.onchange = async () => {
+          const file = obfFileInput.files && obfFileInput.files[0];
+          if (!file) return;
+          const text = await file.text();
+          document.getElementById("obfSourceInput").value = text;
+          showToast("Loaded: " + file.name);
+        };
+      }
+
+      const runObfuscateBtn = document.getElementById("runObfuscateBtn");
+      if (runObfuscateBtn) {
+        runObfuscateBtn.onclick = async () => {
+          try {
+            const code = document.getElementById("obfSourceInput").value;
+            const preset = document.getElementById("obfPresetSelect").value;
+            if (!code.trim()) {
+              showToast("Enter Lua source code first");
+              return;
+            }
+            const res = await apiRequest("/api/obfuscate", "POST", { code, preset });
+            document.getElementById("obfOutputCode").value = res.obfuscatedCode || "";
+            const badge = document.getElementById("obfEngineBadge");
+            if (badge && res.engine) badge.textContent = "(" + res.engine + ")";
+            showToast("Script obfuscated successfully!");
+          } catch (err) {
+            showToast(err.message);
+          }
+        };
+      }
+
+      const copyObfuscatedBtn = document.getElementById("copyObfuscatedBtn");
+      if (copyObfuscatedBtn) {
+        copyObfuscatedBtn.onclick = async () => {
+          const out = document.getElementById("obfOutputCode").value;
+          if (!out.trim()) {
+            showToast("Nothing to copy yet");
+            return;
+          }
+          try {
+            await navigator.clipboard.writeText(out);
+            showToast("Obfuscated code copied!");
+          } catch (_e) {
+            document.getElementById("obfOutputCode").select();
+            document.execCommand("copy");
+            showToast("Obfuscated code copied!");
+          }
+        };
+      }
+
+      const downloadObfuscatedBtn = document.getElementById("downloadObfuscatedBtn");
+      if (downloadObfuscatedBtn) {
+        downloadObfuscatedBtn.onclick = () => {
+          const out = document.getElementById("obfOutputCode").value;
+          if (!out.trim()) {
+            showToast("Obfuscate a script first");
+            return;
+          }
+          const blob = new Blob([out], { type: "text/plain;charset=utf-8" });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = "sado_protect_obfuscated.lua";
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          URL.revokeObjectURL(url);
+          showToast("Downloaded sado_protect_obfuscated.lua");
+        };
+      }
+
+      const createLicenseKeyBtn = document.getElementById("createLicenseKeyBtn");
+      if (createLicenseKeyBtn) {
+        createLicenseKeyBtn.onclick = async () => {
+          const codeInput = document.getElementById("keyCustomCodeInput");
+          const scriptSelect = document.getElementById("keyScriptSelect");
+          const durationSelect = document.getElementById("keyDurationSelect");
+          const code = codeInput ? codeInput.value.trim() : "";
+          const scriptId = scriptSelect ? scriptSelect.value : "";
+          const durationPreset = durationSelect ? durationSelect.value : "lifetime";
+
+          createLicenseKeyBtn.disabled = true;
+          try {
+            const res = await apiRequest("/api/keys", "POST", { code, scriptId, durationPreset });
+            if (codeInput) codeInput.value = "";
+            showToast("License key generated: " + (res && res.key && res.key.code ? res.key.code : ""));
+            await refreshDashboardSnapshot();
+          } catch (err) {
+            showToast(err.message);
+          } finally {
+            createLicenseKeyBtn.disabled = false;
+          }
+        };
+      }
+
+      const savePanelDesignBtn = document.getElementById("savePanelDesignBtn");
+      if (savePanelDesignBtn) {
+        savePanelDesignBtn.onclick = async () => {
+          try {
+            if (clientState.draftDesign) {
+              clientState.draftDesign.title = document.getElementById("designTitleInput").value;
+              clientState.draftDesign.description = document.getElementById("designDescInput").value;
+              clientState.draftDesign.footerText = document.getElementById("designFooterInput").value;
+            }
+            await apiRequest("/api/panel-design", "POST", {
+              panelDesign: clientState.draftDesign
+            });
+            showToast("Panel design saved");
+            await refreshDashboardSnapshot();
+          } catch (err) {
+            showToast(err.message);
+          }
+        };
+      }
+
+      const addWhitelistBtn = document.getElementById("addWhitelistBtn");
+      if (addWhitelistBtn) {
+        addWhitelistBtn.onclick = async () => {
+          try {
+            const discordId = document.getElementById("wlDiscordIdInput").value.trim();
+            const scriptId = document.getElementById("wlScriptSelect").value;
+            await apiRequest("/api/whitelist", "POST", { discordId, scriptId });
+            document.getElementById("wlDiscordIdInput").value = "";
+            showToast("Added to whitelist");
+            await refreshDashboardSnapshot();
+          } catch (err) {
+            showToast(err.message);
+          }
+        };
+      }
+
+      const addBlacklistBtn = document.getElementById("addBlacklistBtn");
+      if (addBlacklistBtn) {
+        addBlacklistBtn.onclick = async () => {
+          try {
+            const discordId = document.getElementById("blDiscordIdInput").value.trim();
+            await apiRequest("/api/blacklist", "POST", { discordId });
+            document.getElementById("blDiscordIdInput").value = "";
+            showToast("Added to blacklist");
+            await refreshDashboardSnapshot();
+          } catch (err) {
+            showToast(err.message);
+          }
+        };
+      }
+
+      const activateUserApiKeyBtn = document.getElementById("activateUserApiKeyBtn");
+      if (activateUserApiKeyBtn) {
+        activateUserApiKeyBtn.onclick = async () => {
+          try {
+            const apiKey = document.getElementById("userApiKeyInput").value.trim();
+            const discordUserInput = document.getElementById("apiUserDiscordNameInput").value.trim();
+            await apiRequest("/api/plan/activate-api", "POST", { apiKey, discordUserInput });
+            document.getElementById("userApiKeyInput").value = "";
+            showToast("Plan activated via API key");
+            await refreshDashboardSnapshot();
+          } catch (err) {
+            showToast(err.message);
+          }
+        };
+      }
+
+      const createAdminApiBtn = document.getElementById("createAdminApiKeyBtn");
+      if (createAdminApiBtn) {
+        createAdminApiBtn.onclick = async () => {
+          try {
+            const planId = document.getElementById("adminApiPlanSelect").value;
+            const label = document.getElementById("adminApiLabelInput").value.trim();
+            await apiRequest("/api/admin/api-keys", "POST", { planId, label });
+            document.getElementById("adminApiLabelInput").value = "";
+            showToast("New API key generated");
+            await refreshDashboardSnapshot();
+          } catch (err) {
+            showToast(err.message);
+          }
+        };
+      }
+    };
+
+    document.addEventListener("DOMContentLoaded", () => {
+      bindDashboardEvents();
+      refreshDashboardSnapshot();
+    });
+  </script>
+</body>
+</html>`;
+};
+
+const createHttpServer = () => {
+  return http.createServer(async (req, res) => {
+    try {
+      const baseUrl = getBaseUrlFromRequest(req);
+      const reqUrl = new URL(req.url || "/", baseUrl);
+      const pathname = reqUrl.pathname;
+      const method = String(req.method || "GET").toUpperCase();
+      const sessionUser = getSessionDiscordUserFromRequest(req);
+      const sessionUid = sanitizeSnowflakeId(sessionUser && sessionUser.userId);
+
+      if (method === "GET" && pathname === "/loader-report") {
+        const repUid = sanitizeSnowflakeId(reqUrl.searchParams.get("uid") || "");
+        const repGid = sanitizeSnowflakeId(reqUrl.searchParams.get("gid") || "");
+        const repReason = sanitizeText(
+          reqUrl.searchParams.get("reason") || "ANTI_LEAK",
+          "ANTI_LEAK"
+        ).slice(0, 80);
+        const ownerId = repGid ? resolveOwnerDiscordIdForGuild(repGid) : "";
+        if (repUid) {
+          const bl = getBlacklistForGuild(repGid, ownerId);
+          if (!bl.some((b) => String(b.discordId) === repUid)) {
+            bl.push({
+              discordId: repUid,
+              reason: `Auto-Blacklist (${repReason})`,
+              addedAt: new Date().toISOString()
+            });
+            syncAccountAndTenant(ownerId, repGid);
+            saveAppStateToDisk();
+            appendAuditLog(
+              "AUTO_BLACKLIST_LEAK",
+              `${repUid} -> ${repReason}`,
+              repGid,
+              ownerId
+            );
+          }
+        }
+        res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end("-- blocked");
+        return;
+      }
+
+      if (method === "GET" && pathname.startsWith("/loader/")) {
+        const requestedScriptId = decodeURIComponent(pathname.replace("/loader/", "")).trim();
+        const providedKey = sanitizeText(reqUrl.searchParams.get("key") || "", "").toUpperCase();
+        const providedUid = sanitizeSnowflakeId(reqUrl.searchParams.get("uid") || "");
+        const providedGid = sanitizeSnowflakeId(reqUrl.searchParams.get("gid") || "");
+
+        const uaHeader = String(req.headers["user-agent"] || "").toLowerCase();
+        const acceptHeader = String(req.headers["accept"] || "").toLowerCase();
+        const isBrowserRequest =
+          acceptHeader.includes("text/html") &&
+          !uaHeader.includes("roblox") &&
+          /mozilla|chrome|safari|firefox|edge|opera/.test(uaHeader);
+
+        if (isBrowserRequest) {
+          res.writeHead(403, {
+            "Content-Type": "text/plain; charset=utf-8",
+            "Cache-Control": "no-store, no-cache, must-revalidate, private"
+          });
+          res.end("-- Protected by SADO PROTECT");
+          return;
+        }
+
+        const sendLuaError = (reasonText) => {
+          const safeReason = String(reasonText || "Access Denied").replace(/"/g, '\\"');
+          res.writeHead(200, {
+            "Content-Type": "text/plain; charset=utf-8",
+            "Cache-Control": "no-store"
+          });
+          res.end(`warn("[SADO PROTECT] ${safeReason}")`);
+        };
+
+        const sendLuaKick = (kickReason) => {
+          const safeKick = String(kickReason || "HWID is bound to another device!")
+            .replace(/\\/g, "\\\\")
+            .replace(/"/g, '\\"');
+          const luaKickCode = [
+            "(function()",
+            "  local Players = game:GetService('Players')",
+            "  local lp = Players.LocalPlayer",
+            `  local msg = "[SADO PROTECT] ${safeKick}"`,
+            "  local function _doKick(p)",
+            "    if p then pcall(function() p:Kick(msg) end) end",
+            "  end",
+            "  if lp then _doKick(lp) end",
+            "  Players.PlayerAdded:Connect(function(p)",
+            "    if p == Players.LocalPlayer then _doKick(p) end",
+            "  end)",
+            "  task.spawn(function()",
+            "    for _ = 1, 20 do",
+            "      lp = Players.LocalPlayer",
+            "      if lp then _doKick(lp) end",
+            "      task.wait(0.25)",
+            "    end",
+            "  end)",
+            "end)()"
+          ].join("\n");
+          res.writeHead(200, {
+            "Content-Type": "text/plain; charset=utf-8",
+            "Cache-Control": "no-store"
+          });
+          res.end(luaKickCode);
+        };
+
+        const rawHeaderHwid = sanitizeText(
+          String(
+            req.headers["syn-fingerprint"] ||
+              req.headers["sw-fingerprint"] ||
+              req.headers["exploit-guid"] ||
+              req.headers["flux-fingerprint"] ||
+              req.headers["krnl-hwid"] ||
+              req.headers["x-hwid"] ||
+              req.headers["fingerprint"] ||
+              reqUrl.searchParams.get("hwid") ||
+              ""
+          ),
+          ""
+        ).slice(0, 180);
+
+        const clientIpRaw = sanitizeText(
+          String(
+            req.headers["cf-connecting-ip"] ||
+              (req.headers["x-forwarded-for"]
+                ? String(req.headers["x-forwarded-for"]).split(",")[0]
+                : "") ||
+              (req.socket && req.socket.remoteAddress) ||
+              ""
+          ),
+          ""
+        );
+        const clientUaRaw = sanitizeText(String(req.headers["user-agent"] || ""), "");
+        const fallbackDeviceSig =
+          clientIpRaw || clientUaRaw
+            ? `DEV-${crypto
+                .createHash("sha256")
+                .update(`${clientIpRaw}::${clientUaRaw}`)
+                .digest("hex")
+                .slice(0, 28)
+                .toUpperCase()}`
+            : "";
+
+        const effectiveHwid = rawHeaderHwid || fallbackDeviceSig;
+        const hasDeviceFingerprint = Boolean(effectiveHwid);
+        const cleanRequestedScript =
+          requestedScriptId && requestedScriptId !== "default" ? requestedScriptId : "";
+
+        let matchedGuildId = providedGid;
+        let matchedOwnerId = providedGid ? resolveOwnerDiscordIdForGuild(providedGid) : "";
+        let matchedKey = null;
+
+        const searchKeyInList = (list = []) => {
+          if (!Array.isArray(list)) return null;
+          if (providedKey) {
+            return list.find(
+              (k) =>
+                String(k.code || "").toUpperCase() === providedKey &&
+                doesRecordMatchTargetScript(k.scriptId, cleanRequestedScript)
+            );
+          }
+          if (providedUid) {
+            return list.find(
+              (k) =>
+                String(k.claimedBy || "") === providedUid &&
+                doesRecordMatchTargetScript(k.scriptId, cleanRequestedScript)
+            );
+          }
+          return null;
+        };
+
+        if (matchedGuildId || matchedOwnerId) {
+          matchedKey = searchKeyInList(getKeysForGuild(matchedGuildId, matchedOwnerId));
+        }
+
+        if (!matchedKey && APP_STATE.accounts && typeof APP_STATE.accounts === "object") {
+          for (const [accUid, accRec] of Object.entries(APP_STATE.accounts)) {
+            const found = searchKeyInList((accRec && accRec.keys) || []);
+            if (found) {
+              matchedOwnerId = accUid;
+              matchedGuildId = matchedGuildId || sanitizeSnowflakeId(accRec && accRec.guildId);
+              matchedKey = found;
+              break;
+            }
+          }
+        }
+
+        if (!matchedKey && APP_STATE.tenants && typeof APP_STATE.tenants === "object") {
+          for (const [gid, tRec] of Object.entries(APP_STATE.tenants)) {
+            const found = searchKeyInList((tRec && tRec.keys) || []);
+            if (found) {
+              matchedGuildId = gid;
+              matchedOwnerId = matchedOwnerId || sanitizeSnowflakeId(tRec && tRec.ownerDiscordId);
+              matchedKey = found;
+              break;
+            }
+          }
+        }
+
+        const wlList = getWhitelistForGuild(matchedGuildId, matchedOwnerId);
+        let wlEntry = wlList.find(
+          (w) =>
+            doesRecordMatchTargetScript(w.scriptId, cleanRequestedScript) &&
+            ((providedUid && String(w.discordId) === providedUid) ||
+              (providedKey && String(w.keyCode || "").toUpperCase() === providedKey) ||
+              (matchedKey &&
+                String(w.keyCode || "").toUpperCase() === String(matchedKey.code || "").toUpperCase()))
+        );
+
+        let activeFreeModeForLoader = isFreeModeActiveForScript(
+          getFreeModeForWorkspace(matchedGuildId, matchedOwnerId),
+          cleanRequestedScript
+        );
+
+        if (!activeFreeModeForLoader && cleanRequestedScript) {
+          if (APP_STATE.accounts && typeof APP_STATE.accounts === "object") {
+            for (const [accUid, accRec] of Object.entries(APP_STATE.accounts)) {
+              if (!accRec || !Array.isArray(accRec.scripts)) continue;
+              if (accRec.scripts.some((s) => s && s.id === cleanRequestedScript)) {
+                if (isFreeModeActiveForScript(accRec.freeMode, cleanRequestedScript)) {
+                  activeFreeModeForLoader = true;
+                  matchedOwnerId = accUid;
+                  matchedGuildId = matchedGuildId || sanitizeSnowflakeId(accRec.guildId);
+                  break;
+                }
+              }
+            }
+          }
+        }
+
+        if (matchedKey && matchedKey.revoked && !activeFreeModeForLoader) {
+          sendLuaKick("Your license key has been deactivated by the owner!");
+          return;
+        }
+
+        if (
+          !activeFreeModeForLoader &&
+          ((matchedKey && isKeyOrWlRecordExpired(matchedKey)) || (wlEntry && isKeyOrWlRecordExpired(wlEntry)))
+        ) {
+          sendLuaKick("Your license key has expired! Please renew your key.");
+          return;
+        }
+
+        if (!matchedKey && !wlEntry && !activeFreeModeForLoader) {
+          sendLuaKick("No active whitelist or valid key found for this script!");
+          return;
+        }
+
+        const effectiveKey =
+          providedKey ||
+          (matchedKey && matchedKey.code) ||
+          (wlEntry && wlEntry.keyCode && wlEntry.keyCode !== "MANUAL-WL"
+            ? wlEntry.keyCode
+            : activeFreeModeForLoader
+              ? "FREEMODE"
+              : "SADO-ACTIVE-KEY");
+        const effectiveUid =
+          providedUid ||
+          sanitizeSnowflakeId(
+            (matchedKey && matchedKey.claimedBy) || (wlEntry && wlEntry.discordId) || ""
+          );
+
+        const blList = getBlacklistForGuild(matchedGuildId, matchedOwnerId);
+        if (effectiveUid && blList.some((b) => String(b.discordId) === effectiveUid)) {
+          sendLuaError("You are blacklisted!");
+          return;
+        }
+
+        if (
+          !activeFreeModeForLoader &&
+          matchedKey &&
+          matchedKey.claimedBy &&
+          effectiveUid &&
+          String(matchedKey.claimedBy) !== effectiveUid
+        ) {
+          sendLuaKick("This key is bound to another Discord ID!");
+          return;
+        }
+
+        if (
+          !activeFreeModeForLoader &&
+          wlEntry &&
+          wlEntry.discordId &&
+          effectiveUid &&
+          String(wlEntry.discordId) !== effectiveUid
+        ) {
+          sendLuaKick("This whitelist entry belongs to another Discord ID!");
+          return;
+        }
+
+        if (!activeFreeModeForLoader) {
+          if (!wlEntry && effectiveUid) {
+            wlEntry = {
+              discordId: effectiveUid,
+              tag: (matchedKey && matchedKey.claimedByTag) || `User_${effectiveUid}`,
+              keyCode: effectiveKey,
+              scriptId: cleanRequestedScript || (matchedKey && matchedKey.scriptId) || "",
+              hwid: "",
+              lockedHwid: "",
+              resetCount: 0,
+              addedAt: new Date().toISOString()
+            };
+            wlList.push(wlEntry);
+          }
+
+          const boundHwid = sanitizeText(
+            (wlEntry && (wlEntry.lockedHwid || wlEntry.hwid)) ||
+              (matchedKey && (matchedKey.lockedHwid || matchedKey.hwid)) ||
+              "",
+            ""
+          );
+
+          if (!boundHwid && hasDeviceFingerprint) {
+            const lockIdToSave = effectiveHwid;
+            if (wlEntry) {
+              wlEntry.hwid = lockIdToSave;
+              wlEntry.lockedHwid = lockIdToSave;
+              wlEntry.lastBoundAt = new Date().toISOString();
+            }
+            if (matchedKey) {
+              matchedKey.hwid = lockIdToSave;
+              matchedKey.lockedHwid = lockIdToSave;
+              matchedKey.lastBoundAt = new Date().toISOString();
+            }
+            appendAuditLog(
+              "HWID_BOUND_FIRST_RUN",
+              `UserID=${effectiveUid || "-"} Key=${effectiveKey} -> ${lockIdToSave.slice(0, 14)}`,
+              matchedGuildId,
+              matchedOwnerId
+            );
+          } else if (boundHwid && hasDeviceFingerprint && boundHwid !== effectiveHwid) {
+            appendAuditLog(
+              "HWID_MISMATCH_KICK",
+              `UserID=${effectiveUid || "-"} Key=${effectiveKey} blocked on another device`,
+              matchedGuildId,
+              matchedOwnerId
+            );
+            sendLuaKick("HWID is locked to another device! Please Reset HWID to re-bind.");
+            return;
+          }
+
+          syncAccountAndTenant(matchedOwnerId, matchedGuildId);
+          saveAppStateToDisk();
+        }
+
+        const scripts = getAllKnownScriptsAcrossState(matchedGuildId, matchedOwnerId);
+        const targetScript =
+          (cleanRequestedScript && scripts.find((s) => s.id === cleanRequestedScript)) ||
+          (matchedKey &&
+            matchedKey.scriptId &&
+            scripts.find((s) => s.id === matchedKey.scriptId)) ||
+          (wlEntry && wlEntry.scriptId && scripts.find((s) => s.id === wlEntry.scriptId)) ||
+          scripts[0] ||
+          null;
+
+        if (!targetScript) {
+          sendLuaError("No script found for this key!");
+          return;
+        }
+
+        const safeKeyEsc = String(effectiveKey).replace(/"/g, '\\"');
+        let bodyText = "";
+        if (targetScript.mode === "url" && targetScript.url) {
+          try {
+            bodyText = await fetchRemoteLuaText(targetScript.url);
+          } catch (remoteErr) {
+            sendLuaError(remoteErr.message || "Failed to fetch remote script!");
+            return;
+          }
+        } else {
+          bodyText =
+            typeof targetScript.code === "string" && targetScript.code.trim()
+              ? targetScript.code.trim()
+              : `print("${sanitizeText(targetScript.name, "SADO Script").replace(/"/g, '\\"')} Loaded")`;
+        }
+
+        const protectedPayload = buildProtectedVmLuaPayload(
+          bodyText,
+          safeKeyEsc,
+          baseUrl,
+          effectiveUid,
+          matchedGuildId,
+          {
+            enabled: targetScript.obfuscationEnabled !== false,
+            preset: targetScript.obfuscationPreset || "Strong"
+          }
+        );
+
+        res.writeHead(200, {
+          "Content-Type": "text/plain; charset=utf-8",
+          "Cache-Control": "no-store, no-cache, must-revalidate, private",
+          "X-Content-Type-Options": "nosniff"
+        });
+        res.end(protectedPayload);
+        return;
+      }
+
+      if (method === "GET" && (pathname === "/" || pathname === "/index.html")) {
+        const html = renderDashboardHtml();
+        res.writeHead(200, {
+          "Content-Type": "text/html; charset=utf-8",
+          "Cache-Control": "no-store"
+        });
+        res.end(html);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/auth/discord") {
+        const callbackUrl = `${baseUrl}/auth/discord/callback`;
+        const clientId = sanitizeText(process.env.DISCORD_CLIENT_ID || DEFAULT_CLIENT_ID, "");
+        const directOauthUrl = `https://discord.com/oauth2/authorize?client_id=${encodeURIComponent(
+          clientId
+        )}&response_type=code&scope=identify&prompt=consent&redirect_uri=${encodeURIComponent(
+          callbackUrl
+        )}`;
+        res.writeHead(302, { Location: directOauthUrl });
+        res.end();
+        return;
+      }
+
+      if (method === "GET" && pathname === "/auth/discord/callback") {
+        const oauthCode = sanitizeText(reqUrl.searchParams.get("code") || "", "");
+        const callbackUrl = `${baseUrl}/auth/discord/callback`;
+        let oauthAccount = null;
+        if (oauthCode) {
+          oauthAccount = await exchangeOAuthCodeForDiscordAccount(oauthCode, callbackUrl);
+        }
+        if (!oauthAccount) {
+          res.writeHead(302, { Location: "/?oauth_error=1" });
+          res.end();
+          return;
+        }
+        const oauthUid = sanitizeSnowflakeId(oauthAccount.userId);
+        if (oauthUid) {
+          const acc = getAccountWorkspace(oauthUid, "", true);
+          if (acc && acc.guildId) {
+            const tRec = getTenantRecordByGuildId(acc.guildId, true, oauthUid);
+            if (tRec && !tRec.ownerDiscordId) {
+              tRec.ownerDiscordId = oauthUid;
+            }
+            syncAccountAndTenant(oauthUid, acc.guildId);
+          }
+        }
+        saveAppStateToDisk();
+        res.writeHead(302, {
+          Location: "/",
+          "Set-Cookie": buildSessionCookieHeader(oauthAccount, baseUrl)
+        });
+        res.end();
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/auth/discord/logout") {
+        res.writeHead(200, {
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "no-store",
+          "Set-Cookie": buildSessionCookieHeader(null, baseUrl)
+        });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+
+      if (method === "GET" && pathname === "/health") {
+        sendJsonResponse(res, 200, { ok: true, botConnected: BOT_RUNTIME.connected });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/snapshot") {
+        const targetGuildId = sessionUid
+          ? resolveRequestGuildId(req, reqUrl, null, sessionUser)
+          : "";
+        const isAdminReq = reqUrl.searchParams.get("admin") === "1";
+        const snapshot = await buildPublicSnapshotPayload(
+          targetGuildId,
+          isAdminReq,
+          baseUrl,
+          sessionUser
+        );
+        sendJsonResponse(res, 200, snapshot);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/freemode") {
+        if (!sessionUid) {
+          sendJsonResponse(res, 401, {
+            error: "Please log in with Discord first!"
+          });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const targetGuildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
+        const enabled = Boolean(body.enabled);
+        if (!enabled) {
+          const updatedFm = setFreeModeForWorkspace(targetGuildId, sessionUid, {
+            enabled: false,
+            scriptId: "",
+            durationPreset: "1h",
+            durationLabel: "1 Hour",
+            expiresAt: "",
+            enabledBy: sessionUid,
+            updatedAt: new Date().toISOString()
+          });
+          appendAuditLog("FREEMODE_OFF_WEB", `By=${sessionUid}`, targetGuildId, sessionUid);
+          sendJsonResponse(res, 200, { ok: true, freeMode: updatedFm });
+          return;
+        }
+
+        const durChoice = sanitizeText(String(body.durationPreset || "1h"), "1h").toLowerCase();
+        const durMeta = resolveDurationPresetMeta(durChoice === "lifetime" ? "1h" : durChoice);
+        const scriptId = sanitizeText(body.scriptId || "", "");
+        const expiresAt =
+          durMeta.ms > 0 ? new Date(Date.now() + durMeta.ms).toISOString() : "";
+
+        const updatedFm = setFreeModeForWorkspace(targetGuildId, sessionUid, {
+          enabled: true,
+          scriptId,
+          durationPreset: durMeta.id,
+          durationLabel: durMeta.label,
+          expiresAt,
+          enabledBy: sessionUid,
+          updatedAt: new Date().toISOString()
+        });
+        appendAuditLog(
+          "FREEMODE_ON_WEB",
+          `Duration=${durMeta.label} Script=${scriptId || "All"}`,
+          targetGuildId,
+          sessionUid
+        );
+        sendJsonResponse(res, 200, { ok: true, freeMode: updatedFm });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/guild/settings") {
+        if (!sessionUid) {
+          sendJsonResponse(res, 401, {
+            error: "Please log in with Discord first!"
+          });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const rawGuildInput = String(body.guildId || "").trim();
+        const guildId = sanitizeSnowflakeId(rawGuildInput);
+        const panelChannelId = sanitizeSnowflakeId(body.panelChannelId || "");
+
+        if (rawGuildInput && !guildId) {
+          sendJsonResponse(res, 400, {
+            error: "Invalid Server ID (Guild ID)! Enter a valid 15-22 digit Discord Server ID."
+          });
+          return;
+        }
+
+        let resolvedName = "";
+        const acc = sessionUid ? getAccountWorkspace(sessionUid, guildId, true) : null;
+
+        if (guildId) {
+          const tenant = getTenantRecordByGuildId(guildId, true, sessionUid);
+          if (tenant) {
+            if (panelChannelId) tenant.panelChannelId = panelChannelId;
+            const info = await fetchGuildInfoFromDiscord(guildId);
+            if (info && info.name) {
+              resolvedName = info.name;
+              tenant.guildName = resolvedName;
+            } else {
+              resolvedName = `Server (${guildId.slice(-4)})`;
+              tenant.guildName = resolvedName;
+            }
+          }
+          if (acc) {
+            acc.guildId = guildId;
+            if (panelChannelId) acc.panelChannelId = panelChannelId;
+            if (resolvedName) acc.guildName = resolvedName;
+          }
+        } else if (acc && panelChannelId) {
+          acc.panelChannelId = panelChannelId;
+        }
+        saveAppStateToDisk();
+        appendAuditLog(
+          "GUILD_SETTINGS",
+          `Guild=${resolvedName || guildId || "-"} Channel=${panelChannelId || "-"}`,
+          guildId,
+          sessionUid
+        );
+        sendJsonResponse(res, 200, { ok: true, guildId, guildName: resolvedName });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/panel/send") {
+        if (!sessionUid) {
+          sendJsonResponse(res, 401, {
+            error: "Please log in with Discord first!"
+          });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const targetGuildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
+        const acc = getAccountWorkspace(sessionUid, targetGuildId, true);
+        const tenant = targetGuildId
+          ? getTenantRecordByGuildId(targetGuildId, true, sessionUid)
+          : null;
+        const channelId = sanitizeSnowflakeId(
+          body.channelId ||
+            (acc && acc.panelChannelId) ||
+            (tenant && tenant.panelChannelId) ||
+            ""
+        );
+        if (!channelId) {
+          sendJsonResponse(res, 400, { error: "Please enter a valid Panel Channel ID first." });
+          return;
+        }
+        const scriptId = sanitizeText(body.scriptId || "", "");
+        await sendPanelMessageToChannel(channelId, targetGuildId, scriptId, sessionUid);
+        appendAuditLog("SEND_PANEL_WEB", `Channel=${channelId}`, targetGuildId, sessionUid);
+        sendJsonResponse(res, 200, { ok: true });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/obfuscate") {
+        if (!sessionUid) {
+          sendJsonResponse(res, 401, {
+            error: "Please log in with Discord first!"
+          });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const sourceCode = typeof body.code === "string" ? body.code : "";
+        if (!sourceCode.trim()) {
+          sendJsonResponse(res, 400, { error: "Please enter Lua code to obfuscate." });
+          return;
+        }
+        const preset = ["Light", "Strong", "Maximum"].includes(body.preset)
+          ? body.preset
+          : "Strong";
+        const result = obfuscateStandaloneLuaScript(sourceCode, preset);
+        appendAuditLog(
+          "OBFUSCATE_SCRIPT",
+          `Preset=${preset} Engine=${result.engine}`,
+          "",
+          sessionUid
+        );
+        sendJsonResponse(res, 200, {
+          ok: true,
+          obfuscatedCode: result.code,
+          engine: result.engine
+        });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/scripts") {
+        if (!sessionUid) {
+          sendJsonResponse(res, 401, {
+            error: "Please log in with Discord first! You cannot create scripts without logging in."
+          });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const targetGuildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
+        const planMeta = getPlanMeta(getEffectivePlanForGuild(targetGuildId, sessionUid));
+        const scripts = getScriptsForGuild(targetGuildId, sessionUid);
+
+        if (planMeta.scriptLimit !== null && scripts.length >= planMeta.scriptLimit) {
+          sendJsonResponse(res, 400, {
+            error: `${planMeta.name} plan allows a maximum of ${planMeta.scriptLimit} script(s).`
+          });
+          return;
+        }
+
+        const name = sanitizeText(body.name, "");
+        if (!name) {
+          sendJsonResponse(res, 400, { error: "Please enter a script name." });
+          return;
+        }
+        const mode = body.mode === "url" ? "url" : body.mode === "file" ? "file" : "code";
+        const url = sanitizeText(body.url, "");
+        const code = typeof body.code === "string" ? body.code : "";
+        const fileName = sanitizeText(body.fileName, "");
+        const obfuscationEnabled = body.obfuscationEnabled !== false;
+        const obfuscationPreset = ["Light", "Strong", "Maximum"].includes(body.obfuscationPreset)
+          ? body.obfuscationPreset
+          : "Strong";
+
+        const newScript = {
+          id: `scr_${crypto.randomBytes(5).toString("hex")}`,
+          name,
+          mode,
+          url,
+          code,
+          fileName,
+          obfuscationEnabled,
+          obfuscationPreset,
+          ownerDiscordId: sessionUid,
+          createdAt: new Date().toISOString()
+        };
+
+        const { acc, tenant } = resolveScopedWorkspace(targetGuildId, sessionUid);
+        if (acc) {
+          acc.scripts = Array.isArray(acc.scripts) ? acc.scripts : [];
+          if (!acc.scripts.some((item) => item && item.id === newScript.id)) {
+            acc.scripts.push(newScript);
+          }
+        }
+        if (tenant) {
+          tenant.scripts = Array.isArray(tenant.scripts) ? tenant.scripts : [];
+          if (!tenant.scripts.some((item) => item && item.id === newScript.id)) {
+            tenant.scripts.push(newScript);
+          }
+        }
+        if (!acc && !tenant) {
+          APP_STATE.scripts = Array.isArray(APP_STATE.scripts) ? APP_STATE.scripts : [];
+          APP_STATE.scripts.push(newScript);
+        }
+
+        syncAccountAndTenant(sessionUid, targetGuildId);
+        saveAppStateToDisk();
+        appendAuditLog("CREATE_SCRIPT", name, targetGuildId, sessionUid);
+        sendJsonResponse(res, 201, { ok: true, script: newScript });
+        return;
+      }
+
+      if (method === "PUT" && pathname.startsWith("/api/scripts/")) {
+        if (!sessionUid) {
+          sendJsonResponse(res, 401, {
+            error: "Please log in with Discord first!"
+          });
+          return;
+        }
+        const scriptId = decodeURIComponent(pathname.replace("/api/scripts/", ""));
+        const body = await readJsonBody(req);
+        const targetGuildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
+        const scripts = getScriptsForGuild(targetGuildId, sessionUid);
+        const idx = scripts.findIndex((s) => s.id === scriptId);
+        if (idx === -1) {
+          sendJsonResponse(res, 404, { error: "Script not found." });
+          return;
+        }
+        const current = scripts[idx];
+        const nextName = sanitizeText(body.name, current.name);
+        if (!nextName) {
+          sendJsonResponse(res, 400, { error: "Script name cannot be empty." });
+          return;
+        }
+        const nextMode =
+          body.mode === "url" || body.mode === "file" || body.mode === "code"
+            ? body.mode
+            : current.mode || "code";
+        const nextObfEnabled =
+          body.obfuscationEnabled !== undefined
+            ? Boolean(body.obfuscationEnabled)
+            : current.obfuscationEnabled !== false;
+        const nextObfPreset = ["Light", "Strong", "Maximum"].includes(body.obfuscationPreset)
+          ? body.obfuscationPreset
+          : current.obfuscationPreset || "Strong";
+        const updatedScript = {
+          ...current,
+          name: nextName,
+          mode: nextMode,
+          url: typeof body.url === "string" ? sanitizeText(body.url, "") : current.url || "",
+          code: typeof body.code === "string" ? body.code : current.code || "",
+          fileName:
+            typeof body.fileName === "string" && body.fileName.trim()
+              ? sanitizeText(body.fileName, "")
+              : current.fileName || "",
+          obfuscationEnabled: nextObfEnabled,
+          obfuscationPreset: nextObfPreset,
+          updatedAt: new Date().toISOString()
+        };
+        scripts[idx] = updatedScript;
+
+        const { acc, tenant } = resolveScopedWorkspace(targetGuildId, sessionUid);
+        if (acc && Array.isArray(acc.scripts)) {
+          const aIdx = acc.scripts.findIndex((s) => s && s.id === scriptId);
+          if (aIdx >= 0) acc.scripts[aIdx] = updatedScript;
+        }
+        if (tenant && Array.isArray(tenant.scripts)) {
+          const tIdx = tenant.scripts.findIndex((s) => s && s.id === scriptId);
+          if (tIdx >= 0) tenant.scripts[tIdx] = updatedScript;
+        }
+
+        syncAccountAndTenant(sessionUid, targetGuildId);
+        saveAppStateToDisk();
+        appendAuditLog("UPDATE_SCRIPT", updatedScript.name, targetGuildId, sessionUid);
+        sendJsonResponse(res, 200, { ok: true, script: updatedScript });
+        return;
+      }
+
+      if (method === "DELETE" && pathname.startsWith("/api/scripts/")) {
+        if (!sessionUid) {
+          sendJsonResponse(res, 401, {
+            error: "Please log in with Discord first!"
+          });
+          return;
+        }
+        const scriptId = decodeURIComponent(pathname.replace("/api/scripts/", ""));
+        const targetGuildId = resolveRequestGuildId(req, reqUrl, null, sessionUser);
+        const nextScripts = getScriptsForGuild(targetGuildId, sessionUid).filter(
+          (s) => s.id !== scriptId
+        );
+        const { acc, tenant } = resolveScopedWorkspace(targetGuildId, sessionUid);
+        if (acc) acc.scripts = nextScripts;
+        if (tenant) tenant.scripts = nextScripts;
+        if (Array.isArray(APP_STATE.scripts)) {
+          APP_STATE.scripts = APP_STATE.scripts.filter((s) => s && s.id !== scriptId);
+        }
+        syncAccountAndTenant(sessionUid, targetGuildId);
+        saveAppStateToDisk();
+        appendAuditLog("DELETE_SCRIPT", scriptId, targetGuildId, sessionUid);
+        sendJsonResponse(res, 200, { ok: true });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/keys") {
+        if (!sessionUid) {
+          sendJsonResponse(res, 401, {
+            error: "Please log in with Discord first! You cannot generate keys without logging in."
+          });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const targetGuildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
+        const scripts = getScriptsForGuild(targetGuildId, sessionUid);
+        const requestedScriptId = sanitizeText(body.scriptId, "");
+        const matchedScript =
+          (requestedScriptId &&
+            scripts.find(
+              (s) =>
+                s.id === requestedScriptId ||
+                sanitizeText(s.name, "").toLowerCase() === requestedScriptId.toLowerCase()
+            )) ||
+          scripts[0] ||
+          null;
+
+        if (!matchedScript) {
+          sendJsonResponse(res, 400, { error: "Please create or select a script first." });
+          return;
+        }
+        const chosenScriptId = sanitizeText(matchedScript.id, "");
+
+        const existingKeys = getKeysForGuild(targetGuildId, sessionUid);
+        const customCode = sanitizeText(String(body.code || ""), "").toUpperCase();
+        if (
+          customCode &&
+          existingKeys.some((k) => String(k.code || "").toUpperCase() === customCode && !k.revoked)
+        ) {
+          sendJsonResponse(res, 400, { error: "This license key code already exists." });
+          return;
+        }
+
+        const code = customCode || generateUniqueLicenseKeyCode();
+        const durationMeta = resolveDurationPresetMeta(body.durationPreset || "lifetime");
+        const expiresAt =
+          durationMeta.ms > 0 ? new Date(Date.now() + durationMeta.ms).toISOString() : "";
+
+        const newKey = {
+          id: `key_${crypto.randomBytes(5).toString("hex")}`,
+          code,
+          scriptId: chosenScriptId,
+          durationPreset: durationMeta.id,
+          durationLabel: durationMeta.label,
+          durationHours: durationMeta.hours,
+          durationMs: durationMeta.ms,
+          expiresAt,
+          claimedBy: "",
+          claimedByTag: "",
+          resetCount: 0,
+          revoked: false,
+          ownerDiscordId: sessionUid,
+          createdAt: new Date().toISOString()
+        };
+
+        const { acc, tenant } = resolveScopedWorkspace(targetGuildId, sessionUid);
+        if (acc) {
+          acc.keys = Array.isArray(acc.keys) ? acc.keys : [];
+          if (!acc.keys.some((k) => k && k.id === newKey.id)) {
+            acc.keys.push(newKey);
+          }
+        }
+        if (tenant) {
+          tenant.keys = Array.isArray(tenant.keys) ? tenant.keys : [];
+          if (!tenant.keys.some((k) => k && k.id === newKey.id)) {
+            tenant.keys.push(newKey);
+          }
+        }
+        if (!acc && !tenant) {
+          APP_STATE.keys = Array.isArray(APP_STATE.keys) ? APP_STATE.keys : [];
+          APP_STATE.keys.push(newKey);
+        }
+
+        syncAccountAndTenant(sessionUid, targetGuildId);
+        saveAppStateToDisk();
+        appendAuditLog(
+          "CREATE_KEY",
+          `${code} (${chosenScriptId} • ${durationMeta.label})`,
+          targetGuildId,
+          sessionUid
+        );
+        sendJsonResponse(res, 201, { ok: true, key: newKey });
+        return;
+      }
+
+      if (method === "POST" && pathname.startsWith("/api/keys/") && pathname.endsWith("/toggle")) {
+        if (!sessionUid) {
+          sendJsonResponse(res, 401, {
+            error: "Please log in with Discord first!"
+          });
+          return;
+        }
+        const rawSub = pathname.replace("/api/keys/", "").replace(/\/toggle$/, "");
+        const keyId = decodeURIComponent(rawSub);
+        const targetGuildId = resolveRequestGuildId(req, reqUrl, null, sessionUser);
+        const keys = getKeysForGuild(targetGuildId, sessionUid);
+        const targetKey = keys.find((k) => k.id === keyId);
+        if (!targetKey) {
+          sendJsonResponse(res, 404, { error: "License key not found." });
+          return;
+        }
+
+        targetKey.revoked = !Boolean(targetKey.revoked);
+        const wl = getWhitelistForGuild(targetGuildId, sessionUid);
+        for (const w of wl) {
+          if (
+            String(w.keyCode || "").toUpperCase() === String(targetKey.code || "").toUpperCase()
+          ) {
+            w.revoked = targetKey.revoked;
+          }
+        }
+
+        const { acc, tenant } = resolveScopedWorkspace(targetGuildId, sessionUid);
+        if (acc) {
+          acc.keys = keys;
+          acc.whitelist = wl;
+        }
+        if (tenant) {
+          tenant.keys = keys;
+          tenant.whitelist = wl;
+        }
+        saveAppStateToDisk();
+        appendAuditLog(
+          targetKey.revoked ? "DEACTIVATE_KEY" : "ACTIVATE_KEY",
+          `${targetKey.code}`,
+          targetGuildId,
+          sessionUid
+        );
+        sendJsonResponse(res, 200, { ok: true, revoked: targetKey.revoked });
+        return;
+      }
+
+      if (method === "DELETE" && pathname.startsWith("/api/keys/")) {
+        if (!sessionUid) {
+          sendJsonResponse(res, 401, {
+            error: "Please log in with Discord first!"
+          });
+          return;
+        }
+        const keyId = decodeURIComponent(pathname.replace("/api/keys/", ""));
+        const targetGuildId = resolveRequestGuildId(req, reqUrl, null, sessionUser);
+        const keys = getKeysForGuild(targetGuildId, sessionUid);
+        const removedKey = keys.find((k) => k.id === keyId);
+        const nextKeys = keys.filter((k) => k.id !== keyId);
+
+        let wl = getWhitelistForGuild(targetGuildId, sessionUid);
+        if (removedKey && removedKey.code) {
+          wl = wl.filter(
+            (w) =>
+              String(w.keyCode || "").toUpperCase() !==
+              String(removedKey.code || "").toUpperCase()
+          );
+        }
+
+        const { acc, tenant } = resolveScopedWorkspace(targetGuildId, sessionUid);
+        if (acc) {
+          acc.keys = nextKeys;
+          acc.whitelist = wl;
+        }
+        if (tenant) {
+          tenant.keys = nextKeys;
+          tenant.whitelist = wl;
+        }
+        saveAppStateToDisk();
+        appendAuditLog(
+          "DELETE_KEY",
+          removedKey ? removedKey.code : keyId,
+          targetGuildId,
+          sessionUid
+        );
+        sendJsonResponse(res, 200, { ok: true });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/panel-design") {
+        if (!sessionUid) {
+          sendJsonResponse(res, 401, {
+            error: "Please log in with Discord first!"
+          });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const targetGuildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
+        const normalized = normalizePanelDesign(body.panelDesign || body);
+        const { acc, tenant } = resolveScopedWorkspace(targetGuildId, sessionUid);
+        if (acc) acc.panelDesign = normalized;
+        if (tenant) tenant.panelDesign = normalized;
+        syncAccountAndTenant(sessionUid, targetGuildId);
+        saveAppStateToDisk();
+        appendAuditLog("SAVE_PANEL_DESIGN", normalized.title, targetGuildId, sessionUid);
+        sendJsonResponse(res, 200, { ok: true, panelDesign: normalized });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/whitelist") {
+        if (!sessionUid) {
+          sendJsonResponse(res, 401, {
+            error: "Please log in with Discord first!"
+          });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const targetGuildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
+        const discordId = sanitizeSnowflakeId(body.discordId || "");
+        if (!discordId) {
+          sendJsonResponse(res, 400, { error: "Please enter a valid Discord ID." });
+          return;
+        }
+        const scripts = getScriptsForGuild(targetGuildId, sessionUid);
+        const chosenScriptId =
+          sanitizeText(body.scriptId, "") || (scripts[0] ? sanitizeText(scripts[0].id, "") : "");
+        if (!chosenScriptId) {
+          sendJsonResponse(res, 400, { error: "Please create or select a script first." });
+          return;
+        }
+
+        const profile = await fetchDiscordUserProfile(discordId);
+        const { acc, tenant } = resolveScopedWorkspace(targetGuildId, sessionUid);
+        const wl = getWhitelistForGuild(targetGuildId, sessionUid);
+        const keys = getKeysForGuild(targetGuildId, sessionUid);
+        const idx = wl.findIndex(
+          (w) =>
+            String(w.discordId) === discordId &&
+            sanitizeText(w.scriptId, "") === chosenScriptId
+        );
+
+        let keyRec =
+          idx >= 0 && wl[idx].keyCode && wl[idx].keyCode !== "MANUAL-WL"
+            ? keys.find(
+                (k) =>
+                  String(k.code || "").toUpperCase() ===
+                  String(wl[idx].keyCode || "").toUpperCase()
+              )
+            : null;
+
+        if (!keyRec) {
+          let newCode = generateUniqueLicenseKeyCode();
+          while (
+            keys.some((k) => String(k.code || "").toUpperCase() === newCode.toUpperCase())
+          ) {
+            newCode = generateUniqueLicenseKeyCode();
+          }
+          keyRec = {
+            id: `key_${crypto.randomBytes(5).toString("hex")}`,
+            code: newCode,
+            scriptId: chosenScriptId,
+            claimedBy: discordId,
+            claimedByTag: profile.fullLabel || `User_${discordId}`,
+            claimedByAvatar: profile.avatarUrl || "",
+            claimedAt: new Date().toISOString(),
+            resetCount: 0,
+            revoked: false,
+            ownerDiscordId: sessionUid,
+            createdAt: new Date().toISOString()
+          };
+          keys.push(keyRec);
+        } else {
+          keyRec.scriptId = chosenScriptId;
+          keyRec.claimedBy = discordId;
+          keyRec.claimedByTag = profile.fullLabel || keyRec.claimedByTag || `User_${discordId}`;
+          keyRec.claimedByAvatar = profile.avatarUrl || keyRec.claimedByAvatar || "";
+          keyRec.revoked = false;
+        }
+
+        const entry = {
+          discordId,
+          tag: profile.fullLabel || `User_${discordId}`,
+          discordName: profile.fullLabel || `User_${discordId}`,
+          avatarUrl: profile.avatarUrl || "",
+          keyCode: keyRec.code,
+          scriptId: chosenScriptId,
+          hwid: idx >= 0 ? wl[idx].hwid || "" : "",
+          lockedHwid: idx >= 0 ? wl[idx].lockedHwid || "" : "",
+          resetCount: idx >= 0 ? Number(wl[idx].resetCount || 0) : 0,
+          addedAt: new Date().toISOString()
+        };
+        if (idx >= 0) wl[idx] = entry;
+        else wl.push(entry);
+
+        if (acc) {
+          acc.whitelist = wl;
+          acc.keys = keys;
+        }
+        if (tenant) {
+          tenant.whitelist = wl;
+          tenant.keys = keys;
+        }
+
+        syncAccountAndTenant(sessionUid, targetGuildId);
+        saveAppStateToDisk();
+        appendAuditLog(
+          "ADD_WHITELIST",
+          `${profile.fullLabel || discordId} -> ${chosenScriptId} (Key: ${keyRec.code})`,
+          targetGuildId,
+          sessionUid
+        );
+        sendJsonResponse(res, 200, { ok: true, keyCode: keyRec.code });
+        return;
+      }
+
+      if (method === "DELETE" && pathname.startsWith("/api/whitelist/")) {
+        if (!sessionUid) {
+          sendJsonResponse(res, 401, {
+            error: "Please log in with Discord first!"
+          });
+          return;
+        }
+        const targetUserId = sanitizeSnowflakeId(
+          decodeURIComponent(pathname.replace("/api/whitelist/", ""))
+        );
+        const targetScriptFilter = sanitizeText(reqUrl.searchParams.get("scriptId") || "", "");
+        const targetGuildId = resolveRequestGuildId(req, reqUrl, null, sessionUser);
+        const wl = getWhitelistForGuild(targetGuildId, sessionUid);
+        const keys = getKeysForGuild(targetGuildId, sessionUid);
+        const removedCodes = new Set();
+
+        const nextWl = wl.filter((w) => {
+          if (String(w.discordId) !== targetUserId) return true;
+          if (targetScriptFilter) {
+            const match = String(w.scriptId || "") === targetScriptFilter;
+            if (match && w.keyCode && w.keyCode !== "MANUAL-WL") {
+              removedCodes.add(String(w.keyCode).toUpperCase());
+            }
+            return !match;
+          }
+          if (w.keyCode && w.keyCode !== "MANUAL-WL") {
+            removedCodes.add(String(w.keyCode).toUpperCase());
+          }
+          return false;
+        });
+
+        const nextKeys = keys.filter((k) => {
+          const codeUp = String(k.code || "").toUpperCase();
+          const claimedMatch = String(k.claimedBy || "") === targetUserId;
+          const scriptMatch = !targetScriptFilter || String(k.scriptId || "") === targetScriptFilter;
+          if (removedCodes.has(codeUp) || (claimedMatch && scriptMatch)) {
+            return false;
+          }
+          return true;
+        });
+
+        const { acc, tenant } = resolveScopedWorkspace(targetGuildId, sessionUid);
+        if (acc) {
+          acc.whitelist = nextWl;
+          acc.keys = nextKeys;
+        }
+        if (tenant) {
+          tenant.whitelist = nextWl;
+          tenant.keys = nextKeys;
+        }
+        saveAppStateToDisk();
+        appendAuditLog(
+          "REMOVE_WHITELIST",
+          `${targetUserId} (${targetScriptFilter || "All"})`,
+          targetGuildId,
+          sessionUid
+        );
+        sendJsonResponse(res, 200, { ok: true });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/blacklist") {
+        if (!sessionUid) {
+          sendJsonResponse(res, 401, {
+            error: "Please log in with Discord first!"
+          });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const targetGuildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
+        const discordId = sanitizeSnowflakeId(body.discordId || "");
+        if (!discordId) {
+          sendJsonResponse(res, 400, { error: "Please enter a valid Discord ID." });
+          return;
+        }
+        const bl = getBlacklistForGuild(targetGuildId, sessionUid);
+        if (!bl.some((b) => String(b.discordId) === discordId)) {
+          bl.push({ discordId, addedAt: new Date().toISOString() });
+        }
+        syncAccountAndTenant(sessionUid, targetGuildId);
+        saveAppStateToDisk();
+        appendAuditLog("ADD_BLACKLIST", discordId, targetGuildId, sessionUid);
+        sendJsonResponse(res, 200, { ok: true });
+        return;
+      }
+
+      if (method === "DELETE" && pathname.startsWith("/api/blacklist/")) {
+        if (!sessionUid) {
+          sendJsonResponse(res, 401, {
+            error: "Please log in with Discord first!"
+          });
+          return;
+        }
+        const targetUserId = sanitizeSnowflakeId(
+          decodeURIComponent(pathname.replace("/api/blacklist/", ""))
+        );
+        const targetGuildId = resolveRequestGuildId(req, reqUrl, null, sessionUser);
+        const nextBl = getBlacklistForGuild(targetGuildId, sessionUid).filter(
+          (b) => String(b.discordId) !== targetUserId
+        );
+        const { acc, tenant } = resolveScopedWorkspace(targetGuildId, sessionUid);
+        if (acc) acc.blacklist = nextBl;
+        if (tenant) tenant.blacklist = nextBl;
+        saveAppStateToDisk();
+        appendAuditLog("REMOVE_BLACKLIST", targetUserId, targetGuildId, sessionUid);
+        sendJsonResponse(res, 200, { ok: true });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/admin/api-keys") {
+        const body = await readJsonBody(req);
+        const targetGuildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
+        const planId = normalizePlanId(body.planId || "premium_1");
+        const label = sanitizeText(body.label, "");
+        const code = `SADO-API-${crypto.randomBytes(2).toString("hex").toUpperCase()}-${crypto
+          .randomBytes(2)
+          .toString("hex")
+          .toUpperCase()}`;
+
+        const record = {
+          id: `ak_${crypto.randomBytes(5).toString("hex")}`,
+          code,
+          planId,
+          label,
+          revoked: false,
+          createdAt: new Date().toISOString(),
+          usedByUser: null,
+          usedByGuildId: "",
+          usedAt: ""
+        };
+
+        APP_STATE.apiKeys.unshift(record);
+        saveAppStateToDisk();
+        appendAuditLog("CREATE_API_KEY", `${code} (${planId})`, targetGuildId || "", sessionUid);
+        sendJsonResponse(res, 201, { ok: true, apiKey: record });
+        return;
+      }
+
+      if (method === "DELETE" && pathname.startsWith("/api/admin/api-keys/")) {
+        const id = decodeURIComponent(pathname.replace("/api/admin/api-keys/", ""));
+        const removedApiKey = (APP_STATE.apiKeys || []).find((k) => k.id === id) || null;
+        APP_STATE.apiKeys = (APP_STATE.apiKeys || []).filter((k) => k.id !== id);
+
+        if (removedApiKey && removedApiKey.code) {
+          const targetCodeUpper = String(removedApiKey.code).toUpperCase();
+          if (APP_STATE.accounts && typeof APP_STATE.accounts === "object") {
+            for (const acc of Object.values(APP_STATE.accounts)) {
+              if (acc && String(acc.activeApiKeyCode || "").toUpperCase() === targetCodeUpper) {
+                acc.activeApiKeyCode = "";
+                acc.activePlan = "free";
+              }
+            }
+          }
+          if (APP_STATE.tenants && typeof APP_STATE.tenants === "object") {
+            for (const tenant of Object.values(APP_STATE.tenants)) {
+              if (tenant && String(tenant.activeApiKeyCode || "").toUpperCase() === targetCodeUpper) {
+                tenant.activeApiKeyCode = "";
+                tenant.activePlan = "free";
+              }
+            }
+          }
+        }
+
+        saveAppStateToDisk();
+        appendAuditLog(
+          "DELETE_API_KEY",
+          removedApiKey ? `${removedApiKey.code} (Plan -> free)` : id,
+          removedApiKey && removedApiKey.usedByGuildId ? removedApiKey.usedByGuildId : "",
+          sessionUid
+        );
+        sendJsonResponse(res, 200, { ok: true });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/plan/activate-api") {
+        if (!sessionUid) {
+          sendJsonResponse(res, 401, {
+            error: "Please log in with Discord first! You cannot activate a plan without logging in."
+          });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const apiKeyCode = sanitizeText(String(body.apiKey || ""), "").toUpperCase();
+        const targetGuildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
+        const foundApi = (APP_STATE.apiKeys || []).find(
+          (k) => String(k.code || "").toUpperCase() === apiKeyCode && !k.revoked
+        );
+
+        if (!foundApi) {
+          sendJsonResponse(res, 400, { error: "API key not found or invalid." });
+          return;
+        }
+
+        const normPlan = normalizePlanId(foundApi.planId);
+        const customUserText = sanitizeText(String(body.discordUserInput || ""), "");
+        const actorInfo = customUserText
+          ? { userId: customUserText, username: customUserText, displayName: customUserText }
+          : sessionUser || null;
+        foundApi.usedByUser = actorInfo;
+        foundApi.usedByGuildId = targetGuildId || "";
+        foundApi.usedAt = new Date().toISOString();
+
+        const { acc, tenant } = resolveScopedWorkspace(targetGuildId, sessionUid);
+        if (acc) {
+          acc.activePlan = normPlan;
+          acc.activeApiKeyCode = foundApi.code;
+        }
+        if (tenant) {
+          tenant.activePlan = normPlan;
+          tenant.activeApiKeyCode = foundApi.code;
+        }
+        syncAccountAndTenant(sessionUid, targetGuildId);
+
+        saveAppStateToDisk();
+        appendAuditLog(
+          "ACTIVATE_API_PLAN",
+          `${foundApi.code} -> ${normPlan}`,
+          targetGuildId,
+          sessionUid
+        );
+        sendJsonResponse(res, 200, { ok: true, plan: getPlanMeta(normPlan) });
+        return;
+      }
+
+      sendJsonResponse(res, 404, { error: "Not found" });
+    } catch (err) {
+      sendJsonResponse(res, 500, { error: err.message || "Internal server error" });
+    }
+  });
+};
+
+const startKeepAlivePing = () => {
+  const selfUrl = sanitizeText(process.env.RENDER_EXTERNAL_URL || "", "");
+  if (!selfUrl) return;
+  setInterval(() => {
+    httpsJsonRequest(`${selfUrl.replace(/\/$/, "")}/health`, "GET").catch(() => {});
+  }, 4 * 60 * 1000);
+};
+
+const httpServer = createHttpServer();
+httpServer.listen(PORT, "0.0.0.0", () => {
+  fetchBotUserIdentity();
+  startDiscordGatewayListener();
+  startKeepAlivePing();
+});
