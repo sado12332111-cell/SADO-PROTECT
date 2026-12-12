@@ -3376,6 +3376,9 @@ const startDiscordGatewayListener = () => {
   try {
     WebSocketCtor = require("ws");
   } catch (_err) {
+    BOT_RUNTIME.connected = false;
+    BOT_RUNTIME.lastError = 'Package "ws" is not installed. Add it to package.json dependencies.';
+    console.error('[gateway] FATAL: package "ws" is not installed -> bot can NEVER receive commands. Run: npm install ws');
     return;
   }
 
@@ -3398,6 +3401,7 @@ const startDiscordGatewayListener = () => {
   };
 
   socket.on("open", () => {
+    console.log("[gateway] socket open");
     BOT_RUNTIME.connected = true;
     BOT_RUNTIME.lastError = "";
   });
@@ -3443,7 +3447,7 @@ const startDiscordGatewayListener = () => {
             op: 2,
             d: {
               token,
-              intents: 1 | 2,
+              intents: 1,
               properties: {
                 os: "linux",
                 browser: "arx-auth",
@@ -3477,6 +3481,7 @@ const startDiscordGatewayListener = () => {
       const eventData = payload.d || {};
 
       if (eventName === "READY") {
+        console.log("[gateway] READY - bot is connected and will receive commands");
         BOT_RUNTIME.connected = true;
         BOT_RUNTIME.sessionId = String(eventData.session_id || "");
         BOT_RUNTIME.resumeGatewayUrl = eventData.resume_gateway_url
@@ -3514,6 +3519,7 @@ const startDiscordGatewayListener = () => {
       }
 
       if (eventName === "INTERACTION_CREATE") {
+        console.log(`[gateway] INTERACTION_CREATE type=${eventData && eventData.type}`);
         await handleDiscordInteraction(eventData);
       }
     }
