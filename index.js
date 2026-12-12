@@ -1936,7 +1936,7 @@ const handleDiscordInteraction = async (interaction) => {
         }
 
         if (modeAction === "off" || modeAction === "disable") {
-          const disabledFm = setFreeModeForWorkspace(guildId, effectiveOwnerId, {
+          setFreeModeForWorkspace(guildId, effectiveOwnerId, {
             enabled: false,
             scriptId: "",
             durationPreset: "1h",
@@ -5842,8 +5842,30 @@ const createHttpServer = () => {
           ""
         ).slice(0, 180);
 
-        const hasExplicitDeviceHwid = Boolean(rawHeaderHwid);
-        const effectiveHwid = rawHeaderHwid || "";
+        const clientIpRaw = sanitizeText(
+          String(
+            req.headers["cf-connecting-ip"] ||
+              (req.headers["x-forwarded-for"]
+                ? String(req.headers["x-forwarded-for"]).split(",")[0]
+                : "") ||
+              (req.socket && req.socket.remoteAddress) ||
+              ""
+          ),
+          ""
+        );
+        const clientUaRaw = sanitizeText(String(req.headers["user-agent"] || ""), "");
+        const fallbackDeviceSig =
+          clientIpRaw || clientUaRaw
+            ? `DEV-${crypto
+                .createHash("sha256")
+                .update(`${clientIpRaw}::${clientUaRaw}`)
+                .digest("hex")
+                .slice(0, 28)
+                .toUpperCase()}`
+            : "";
+
+        const effectiveHwid = rawHeaderHwid || fallbackDeviceSig;
+        const hasDeviceFingerprint = Boolean(effectiveHwid);
         const cleanRequestedScript =
           requestedScriptId && requestedScriptId !== "default" ? requestedScriptId : "";
 
@@ -6011,7 +6033,7 @@ const createHttpServer = () => {
             ""
           );
 
-          if (!boundHwid && hasExplicitDeviceHwid) {
+          if (!boundHwid && hasDeviceFingerprint) {
             const lockIdToSave = effectiveHwid;
             if (wlEntry) {
               wlEntry.hwid = lockIdToSave;
@@ -6029,7 +6051,7 @@ const createHttpServer = () => {
               matchedGuildId,
               matchedOwnerId
             );
-          } else if (boundHwid && hasExplicitDeviceHwid && boundHwid !== effectiveHwid) {
+          } else if (boundHwid && hasDeviceFingerprint && boundHwid !== effectiveHwid) {
             appendAuditLog(
               "HWID_MISMATCH_KICK",
               `UserID=${effectiveUid || "-"} Key=${effectiveKey} blocked on another device`,
