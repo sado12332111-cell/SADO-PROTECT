@@ -131,8 +131,9 @@ const buildProtectedVmLuaPayload = (
     ].join("\n");
   }
 
-  const v = () => `_A${crypto.randomBytes(4).toString("hex")}`;
+  const v = () => `_S${crypto.randomBytes(4).toString("hex")}`;
   const vXorKey = v();
+  const vSbox = v();
   const vByteStream = v();
   const vBitXor = v();
   const vDecode = v();
@@ -143,22 +144,32 @@ const buildProtectedVmLuaPayload = (
   const vCompileErr = v();
   const vRunOk = v();
   const vRunErr = v();
-  const vPolyTable = v();
-  const vStepIdx = v();
+  const vStateReg = v();
+  const vPc = v();
 
-  const keyLen = presetLevel === "Light" ? 16 : presetLevel === "Maximum" ? 36 : 24;
+  // Dinamik 256-baytlıq S-Box generasiyası (Kingmor səviyyəli baytkod qarışdırma)
+  const sbox = Array.from({ length: 256 }, (_, idx) => idx);
+  for (let i = 255; i > 0; i--) {
+    const j = crypto.randomBytes(2).readUInt16BE(0) % (i + 1);
+    const tmp = sbox[i];
+    sbox[i] = sbox[j];
+    sbox[j] = tmp;
+  }
+
+  const keyLen = presetLevel === "Light" ? 20 : presetLevel === "Maximum" ? 48 : 32;
   const xorKey = crypto.randomBytes(keyLen).toString("hex");
-  const saltA = crypto.randomBytes(1)[0] || 19;
-  const saltB = (crypto.randomBytes(1)[0] % 13) + 3;
-  const saltC = (crypto.randomBytes(1)[0] % 17) + 5;
+  const saltA = (crypto.randomBytes(1)[0] % 211) + 17;
+  const saltB = (crypto.randomBytes(1)[0] % 29) + 5;
+  const saltC = (crypto.randomBytes(1)[0] % 47) + 11;
   const rawBuf = Buffer.from(sourceLuaText, "utf8");
   const encBytes = new Array(rawBuf.length);
 
   for (let i = 0; i < rawBuf.length; i++) {
     const kByte = xorKey.charCodeAt(i % xorKey.length);
     const rolling = (i * saltB + saltA) & 255;
-    const secondary = presetLevel === "Light" ? 0 : ((i ^ saltC) * 7) & 255;
-    encBytes[i] = (rawBuf[i] ^ kByte ^ rolling ^ secondary) & 255;
+    const secondary = presetLevel === "Light" ? 0 : ((i ^ saltC) * 13) & 255;
+    const mixed = (rawBuf[i] ^ kByte ^ rolling ^ secondary) & 255;
+    encBytes[i] = sbox[mixed];
   }
 
   const safeReportUrl = String(reportBaseUrl || "").replace(/"/g, '\\"');
@@ -166,19 +177,32 @@ const buildProtectedVmLuaPayload = (
   const safeGid = String(gid || "").replace(/"/g, '\\"');
 
   const lines = [
-    "-- Protected by SADO PROTECT Obfuscator (" + presetLevel + ")",
+    "-- Protected by SADO PROTECT VM v3 (" + presetLevel + ")",
     "do",
+    `  script_key = "${safeKeyEsc}"`,
+    `  if getgenv then getgenv().script_key = "${safeKeyEsc}" end`,
     `  local ${vEnvGuard} = function()`,
     "    local _ls = loadstring or (getgenv and getgenv().loadstring)",
     "    if type(_ls) ~= 'function' then return nil end",
-    "    if debug and debug.info then",
-    "      local ok, what = pcall(debug.info, _ls, 's')",
-    "      if ok and type(what) == 'string' and what ~= '' and what ~= '[C]' then",
-    "        local low = string.lower(what)",
-    "        if string.find(low, 'writefile', 1, true) or string.find(low, 'hook', 1, true) or string.find(low, 'dump', 1, true) or string.find(low, 'spy', 1, true) then",
+    "    if debug then",
+    "      if debug.info then",
+    "        local ok, what = pcall(debug.info, _ls, 's')",
+    "        if ok and type(what) == 'string' and what ~= '' and what ~= '[C]' then",
+    "          local low = string.lower(what)",
+    "          if string.find(low, 'writefile', 1, true) or string.find(low, 'hook', 1, true) or string.find(low, 'dump', 1, true) or string.find(low, 'spy', 1, true) or string.find(low, 'decompile', 1, true) then",
     safeReportUrl && safeUid
-      ? `          pcall(function() game:HttpGet("${safeReportUrl}/loader-report?uid=${safeUid}&gid=${safeGid}&reason=HOOK_DETECTED") end)`
-      : "          -- hook detected",
+      ? `            pcall(function() game:HttpGet("${safeReportUrl}/loader-report?uid=${safeUid}&gid=${safeGid}&reason=HOOK_DETECTED") end)`
+      : "            -- hook detected",
+    "            return nil",
+    "          end",
+    "        end",
+    "      end",
+    "      if debug.getupvalue and debug.getconstants then",
+    "        local okUp = pcall(debug.getupvalue, _ls, 1)",
+    "        if okUp then",
+    safeReportUrl && safeUid
+      ? `          pcall(function() game:HttpGet("${safeReportUrl}/loader-report?uid=${safeUid}&gid=${safeGid}&reason=ANTI_DUMP_TRIGGER") end)`
+      : "          -- anti dump",
     "          return nil",
     "        end",
     "      end",
@@ -203,10 +227,11 @@ const buildProtectedVmLuaPayload = (
     `  local ${vLoadFn} = ${vEnvGuard}()`,
     `  if not ${vLoadFn} then`,
     "    local _lp = game:GetService('Players').LocalPlayer",
-    "    if _lp then pcall(function() _lp:Kick('[SADO PROTECT] Environment Tampering Detected') end) end",
+    "    if _lp then pcall(function() _lp:Kick('[SADO PROTECT] Anti-Dump / Hook Tampering Detected') end) end",
     "    return",
     "  end",
     `  local ${vXorKey} = "${xorKey}"`,
+    `  local ${vSbox} = {${sbox.join(",")}}`,
     `  local ${vByteStream} = {${encBytes.join(",")}}`,
     `  local function ${vBitXor}(a, b)`,
     "    if bit32 and bit32.bxor then return bit32.bxor(a, b) end",
@@ -219,19 +244,26 @@ const buildProtectedVmLuaPayload = (
     "      p = p * 2",
     "    end",
     "    return r",
+    "  end",
+    "  local _invSbox = {}",
+    `  for idx = 1, #${vSbox} do`,
+    `    _invSbox[${vSbox}[idx]] = idx - 1`,
     "  end"
   ];
 
   if (presetLevel === "Maximum") {
     lines.push(
-      `  local ${vPolyTable} = { [${saltA}] = ${saltB}, [${saltC}] = 7 }`,
-      `  local ${vStepIdx} = 1`,
-      `  while ${vStepIdx} <= 2 do`,
-      `    if ${vStepIdx} == 1 then`,
-      `      ${vPolyTable}[0] = (${vPolyTable}[${saltA}] or 0) + (${vPolyTable}[${saltC}] or 0)`,
-      `      ${vStepIdx} = 2`,
+      `  local ${vStateReg} = { [${saltA}] = ${saltB}, [${saltC}] = 13 }`,
+      `  local ${vPc} = 1`,
+      `  while ${vPc} <= 3 do`,
+      `    if ${vPc} == 1 then`,
+      `      ${vStateReg}[0] = (${vStateReg}[${saltA}] or 0) + (${vStateReg}[${saltC}] or 0)`,
+      `      ${vPc} = 2`,
+      `    elseif ${vPc} == 2 then`,
+      `      ${vStateReg}[1] = ${vBitXor}(${saltA}, ${saltC})`,
+      `      ${vPc} = 3`,
       "    else",
-      `      ${vStepIdx} = 3`,
+      `      ${vPc} = 4`,
       "    end",
       "  end"
     );
@@ -240,22 +272,24 @@ const buildProtectedVmLuaPayload = (
   lines.push(
     `  local ${vSrcBuf} = {}`,
     `  for i = 1, #${vByteStream} do`,
+    `    local _unbox = _invSbox[${vByteStream}[i]] or 0`,
     `    local _kb = string.byte(${vXorKey}, ((i - 1) % #${vXorKey}) + 1)`,
     `    local _rl = ((i - 1) * ${saltB} + ${saltA}) % 256`,
     presetLevel === "Light"
       ? "    local _sc = 0"
-      : `    local _sc = (${vBitXor}(i - 1, ${saltC}) * 7) % 256`,
-    `    local _dec = ${vBitXor}(${vBitXor}(${vBitXor}(${vByteStream}[i], _kb), _rl), _sc)`,
+      : `    local _sc = (${vBitXor}(i - 1, ${saltC}) * 13) % 256`,
+    `    local _dec = ${vBitXor}(${vBitXor}(${vBitXor}(_unbox, _kb), _rl), _sc)`,
     `    ${vSrcBuf}[i] = string.char(_dec)`,
     "  end",
     `  local ${vDecode} = table.concat(${vSrcBuf})`,
     `  for i = 1, #${vSrcBuf} do ${vSrcBuf}[i] = nil end`,
     `  ${vSrcBuf} = nil`,
-    `  local ${vCompiled}, ${vCompileErr} = ${vLoadFn}(${vDecode}, "@SADO_PROTECT_VM")`,
+    "  _invSbox = nil",
+    `  local ${vCompiled}, ${vCompileErr} = ${vLoadFn}(${vDecode}, "@SADO_PROTECT_VM_V3")`,
     `  ${vDecode} = nil`,
     "  if collectgarbage then pcall(collectgarbage, 'collect') end",
     `  if not ${vCompiled} then`,
-    `    return`,
+    "    return",
     "  end",
     `  local ${vRunOk}, ${vRunErr} = pcall(${vCompiled})`,
     `  if not ${vRunOk} then`,
@@ -270,7 +304,7 @@ const obfuscateStandaloneLuaScript = (sourceLuaText, preset = "Strong") => {
   const cleanPreset = ["Light", "Strong", "Maximum"].includes(preset) ? preset : "Strong";
   if (cleanPreset === "Light") {
     return {
-      engine: "SADO Bytecode + Anti-Hook Guard",
+      engine: "SADO VM v3 (S-Box + Anti-Hook)",
       code: buildProtectedVmLuaPayload(
         sourceLuaText,
         "SADO_STANDALONE",
@@ -282,14 +316,14 @@ const obfuscateStandaloneLuaScript = (sourceLuaText, preset = "Strong") => {
     };
   }
   return {
-    engine: "SADO VM Guard",
+    engine: "SADO VM v3 (Polymorphic S-Box + Anti-Dump)",
     code: buildProtectedVmLuaPayload(
       sourceLuaText,
       "SADO_STANDALONE",
       "",
       "",
       "",
-      { enabled: true, preset }
+      { enabled: true, preset: cleanPreset }
     )
   };
 };
