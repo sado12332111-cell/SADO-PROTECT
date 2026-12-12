@@ -1580,10 +1580,42 @@ const getScriptContentForUser = (
   const safeUrl = loaderUrl.replace(/"/g, '\\"');
   const safeKey = sanitizeText(activeKeyCode, "").replace(/"/g, '\\"');
 
+  // Persisted-file client ID: a GUID the LOADER writes to the executor's own
+  // virtual filesystem on first run (isfile/writefile -- supported by nearly
+  // every current executor: Synapse X, Script-Ware, KRNL, Fluxus, Evon, Wave,
+  // Codex, Xeno...). Unlike an IP-based guess, this value never changes when
+  // the player's network/IP changes (mobile data, WiFi, CGNAT, dual-stack),
+  // which is what caused a legitimate first run to be kicked as "another
+  // device". If the executor has no file API, the pcall below fails silently
+  // and the server falls back to the IP heuristic exactly as before --
+  // no regression, just a better signal when it's available.
+  const clientIdLoaderLines = [
+    `script_key="${safeKey}"`,
+    `if getgenv then getgenv().script_key="${safeKey}" end`,
+    "local _cid = \"\"",
+    "pcall(function()",
+    "  local _folder = \"SADO_PROTECT\"",
+    "  local _file = _folder .. \"/client_id.txt\"",
+    "  if not isfolder(_folder) then makefolder(_folder) end",
+    "  if isfile(_file) then",
+    "    _cid = readfile(_file)",
+    "  else",
+    "    _cid = game:GetService(\"HttpService\"):GenerateGUID(false)",
+    "    writefile(_file, _cid)",
+    "  end",
+    "end)",
+    `local _url = "${safeUrl}"`,
+    "if _cid ~= \"\" and _cid ~= nil then",
+    "  local _sep = string.find(_url, \"?\") and \"&\" or \"?\"",
+    "  _url = _url .. _sep .. \"clientid=\" .. _cid",
+    "end",
+    "loadstring(game:HttpGet(_url))()"
+  ].join("\n");
+
   return {
     scriptId: scriptIdForUrl,
     scriptName,
-    code: `script_key="${safeKey}"\nloadstring(game:HttpGet("${safeUrl}"))()`
+    code: clientIdLoaderLines
   };
 };
 
@@ -5914,7 +5946,7 @@ const createHttpServer = () => {
                 `matchedKey.code=${(matchedKey && matchedKey.code) || "-"} matchedKey.claimedBy=${(matchedKey && matchedKey.claimedBy) || "-"} ` +
                 `matchedKey.revoked=${Boolean(matchedKey && matchedKey.revoked)} matchedKey.scriptId=${(matchedKey && matchedKey.scriptId) || "-"} ` +
                 `wlEntry.discordId=${(wlEntry && wlEntry.discordId) || "-"} wlEntry.keyCode=${(wlEntry && wlEntry.keyCode) || "-"} wlEntry.scriptId=${(wlEntry && wlEntry.scriptId) || "-"} ` +
-                `freeMode=${activeFreeModeForLoader} ip=${clientIpRaw || "-"} effectiveHwid=${effectiveHwid ? effectiveHwid.slice(0, 20) : "-"}`
+                `freeMode=${activeFreeModeForLoader} ip=${clientIpRaw || "-"} hwidSource=${hwidSource} effectiveHwid=${effectiveHwid ? effectiveHwid.slice(0, 20) : "-"}`
             );
           } catch (_e) {}
         };
@@ -5951,6 +5983,18 @@ const createHttpServer = () => {
           res.end(luaKickCode);
         };
 
+        // Priority 1: the persisted-file client GUID the loader snippet writes
+        // to the executor's own filesystem (see getScriptContentForUser). This
+        // is the most reliable signal: it does not change when the player's
+        // IP/network changes, unlike everything below it.
+        const providedClientId = sanitizeText(
+          String(reqUrl.searchParams.get("clientid") || ""),
+          ""
+        ).slice(0, 100);
+
+        // Priority 2: a real fingerprint header some executors attach
+        // automatically to request()/http_request() calls (NOT to plain
+        // game:HttpGet, which is why this was usually empty before).
         const rawHeaderHwid = sanitizeText(
           String(
             req.headers["syn-fingerprint"] ||
@@ -5998,8 +6042,9 @@ const createHttpServer = () => {
               .toUpperCase()}`
           : "";
 
-        const effectiveHwid = rawHeaderHwid || fallbackDeviceSig;
+        const effectiveHwid = providedClientId || rawHeaderHwid || fallbackDeviceSig;
         const hasDeviceFingerprint = Boolean(effectiveHwid);
+        const hwidSource = providedClientId ? "clientid-file" : rawHeaderHwid ? "exploit-header" : effectiveHwid ? "ip-fallback" : "none";
         const cleanRequestedScript =
           requestedScriptId && requestedScriptId !== "default" ? requestedScriptId : "";
 
@@ -6185,7 +6230,7 @@ const createHttpServer = () => {
               matchedKey.lastBoundAt = new Date().toISOString();
             }
             console.log(
-              `[loader-bind] FIRST BIND uid=${effectiveUid || "-"} key=${effectiveKey} ip=${clientIpRaw || "-"} ` +
+              `[loader-bind] FIRST BIND uid=${effectiveUid || "-"} key=${effectiveKey} ip=${clientIpRaw || "-"} hwidSource=${hwidSource} ` +
                 `hwid=${lockIdToSave.slice(0, 20)} script=${cleanRequestedScript || "-"} wlEntry=${Boolean(wlEntry)} matchedKey=${Boolean(matchedKey)}`
             );
             appendAuditLog(
