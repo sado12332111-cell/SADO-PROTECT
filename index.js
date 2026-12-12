@@ -5951,27 +5951,37 @@ const createHttpServer = () => {
           ""
         ).slice(0, 180);
 
-        const clientIpRaw = sanitizeText(
-          String(
-            req.headers["cf-connecting-ip"] ||
-              (req.headers["x-forwarded-for"]
-                ? String(req.headers["x-forwarded-for"]).split(",")[0]
-                : "") ||
-              (req.socket && req.socket.remoteAddress) ||
-              ""
-          ),
-          ""
+        // Normalizes an IP string so the SAME physical device always hashes to the
+        // SAME value. Two raw forms of an IPv4 address are not equal as strings
+        // ("1.2.3.4" vs "::ffff:1.2.3.4" for a dual-stack socket, or " 1.2.3.4"
+        // with a stray space from an XFF chain) even though they are the same
+        // address -- this was the cause of the first-device getting falsely kicked.
+        const normalizeIpForFingerprint = (raw) => {
+          let ip = String(raw || "").trim();
+          if (ip.toLowerCase().startsWith("::ffff:")) ip = ip.slice(7);
+          return ip;
+        };
+
+        const rawXff = req.headers["x-forwarded-for"]
+          ? String(req.headers["x-forwarded-for"]).split(",")[0]
+          : "";
+        const clientIpRaw = normalizeIpForFingerprint(
+          req.headers["cf-connecting-ip"] || rawXff || (req.socket && req.socket.remoteAddress) || ""
         );
-        const clientUaRaw = sanitizeText(String(req.headers["user-agent"] || ""), "");
-        const fallbackDeviceSig =
-          clientIpRaw || clientUaRaw
-            ? `DEV-${crypto
-                .createHash("sha256")
-                .update(`${clientIpRaw}::${clientUaRaw}`)
-                .digest("hex")
-                .slice(0, 28)
-                .toUpperCase()}`
-            : "";
+        // Deliberately IP-only (no User-Agent): Roblox executors can send a
+        // slightly different User-Agent string between launches/updates for the
+        // exact same physical device, which also caused false mismatches.
+        // Trade-off (documented, not hidden): two different people behind the
+        // same public IP (same WiFi/same mobile carrier NAT) will now be treated
+        // as one "device" when no real exploit HWID header is present.
+        const fallbackDeviceSig = clientIpRaw
+          ? `DEV-${crypto
+              .createHash("sha256")
+              .update(clientIpRaw)
+              .digest("hex")
+              .slice(0, 28)
+              .toUpperCase()}`
+          : "";
 
         const effectiveHwid = rawHeaderHwid || fallbackDeviceSig;
         const hasDeviceFingerprint = Boolean(effectiveHwid);
