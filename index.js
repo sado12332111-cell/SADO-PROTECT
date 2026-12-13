@@ -1548,6 +1548,14 @@ const fetchGuildInfoFromDiscord = async (guildId) => {
   return null;
 };
 
+// Stable per-script hash used only for the cosmetic "branded loader file" URL
+// (/files/v4/loaders/<hash>.lua), styled after Luarmor's loader links. It is
+// NOT a secret and carries no access rights by itself -- the stub it serves
+// is identical for every holder of that script; the actual per-user key is
+// the "script_key" global the user's own 2-line snippet sets beforehand.
+const getLoaderStubHashForScript = (scriptId) =>
+  crypto.createHash("md5").update(`SADO_LOADER_V1_${scriptId}`).digest("hex");
+
 const getScriptContentForUser = (
   guildId = "",
   userId = "",
@@ -1576,40 +1584,31 @@ const getScriptContentForUser = (
   if (userId) qParams.set("uid", String(userId));
   if (guildId) qParams.set("gid", String(guildId));
 
+  // Kept for backward compatibility (admin tools / stats may still read this),
+  // but the user-facing snippet below no longer needs uid/gid in its URL: the
+  // /loader/ endpoint already resolves the owning guild/account from the key
+  // code alone when they're absent (global scan fallback, already in place).
   const loaderUrl = `${baseUrl}/loader/${encodeURIComponent(scriptIdForUrl)}?${qParams.toString()}`;
-  const safeUrl = loaderUrl.replace(/"/g, '\\"');
   const safeKey = sanitizeText(activeKeyCode, "").replace(/"/g, '\\"');
 
-  // Persisted-file client ID: a GUID the LOADER writes to the executor's own
-  // virtual filesystem on first run (isfile/writefile -- supported by nearly
-  // every current executor: Synapse X, Script-Ware, KRNL, Fluxus, Evon, Wave,
-  // Codex, Xeno...). Unlike an IP-based guess, this value never changes when
-  // the player's network/IP changes (mobile data, WiFi, CGNAT, dual-stack),
-  // which is what caused a legitimate first run to be kicked as "another
-  // device". If the executor has no file API, the pcall below fails silently
-  // and the server falls back to the IP heuristic exactly as before --
-  // no regression, just a better signal when it's available.
-  // Minified 2-line loader: line 1 is the visible script_key, line 2 is a
-  // single-line loadstring. The persisted-file client GUID logic (see the
-  // long comment above the previous version of this block) still runs --
-  // it is just folded onto one line so the panel/code box only shows two
-  // lines, as requested. If the executor has no file API the inner pcall
-  // fails silently and the URL is sent without clientid, same fallback as
-  // before: no regression.
-  const oneLinerLoader =
-    'local _cid="";pcall(function() local _folder="SADO_PROTECT";local _file=_folder.."/client_id.txt";' +
-    'if not isfolder(_folder) then makefolder(_folder) end;' +
-    'if isfile(_file) then _cid=readfile(_file) else _cid=game:GetService("HttpService"):GenerateGUID(false);writefile(_file,_cid) end end);' +
-    `local _url="${safeUrl}";` +
-    'if _cid~="" and _cid~=nil then local _sep=string.find(_url,"?") and "&" or "?";_url=_url.._sep.."clientid=".._cid end;' +
-    'loadstring(game:HttpGet(_url))()';
+  // Branded, Luarmor-style 2-line loader: a static per-script file URL
+  // (same for every holder of this script, carries no secret) that returns a
+  // generic stub. That stub reads the "script_key" global set on line 1,
+  // builds/reads the persisted client-id file (unchanged HWID logic, see the
+  // /files/v4/loaders/ route), and calls the existing /loader/:scriptId
+  // endpoint with key+clientid only -- same validation, same HWID bind/kick,
+  // same migration-from-legacy-IP-lock behavior as before, nothing removed.
+  const stubHash = getLoaderStubHashForScript(scriptIdForUrl);
+  const stubUrl = `${baseUrl}/files/v4/loaders/${stubHash}.lua`;
+  const safeStubUrl = stubUrl.replace(/"/g, '\\"');
 
-  const minifiedLoaderCode = `script_key="${safeKey}"\n${oneLinerLoader}`;
+  const brandedLoaderCode = `script_key="${safeKey}";\nloadstring(game:HttpGet("${safeStubUrl}"))()`;
 
   return {
     scriptId: scriptIdForUrl,
     scriptName,
-    code: minifiedLoaderCode
+    code: brandedLoaderCode,
+    loaderUrl
   };
 };
 
@@ -5961,6 +5960,71 @@ const createHttpServer = () => {
           "Cache-Control": "no-store, no-cache, must-revalidate, private"
         });
         res.end(bootstrapLua);
+        return;
+      }
+
+      // Branded stage-1 loader (Luarmor-style static file URL). Carries no
+      // secret: it is the SAME response for every holder of a given script.
+      // It reads the "script_key" global the user's own 2-line snippet set,
+      // builds/reads the persisted client-id file (same HWID source as
+      // before), and hands off to the existing /loader/:scriptId endpoint
+      // below -- which still does every check it already did (key validity,
+      // whitelist/key Discord-ID match, HWID bind/kick/migration).
+      if (
+        method === "GET" &&
+        pathname.startsWith("/files/v4/loaders/") &&
+        pathname.endsWith(".lua")
+      ) {
+        const hashPart = pathname
+          .slice("/files/v4/loaders/".length, -".lua".length)
+          .toLowerCase();
+
+        let foundScriptId = "";
+        const scanForHash = (list) => {
+          if (foundScriptId || !Array.isArray(list)) return;
+          for (const s of list) {
+            if (s && s.id && getLoaderStubHashForScript(s.id) === hashPart) {
+              foundScriptId = s.id;
+              return;
+            }
+          }
+        };
+        if (!foundScriptId && APP_STATE.accounts && typeof APP_STATE.accounts === "object") {
+          for (const accRec of Object.values(APP_STATE.accounts)) {
+            scanForHash(accRec && accRec.scripts);
+            if (foundScriptId) break;
+          }
+        }
+        if (!foundScriptId && APP_STATE.tenants && typeof APP_STATE.tenants === "object") {
+          for (const tRec of Object.values(APP_STATE.tenants)) {
+            scanForHash(tRec && tRec.scripts);
+            if (foundScriptId) break;
+          }
+        }
+
+        res.writeHead(200, {
+          "Content-Type": "text/plain; charset=utf-8",
+          "Cache-Control": "no-store"
+        });
+
+        if (!foundScriptId) {
+          res.end('warn("[SADO PROTECT] Invalid loader.")');
+          return;
+        }
+
+        const baseUrl = getPublicServiceBaseUrl();
+        const runUrl = `${baseUrl}/loader/${encodeURIComponent(foundScriptId)}`.replace(
+          /"/g,
+          '\\"'
+        );
+        const stubCode = [
+          'local k = (getgenv and getgenv().script_key) or script_key or ""',
+          'local c = "" pcall(function() if not isfolder("SADO_PROTECT") then makefolder("SADO_PROTECT") end ' +
+            'local p = "SADO_PROTECT/client_id.txt" if isfile(p) then c = readfile(p) else ' +
+            'c = game:GetService("HttpService"):GenerateGUID(false) writefile(p, c) end end)',
+          `loadstring(game:HttpGet("${runUrl}?key=" .. k .. "&clientid=" .. c))()`
+        ].join("\n");
+        res.end(stubCode);
         return;
       }
 
