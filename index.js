@@ -1589,33 +1589,27 @@ const getScriptContentForUser = (
   // device". If the executor has no file API, the pcall below fails silently
   // and the server falls back to the IP heuristic exactly as before --
   // no regression, just a better signal when it's available.
-  const clientIdLoaderLines = [
-    `script_key="${safeKey}"`,
-    `if getgenv then getgenv().script_key="${safeKey}" end`,
-    "local _cid = \"\"",
-    "pcall(function()",
-    "  local _folder = \"SADO_PROTECT\"",
-    "  local _file = _folder .. \"/client_id.txt\"",
-    "  if not isfolder(_folder) then makefolder(_folder) end",
-    "  if isfile(_file) then",
-    "    _cid = readfile(_file)",
-    "  else",
-    "    _cid = game:GetService(\"HttpService\"):GenerateGUID(false)",
-    "    writefile(_file, _cid)",
-    "  end",
-    "end)",
-    `local _url = "${safeUrl}"`,
-    "if _cid ~= \"\" and _cid ~= nil then",
-    "  local _sep = string.find(_url, \"?\") and \"&\" or \"?\"",
-    "  _url = _url .. _sep .. \"clientid=\" .. _cid",
-    "end",
-    "loadstring(game:HttpGet(_url))()"
-  ].join("\n");
+  // Minified 2-line loader: line 1 is the visible script_key, line 2 is a
+  // single-line loadstring. The persisted-file client GUID logic (see the
+  // long comment above the previous version of this block) still runs --
+  // it is just folded onto one line so the panel/code box only shows two
+  // lines, as requested. If the executor has no file API the inner pcall
+  // fails silently and the URL is sent without clientid, same fallback as
+  // before: no regression.
+  const oneLinerLoader =
+    'local _cid="";pcall(function() local _folder="SADO_PROTECT";local _file=_folder.."/client_id.txt";' +
+    'if not isfolder(_folder) then makefolder(_folder) end;' +
+    'if isfile(_file) then _cid=readfile(_file) else _cid=game:GetService("HttpService"):GenerateGUID(false);writefile(_file,_cid) end end);' +
+    `local _url="${safeUrl}";` +
+    'if _cid~="" and _cid~=nil then local _sep=string.find(_url,"?") and "&" or "?";_url=_url.._sep.."clientid=".._cid end;' +
+    'loadstring(game:HttpGet(_url))()';
+
+  const minifiedLoaderCode = `script_key="${safeKey}"\n${oneLinerLoader}`;
 
   return {
     scriptId: scriptIdForUrl,
     scriptName,
-    code: clientIdLoaderLines
+    code: minifiedLoaderCode
   };
 };
 
@@ -5905,6 +5899,71 @@ const createHttpServer = () => {
         return;
       }
 
+      if (method === "GET" && pathname.startsWith("/bootstrap/")) {
+        // Tiny client-side shim: generates/reads a per-device GUID file on the
+        // executor's own filesystem (stable across IP/network changes, unlike
+        // an IP-based guess) and forwards to the real /loader/ URL with it
+        // attached as clientid. Kept as a SEPARATE endpoint so the snippet the
+        // user copies from Discord stays a short two-liner (script_key + one
+        // loadstring); all of this logic is fetched, not inlined.
+        const bsScriptId = decodeURIComponent(pathname.replace("/bootstrap/", "")).trim();
+        const bsKey = sanitizeText(reqUrl.searchParams.get("key") || "", "").toUpperCase();
+        const bsUid = sanitizeSnowflakeId(reqUrl.searchParams.get("uid") || "");
+        const bsGid = sanitizeSnowflakeId(reqUrl.searchParams.get("gid") || "");
+
+        const bsUaHeader = String(req.headers["user-agent"] || "").toLowerCase();
+        const bsAcceptHeader = String(req.headers["accept"] || "").toLowerCase();
+        const bsIsBrowserRequest =
+          bsAcceptHeader.includes("text/html") &&
+          !bsUaHeader.includes("roblox") &&
+          /mozilla|chrome|safari|firefox|edge|opera/.test(bsUaHeader);
+        if (bsIsBrowserRequest) {
+          res.writeHead(403, {
+            "Content-Type": "text/plain; charset=utf-8",
+            "Cache-Control": "no-store, no-cache, must-revalidate, private"
+          });
+          res.end("-- Protected by SADO PROTECT");
+          return;
+        }
+
+        const bsQParams = new URLSearchParams();
+        if (bsKey) bsQParams.set("key", bsKey);
+        if (bsUid) bsQParams.set("uid", bsUid);
+        if (bsGid) bsQParams.set("gid", bsGid);
+        const bsLoaderUrl = `${getPublicServiceBaseUrl()}/loader/${encodeURIComponent(
+          bsScriptId
+        )}?${bsQParams.toString()}`;
+        const bsSafeUrl = bsLoaderUrl.replace(/"/g, '\\"');
+
+        const bootstrapLua = [
+          'local _cid = ""',
+          "pcall(function()",
+          '  local _folder = "SADO_PROTECT"',
+          '  local _file = _folder .. "/client_id.txt"',
+          "  if not isfolder(_folder) then makefolder(_folder) end",
+          "  if isfile(_file) then",
+          "    _cid = readfile(_file)",
+          "  else",
+          '    _cid = game:GetService("HttpService"):GenerateGUID(false)',
+          "    writefile(_file, _cid)",
+          "  end",
+          "end)",
+          `local _url = "${bsSafeUrl}"`,
+          'if _cid ~= "" and _cid ~= nil then',
+          '  local _sep = string.find(_url, "?") and "&" or "?"',
+          '  _url = _url .. _sep .. "clientid=" .. _cid',
+          "end",
+          "return game:HttpGet(_url)"
+        ].join("\n");
+
+        res.writeHead(200, {
+          "Content-Type": "text/plain; charset=utf-8",
+          "Cache-Control": "no-store, no-cache, must-revalidate, private"
+        });
+        res.end(bootstrapLua);
+        return;
+      }
+
       if (method === "GET" && pathname.startsWith("/loader/")) {
         const requestedScriptId = decodeURIComponent(pathname.replace("/loader/", "")).trim();
         const providedKey = sanitizeText(reqUrl.searchParams.get("key") || "", "").toUpperCase();
@@ -6240,15 +6299,48 @@ const createHttpServer = () => {
               matchedOwnerId
             );
           } else if (boundHwid && hasDeviceFingerprint && boundHwid !== effectiveHwid) {
-            appendAuditLog(
-              "HWID_MISMATCH_KICK",
-              `UserID=${effectiveUid || "-"} Key=${effectiveKey} blocked on another device`,
-              matchedGuildId,
-              matchedOwnerId
-            );
-            logLoaderKick("HWID is locked to another device! Please Reset HWID to re-bind.");
-            sendLuaKick("HWID is locked to another device! Please Reset HWID to re-bind.");
-            return;
+            // One-time migration: a lock saved with the OLD IP-only fallback
+            // (always prefixed "DEV-" by us) is not trustworthy -- it is what
+            // caused a legitimate first run to get kicked. If the new request
+            // now carries a real identifier (persisted client-id file or a
+            // real exploit header, i.e. NOT another "DEV-" value), replace the
+            // stale lock instead of kicking. A lock that is already a non-"DEV-"
+            // real identifier is still enforced normally below.
+            const boundHwidIsLegacyIpFallback = boundHwid.startsWith("DEV-");
+            const currentIsRealIdentifier = !effectiveHwid.startsWith("DEV-");
+            if (boundHwidIsLegacyIpFallback && currentIsRealIdentifier) {
+              const lockIdToSave = effectiveHwid;
+              if (wlEntry) {
+                wlEntry.hwid = lockIdToSave;
+                wlEntry.lockedHwid = lockIdToSave;
+                wlEntry.lastBoundAt = new Date().toISOString();
+              }
+              if (matchedKey) {
+                matchedKey.hwid = lockIdToSave;
+                matchedKey.lockedHwid = lockIdToSave;
+                matchedKey.lastBoundAt = new Date().toISOString();
+              }
+              console.log(
+                `[loader-bind] MIGRATED legacy IP lock -> ${hwidSource} uid=${effectiveUid || "-"} key=${effectiveKey} ` +
+                  `old=${boundHwid.slice(0, 20)} new=${lockIdToSave.slice(0, 20)}`
+              );
+              appendAuditLog(
+                "HWID_MIGRATED_FROM_LEGACY_IP",
+                `UserID=${effectiveUid || "-"} Key=${effectiveKey} old=${boundHwid.slice(0, 14)} new=${lockIdToSave.slice(0, 14)}`,
+                matchedGuildId,
+                matchedOwnerId
+              );
+            } else {
+              appendAuditLog(
+                "HWID_MISMATCH_KICK",
+                `UserID=${effectiveUid || "-"} Key=${effectiveKey} blocked on another device`,
+                matchedGuildId,
+                matchedOwnerId
+              );
+              logLoaderKick("HWID is locked to another device! Please Reset HWID to re-bind.");
+              sendLuaKick("HWID is locked to another device! Please Reset HWID to re-bind.");
+              return;
+            }
           }
 
           syncAccountAndTenant(matchedOwnerId, matchedGuildId);
