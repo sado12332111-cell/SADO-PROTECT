@@ -3572,8 +3572,33 @@ const startDiscordGatewayListener = () => {
       }
 
       if (eventName === "INTERACTION_CREATE") {
-        console.log(`[gateway] INTERACTION_CREATE type=${eventData && eventData.type}`);
-        await handleDiscordInteraction(eventData);
+        // Discord's ACK deadline is 3s from when IT sent the interaction, not
+        // from when we start processing it -- a Discord snowflake ID encodes
+        // its own creation timestamp, so we can measure the REAL delay
+        // (gateway delivery + our processing + our outbound POST) instead of
+        // only our own processing time. This is what tells us whether a
+        // "did not respond in time" is a cold start / gateway lag issue
+        // (large delay before we even start) or a slow handler (large delay
+        // between us starting and us finishing).
+        const _interactionId = eventData && eventData.id;
+        const _snowflakeMs = _interactionId
+          ? Number((BigInt(_interactionId) >> 22n) + 1420070400000n)
+          : 0;
+        const _recvAt = Date.now();
+        const _delayBeforeWeStarted = _snowflakeMs ? _recvAt - _snowflakeMs : -1;
+        console.log(
+          `[gateway] INTERACTION_CREATE type=${eventData && eventData.type} ` +
+            `delayBeforeHandler=${_delayBeforeWeStarted}ms`
+        );
+        try {
+          await handleDiscordInteraction(eventData);
+        } finally {
+          const _totalMs = Date.now() - _recvAt;
+          console.log(
+            `[gateway] INTERACTION_CREATE DONE id=${_interactionId || "-"} ` +
+              `ourProcessingMs=${_totalMs} totalSinceDiscordMs=${_delayBeforeWeStarted >= 0 ? _delayBeforeWeStarted + _totalMs : "?"}`
+          );
+        }
       }
     }
   });
