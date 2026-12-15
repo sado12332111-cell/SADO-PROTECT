@@ -11,9 +11,38 @@ const DISCORD_GATEWAY_URL = "wss://gateway.discord.gg/?v=10&encoding=json";
 const DEFAULT_CLIENT_ID = "1562080654282199121";
 const DISCORD_INVITE_URL = `https://discord.com/oauth2/authorize?client_id=${DEFAULT_CLIENT_ID}&permissions=8&scope=bot%20applications.commands`;
 
-const DATA_DIR = path.join(__dirname, "data");
+// IMPORTANT (deployment, not a code bug): DATA_DIR used to always be
+// __dirname + "/data" -- a folder INSIDE the deployed app directory. On
+// Render (and most container hosts) that directory is part of the build and
+// is thrown away and rebuilt fresh on every deploy/restart UNLESS a
+// persistent Disk is explicitly attached and mounted there. Every redeploy
+// during this session likely wiped scripts/keys/whitelist/plan/HWID locks
+// back to empty, which looks exactly like a dozen unrelated bugs (plan
+// reverting to Free, script count going to 0, HWID "resetting" itself,
+// autocomplete suddenly empty) but was actually just data loss on deploy.
+// DATA_DIR is now overridable via env so it can point at a Render Disk
+// mount path (e.g. DATA_DIR=/var/data) that survives deploys; see the
+// startup log below for whether persistence is actually durable right now.
+const DATA_DIR = process.env.DATA_DIR
+  ? path.resolve(process.env.DATA_DIR)
+  : path.join(__dirname, "data");
 const STATE_FILE = path.join(DATA_DIR, "arx_auth_state.json");
 const BACKUP_STATE_FILE = path.join(DATA_DIR, "arx_auth_state.backup.json");
+
+const logDataDirPersistenceWarning = () => {
+  const usingDefault = !process.env.DATA_DIR;
+  console.log(`[data-dir] using: ${DATA_DIR}`);
+  if (usingDefault) {
+    console.error(
+      "[data-dir] WARNING: DATA_DIR env var is not set, so data is stored inside the " +
+        "app's own build folder. On Render this folder is WIPED on every deploy/restart " +
+        "unless a persistent Disk is mounted there. To fix permanently: Render dashboard -> " +
+        "this service -> Disks -> Add Disk -> Mount Path e.g. /var/data -> then add an " +
+        "Environment Variable DATA_DIR=/var/data and redeploy. Until that is done, every " +
+        "deploy will reset scripts, keys, whitelist, plan and HWID locks back to empty."
+    );
+  }
+};
 
 const sanitizeText = (val, fallback = "") => {
   if (val === undefined || val === null) return fallback;
@@ -4697,9 +4726,7 @@ const renderDashboardHtml = () => {
     const clientState = {
       deviceGuildId: localStorage.getItem(CLIENT_GUILD_STORAGE_KEY) || "",
       snapshot: null,
-      draftDesign: null,
-      guildNameRetryCount: 0,
-      guildNameRetryTimer: null
+      draftDesign: null
     };
 
     const escapeHtmlClient = (str) => {
@@ -4941,31 +4968,6 @@ const renderDashboardHtml = () => {
           guildErrBox.style.display = "none";
           guildErrBox.textContent = "";
         }
-      }
-
-      // Background auto-retry: if the real name failed (typically a transient
-      // 429), the previous behavior left this stuck showing "Server (xxxx)"
-      // and the error box until the person pressed "Təzələyin" by hand, often
-      // before the rate-limit window had even cleared. Instead, silently
-      // re-fetch a few times with growing delay; stop as soon as the name
-      // resolves, the error clears, or the guild link disappears.
-      const MAX_GUILD_NAME_RETRIES = 6; // ~ up to a few minutes total, matches the 429 cache window
-      if (clientState.guildNameRetryTimer) {
-        clearTimeout(clientState.guildNameRetryTimer);
-        clientState.guildNameRetryTimer = null;
-      }
-      if (guild.nameFetchError && guild.guildId) {
-        if (clientState.guildNameRetryCount < MAX_GUILD_NAME_RETRIES) {
-          const attempt = clientState.guildNameRetryCount + 1;
-          const delayMs = Math.min(15000 * attempt, 60000); // 15s, 30s, 45s, 60s cap
-          clientState.guildNameRetryCount = attempt;
-          clientState.guildNameRetryTimer = setTimeout(() => {
-            clientState.guildNameRetryTimer = null;
-            refreshDashboardSnapshot().catch(() => {});
-          }, delayMs);
-        }
-      } else {
-        clientState.guildNameRetryCount = 0;
       }
       if (document.getElementById("headerPlanName")) {
         document.getElementById("headerPlanName").textContent = plan.name || "Free";
@@ -7540,6 +7542,7 @@ const startKeepAlivePing = () => {
   }, 4 * 60 * 1000);
 };
 
+logDataDirPersistenceWarning();
 const httpServer = createHttpServer();
 httpServer.listen(PORT, "0.0.0.0", () => {
   fetchBotUserIdentity();
