@@ -477,7 +477,6 @@ const loadInitialAppState = () => {
         }
         const acc = merged.accounts[ownerId];
         if (!acc.guildId) acc.guildId = sanitizeSnowflakeId(gid);
-        if (tRec.guildName && !acc.guildName) acc.guildName = sanitizeText(tRec.guildName, "");
         if (
           Array.isArray(tRec.scripts) &&
           tRec.scripts.length > 0 &&
@@ -1292,7 +1291,9 @@ const resolveScopedWorkspace = (guildId = "", ownerDiscordId = "") => {
 
 const getScriptsForGuild = (guildId = "", ownerDiscordId = "") => {
   const cleanUid = sanitizeSnowflakeId(ownerDiscordId || "");
-  const cleanGid = sanitizeSnowflakeId(guildId || "");
+  if (!cleanUid) return [];
+
+  const { acc, tenant } = resolveScopedWorkspace(guildId, cleanUid);
   const collected = [];
   const seenIds = new Set();
 
@@ -1308,32 +1309,9 @@ const getScriptsForGuild = (guildId = "", ownerDiscordId = "") => {
     }
   };
 
-  if (cleanUid) {
-    const { acc, tenant } = resolveScopedWorkspace(cleanGid, cleanUid);
-    if (acc) addScriptsFrom(acc.scripts);
-    if (tenant && (!tenant.ownerDiscordId || tenant.ownerDiscordId === cleanUid)) {
-      addScriptsFrom(tenant.scripts);
-    }
-  }
-
-  if (collected.length === 0 && cleanGid && APP_STATE.tenants && APP_STATE.tenants[cleanGid]) {
-    addScriptsFrom(APP_STATE.tenants[cleanGid].scripts);
-  }
-
-  if (collected.length === 0 && APP_STATE.accounts && typeof APP_STATE.accounts === "object") {
-    for (const accRec of Object.values(APP_STATE.accounts)) {
-      if (accRec) addScriptsFrom(accRec.scripts);
-    }
-  }
-
-  if (collected.length === 0 && APP_STATE.tenants && typeof APP_STATE.tenants === "object") {
-    for (const tRec of Object.values(APP_STATE.tenants)) {
-      if (tRec) addScriptsFrom(tRec.scripts);
-    }
-  }
-
-  if (collected.length === 0 && Array.isArray(APP_STATE.scripts)) {
-    addScriptsFrom(APP_STATE.scripts);
+  if (acc) addScriptsFrom(acc.scripts);
+  if (tenant && (!tenant.ownerDiscordId || tenant.ownerDiscordId === cleanUid)) {
+    addScriptsFrom(tenant.scripts);
   }
 
   return collected;
@@ -1549,10 +1527,10 @@ const fetchGuildInfoFromDiscord = async (guildId) => {
   if (!cleanId) return null;
 
   const cached = GUILD_INFO_CACHE.get(cleanId);
-  if (cached && cached.until > Date.now() && cached.value) return cached.value;
+  if (cached && cached.until > Date.now()) return cached.value;
 
   try {
-    const res = await discordApiRequest(`/guilds/${cleanId}?with_counts=false`, "GET");
+    const res = await discordApiRequest(`/guilds/${cleanId}`, "GET");
     if (res && res.data && res.data.id) {
       const realName = sanitizeText(res.data.name, "");
       if (realName) {
@@ -1566,12 +1544,45 @@ const fetchGuildInfoFromDiscord = async (guildId) => {
       }
     }
   } catch (err) {
-    console.error(`[guild-info] failed to fetch guild ${cleanId}:`, err && err.message ? err.message : err);
+    // Previously swallowed silently, which made a permanently-wrong guild ID
+    // (bot not actually a member, wrong ID pasted, bad token) indistinguishable
+    // from a transient rate-limit -- both just showed "Server (xxxx)" forever
+    // with nothing in the logs to tell them apart.
+    const code = err && err.statusCode;
+    const reason =
+      code === 403
+        ? "bot bu serverin üzvü deyil (403 Missing Access) -- botu bu serverə invite et"
+        : code === 404
+        ? "bu ID ilə server tapılmadı (404) -- Server ID-ni yoxla"
+        : code === 401
+        ? "bot token etibarsızdır (401)"
+        : code === 429
+        ? "Discord rate-limit (429), bir az sonra özü düzələcək"
+        : `${code || "?"} ${(err && err.message) || "naməlum xəta"}`;
+    console.error(`[guild-name] guildId=${cleanId} fetch FAILED: ${reason}`);
+    GUILD_INFO_CACHE.set(cleanId, {
+      value: null,
+      until: Date.now() + (code === 429 ? 2 : 10) * 60 * 1000,
+      lastErrorReason: reason
+    });
+    return null;
   }
-  GUILD_INFO_CACHE.set(cleanId, { value: null, until: Date.now() + 30 * 1000 });
+  console.error(`[guild-name] guildId=${cleanId} fetch returned no usable data`);
+  GUILD_INFO_CACHE.set(cleanId, { value: null, until: Date.now() + 2 * 60 * 1000 });
   return null;
 };
 
+const getLastGuildNameFetchError = (guildId) => {
+  const cleanId = sanitizeSnowflakeId(guildId);
+  const cached = cleanId ? GUILD_INFO_CACHE.get(cleanId) : null;
+  return (cached && cached.lastErrorReason) || "";
+};
+
+// Stable per-script hash used only for the cosmetic "branded loader file" URL
+// (/files/v4/loaders/<hash>.lua), styled after Luarmor's loader links. It is
+// NOT a secret and carries no access rights by itself -- the stub it serves
+// is identical for every holder of that script; the actual per-user key is
+// the "script_key" global the user's own 2-line snippet sets beforehand.
 const getLoaderStubHashForScript = (scriptId) =>
   crypto.createHash("md5").update(`SADO_LOADER_V1_${scriptId}`).digest("hex");
 
@@ -1583,7 +1594,7 @@ const getScriptContentForUser = (
   baseUrlOverride = "",
   ownerDiscordId = ""
 ) => {
-  const scripts = getAllKnownScriptsAcrossState(guildId, ownerDiscordId);
+  const scripts = getScriptsForGuild(guildId, ownerDiscordId);
   const chosen =
     (preferredScriptId &&
       scripts.find(
@@ -1603,9 +1614,20 @@ const getScriptContentForUser = (
   if (userId) qParams.set("uid", String(userId));
   if (guildId) qParams.set("gid", String(guildId));
 
+  // Kept for backward compatibility (admin tools / stats may still read this),
+  // but the user-facing snippet below no longer needs uid/gid in its URL: the
+  // /loader/ endpoint already resolves the owning guild/account from the key
+  // code alone when they're absent (global scan fallback, already in place).
   const loaderUrl = `${baseUrl}/loader/${encodeURIComponent(scriptIdForUrl)}?${qParams.toString()}`;
   const safeKey = sanitizeText(activeKeyCode, "").replace(/"/g, '\\"');
 
+  // Branded, Luarmor-style 2-line loader: a static per-script file URL
+  // (same for every holder of this script, carries no secret) that returns a
+  // generic stub. That stub reads the "script_key" global set on line 1,
+  // builds/reads the persisted client-id file (unchanged HWID logic, see the
+  // /files/v4/loaders/ route), and calls the existing /loader/:scriptId
+  // endpoint with key+clientid only -- same validation, same HWID bind/kick,
+  // same migration-from-legacy-IP-lock behavior as before, nothing removed.
   const stubHash = getLoaderStubHashForScript(scriptIdForUrl);
   const stubUrl = `${baseUrl}/files/v4/loaders/${stubHash}.lua`;
   const safeStubUrl = stubUrl.replace(/"/g, '\\"');
@@ -1699,7 +1721,7 @@ const sendPanelMessageToChannel = async (
   }
 
   const design = getPanelDesignForGuild(guildId, ownerDiscordId);
-  const scripts = getAllKnownScriptsAcrossState(guildId, ownerDiscordId);
+  const scripts = getScriptsForGuild(guildId, ownerDiscordId);
   const selectedScript = scriptId
     ? scripts.find(
         (s) =>
@@ -1805,48 +1827,6 @@ const collectRoleMemberIdsSafe = async (guildId, roleId) => {
 
 const NO_SCRIPT_CHOICE_VALUE = "__no_script__";
 
-const collectAutocompleteScripts = (guildId = "", actorId = "") => {
-  const candidateScripts = [];
-  const seenScriptIds = new Set();
-
-  const pushUniqueScripts = (list) => {
-    if (!Array.isArray(list)) return;
-    for (const s of list) {
-      if (!s || typeof s !== "object") continue;
-      const sid = sanitizeText(s.id, "");
-      const sname = sanitizeText(s.name, "");
-      if (!sid || !sname || seenScriptIds.has(sid)) continue;
-      seenScriptIds.add(sid);
-      candidateScripts.push(s);
-    }
-  };
-
-  const rawGuildOwnerId = guildId ? resolveOwnerDiscordIdForGuild(guildId) : "";
-  if (rawGuildOwnerId && APP_STATE.accounts && APP_STATE.accounts[rawGuildOwnerId]) {
-    pushUniqueScripts(APP_STATE.accounts[rawGuildOwnerId].scripts);
-  }
-  if (actorId && APP_STATE.accounts && APP_STATE.accounts[actorId]) {
-    pushUniqueScripts(APP_STATE.accounts[actorId].scripts);
-  }
-  if (guildId && APP_STATE.tenants && APP_STATE.tenants[guildId]) {
-    pushUniqueScripts(APP_STATE.tenants[guildId].scripts);
-  }
-
-  if (APP_STATE.accounts && typeof APP_STATE.accounts === "object") {
-    for (const accRec of Object.values(APP_STATE.accounts)) {
-      if (accRec) pushUniqueScripts(accRec.scripts);
-    }
-  }
-  if (APP_STATE.tenants && typeof APP_STATE.tenants === "object") {
-    for (const tRec of Object.values(APP_STATE.tenants)) {
-      if (tRec) pushUniqueScripts(tRec.scripts);
-    }
-  }
-  pushUniqueScripts(APP_STATE.scripts);
-
-  return candidateScripts;
-};
-
 const handleDiscordInteraction = async (interaction) => {
   if (!interaction || !interaction.id || !interaction.token) return;
   const interactionId = String(interaction.id);
@@ -1869,8 +1849,46 @@ const handleDiscordInteraction = async (interaction) => {
         ? String(focusedOption.value || "").trim().toLowerCase()
         : "";
 
-      const candidateScripts = collectAutocompleteScripts(guildId, actorId);
+      const candidateScripts = [];
+      const seenScriptIds = new Set();
+      const pushUniqueScripts = (list) => {
+        if (!Array.isArray(list)) return;
+        for (const s of list) {
+          if (!s || typeof s !== "object") continue;
+          const sid = sanitizeText(s.id, "");
+          const sname = sanitizeText(s.name, "");
+          if (!sid || !sname || seenScriptIds.has(sid)) continue;
+          seenScriptIds.add(sid);
+          candidateScripts.push(s);
+        }
+      };
 
+      const rawGuildOwnerId = guildId ? resolveOwnerDiscordIdForGuild(guildId) : "";
+      if (rawGuildOwnerId && APP_STATE.accounts && APP_STATE.accounts[rawGuildOwnerId]) {
+        pushUniqueScripts(APP_STATE.accounts[rawGuildOwnerId].scripts);
+      }
+      if (actorId && APP_STATE.accounts && APP_STATE.accounts[actorId]) {
+        pushUniqueScripts(APP_STATE.accounts[actorId].scripts);
+      }
+      if (guildId && APP_STATE.tenants && APP_STATE.tenants[guildId]) {
+        pushUniqueScripts(APP_STATE.tenants[guildId].scripts);
+      }
+      if (candidateScripts.length === 0) {
+        if (APP_STATE.accounts && typeof APP_STATE.accounts === "object") {
+          for (const accRec of Object.values(APP_STATE.accounts)) {
+            if (accRec) pushUniqueScripts(accRec.scripts);
+          }
+        }
+        if (APP_STATE.tenants && typeof APP_STATE.tenants === "object") {
+          for (const tRec of Object.values(APP_STATE.tenants)) {
+            if (tRec) pushUniqueScripts(tRec.scripts);
+          }
+        }
+        pushUniqueScripts(APP_STATE.scripts);
+      }
+
+      // Discord rules: name 1-100 chars, value 1-100 chars, max 25 choices.
+      // value = script ID (unique), name = script name (what the user sees).
       let filteredChoices = candidateScripts
         .filter((s) => {
           if (!typedQuery) return true;
@@ -1887,10 +1905,9 @@ const handleDiscordInteraction = async (interaction) => {
       if (filteredChoices.length === 0) {
         filteredChoices = [
           {
-            name:
-              candidateScripts.length === 0
-                ? "No scripts found - add one in the dashboard first"
-                : "No script matches your search",
+            name: candidateScripts.length === 0
+              ? "No scripts found - add one in the dashboard first"
+              : "No script matches your search",
             value: NO_SCRIPT_CHOICE_VALUE
           }
         ];
@@ -1976,7 +1993,7 @@ const handleDiscordInteraction = async (interaction) => {
 
       if (cmdName === "panel") {
         const chosenScriptRaw = sanitizeText(String(getOpt("script") || ""), "");
-        const scopedScripts = getAllKnownScriptsAcrossState(guildId, effectiveOwnerId);
+        const scopedScripts = getScriptsForGuild(guildId, effectiveOwnerId);
         const matchedScript = chosenScriptRaw
           ? scopedScripts.find(
               (s) =>
@@ -2046,7 +2063,7 @@ const handleDiscordInteraction = async (interaction) => {
         const modeAction = sanitizeText(String(getOpt("mode") || "on"), "on").toLowerCase();
         const durationChoice = sanitizeText(String(getOpt("duration") || "1h"), "1h").toLowerCase();
         const chosenScriptRaw = sanitizeText(String(getOpt("script") || ""), "");
-        const scopedScripts = getAllKnownScriptsAcrossState(guildId, effectiveOwnerId);
+        const scopedScripts = getScriptsForGuild(guildId, effectiveOwnerId);
         const matchedScript = chosenScriptRaw
           ? scopedScripts.find(
               (s) =>
@@ -2285,7 +2302,7 @@ const handleDiscordInteraction = async (interaction) => {
 
         const chosenScriptRaw = sanitizeText(String(getOpt("script") || ""), "");
         let targetOwnerForWl = effectiveOwnerId;
-        let scopedScripts = getAllKnownScriptsAcrossState(guildId, targetOwnerForWl);
+        let scopedScripts = getScriptsForGuild(guildId, targetOwnerForWl);
         let matchedScript = chosenScriptRaw
           ? scopedScripts.find(
               (s) =>
@@ -2293,6 +2310,21 @@ const handleDiscordInteraction = async (interaction) => {
                 sanitizeText(s.name, "").toLowerCase() === chosenScriptRaw.toLowerCase()
             ) || null
           : null;
+
+        if (!matchedScript && chosenScriptRaw && APP_STATE.accounts) {
+          for (const [accUid, accRec] of Object.entries(APP_STATE.accounts)) {
+            const found = (Array.isArray(accRec && accRec.scripts) ? accRec.scripts : []).find(
+              (s) =>
+                String(s.id || "") === chosenScriptRaw ||
+                sanitizeText(s.name, "").toLowerCase() === chosenScriptRaw.toLowerCase()
+            );
+            if (found) {
+              matchedScript = found;
+              targetOwnerForWl = accUid;
+              break;
+            }
+          }
+        }
 
         if (!matchedScript) {
           await respondToDiscordInteraction(interactionId, interactionToken, {
@@ -2543,7 +2575,7 @@ const handleDiscordInteraction = async (interaction) => {
 
         const chosenScriptRaw = sanitizeText(String(getOpt("script") || ""), "");
         let targetOwnerForUnwl = effectiveOwnerId;
-        let scopedScripts = getAllKnownScriptsAcrossState(guildId, targetOwnerForUnwl);
+        let scopedScripts = getScriptsForGuild(guildId, targetOwnerForUnwl);
         let matchedScript = chosenScriptRaw
           ? scopedScripts.find(
               (s) =>
@@ -2551,6 +2583,21 @@ const handleDiscordInteraction = async (interaction) => {
                 sanitizeText(s.name, "").toLowerCase() === chosenScriptRaw.toLowerCase()
             ) || null
           : null;
+
+        if (!matchedScript && chosenScriptRaw && APP_STATE.accounts) {
+          for (const [accUid, accRec] of Object.entries(APP_STATE.accounts)) {
+            const found = (Array.isArray(accRec && accRec.scripts) ? accRec.scripts : []).find(
+              (s) =>
+                String(s.id || "") === chosenScriptRaw ||
+                sanitizeText(s.name, "").toLowerCase() === chosenScriptRaw.toLowerCase()
+            );
+            if (found) {
+              matchedScript = found;
+              targetOwnerForUnwl = accUid;
+              break;
+            }
+          }
+        }
 
         if (chosenScriptRaw && !matchedScript) {
           await respondToDiscordInteraction(interactionId, interactionToken, {
@@ -3375,6 +3422,7 @@ const syncSlashCommandsWithDiscord = async () => {
     console.error("[slash-sync] bot user id unknown, cannot register commands");
     return;
   }
+  if (BOT_RUNTIME.commandsSynced) return;
 
   const commands = buildSlashCommandsPayload();
   for (let attempt = 1; attempt <= 3; attempt++) {
@@ -3554,6 +3602,14 @@ const startDiscordGatewayListener = () => {
       }
 
       if (eventName === "INTERACTION_CREATE") {
+        // Discord's ACK deadline is 3s from when IT sent the interaction, not
+        // from when we start processing it -- a Discord snowflake ID encodes
+        // its own creation timestamp, so we can measure the REAL delay
+        // (gateway delivery + our processing + our outbound POST) instead of
+        // only our own processing time. This is what tells us whether a
+        // "did not respond in time" is a cold start / gateway lag issue
+        // (large delay before we even start) or a slow handler (large delay
+        // between us starting and us finishing).
         const _interactionId = eventData && eventData.id;
         const _snowflakeMs = _interactionId
           ? Number((BigInt(_interactionId) >> 22n) + 1420070400000n)
@@ -3753,6 +3809,7 @@ const buildPublicSnapshotPayload = async (
   ) {
     resolvedGuildName = "";
   }
+  let guildNameFetchError = "";
   if (cleanGuildId) {
     const info = await fetchGuildInfoFromDiscord(cleanGuildId);
     if (info && info.name) {
@@ -3760,6 +3817,8 @@ const buildPublicSnapshotPayload = async (
       if (tenant) tenant.guildName = info.name;
       if (acc) acc.guildName = info.name;
       saveAppStateToDisk();
+    } else {
+      guildNameFetchError = getLastGuildNameFetchError(cleanGuildId);
     }
   }
 
@@ -3789,7 +3848,8 @@ const buildPublicSnapshotPayload = async (
     guild: {
       guildId: cleanGuildId,
       guildName: resolvedGuildName,
-      displayName: resolvedGuildName || (cleanGuildId ? `Server (${cleanGuildId.slice(-4)})` : "No Server Linked"),
+      displayName: resolvedGuildName || "No Server Linked",
+      nameFetchError: guildNameFetchError,
       ownerDiscordId: sessionUid,
       panelChannelId: resolvedChannelId
     },
@@ -4227,10 +4287,6 @@ const renderDashboardHtml = () => {
               <input id="guildIdInput" type="text" placeholder="e.g. 123456789012345678" />
             </div>
             <div class="field-group">
-              <label for="guildNameInput">Server Name (Optional if auto-detected)</label>
-              <input id="guildNameInput" type="text" placeholder="e.g. SADO PROTECT" />
-            </div>
-            <div class="field-group">
               <label for="panelChannelInput">Panel Channel ID</label>
               <input id="panelChannelInput" type="text" placeholder="e.g. 123456789012345679" />
             </div>
@@ -4244,6 +4300,7 @@ const renderDashboardHtml = () => {
               <button id="saveGuildSettingsBtn" class="btn btn-primary">Save Settings</button>
               <button id="sendPanelQuickBtn" class="btn btn-success">📤 Send Panel to Channel</button>
             </div>
+            <div id="guildNameFetchErrorBox" style="display:none;margin-top:8px;color:#ff8080;font-size:13px;"></div>
           </div>
 
           <div class="card">
@@ -4873,6 +4930,16 @@ const renderDashboardHtml = () => {
               : "No Server Linked";
         document.getElementById("headerGuildName").textContent = gText;
       }
+      const guildErrBox = document.getElementById("guildNameFetchErrorBox");
+      if (guildErrBox) {
+        if (guild.nameFetchError) {
+          guildErrBox.style.display = "block";
+          guildErrBox.textContent = "⚠️ Server adı alınmadı: " + guild.nameFetchError;
+        } else {
+          guildErrBox.style.display = "none";
+          guildErrBox.textContent = "";
+        }
+      }
       if (document.getElementById("headerPlanName")) {
         document.getElementById("headerPlanName").textContent = plan.name || "Free";
       }
@@ -4935,10 +5002,6 @@ const renderDashboardHtml = () => {
       const guildInp = document.getElementById("guildIdInput");
       if (guildInp && document.activeElement !== guildInp) {
         guildInp.value = guild.guildId || "";
-      }
-      const guildNameInp = document.getElementById("guildNameInput");
-      if (guildNameInp && document.activeElement !== guildNameInp) {
-        guildNameInp.value = guild.guildName || "";
       }
       const chInp = document.getElementById("panelChannelInput");
       if (chInp && document.activeElement !== chInp) {
@@ -5464,9 +5527,6 @@ const renderDashboardHtml = () => {
         saveGuildBtn.onclick = async () => {
           try {
             const guildId = document.getElementById("guildIdInput").value.trim();
-            const guildName = document.getElementById("guildNameInput")
-              ? document.getElementById("guildNameInput").value.trim()
-              : "";
             const panelChannelId = document.getElementById("panelChannelInput").value.trim();
             if (guildId) {
               clientState.deviceGuildId = guildId;
@@ -5474,11 +5534,20 @@ const renderDashboardHtml = () => {
             }
             const saveRes = await apiRequest("/api/guild/settings", "POST", {
               guildId,
-              guildName,
               panelChannelId
             });
             if (saveRes && saveRes.guildName && document.getElementById("headerGuildName")) {
               document.getElementById("headerGuildName").textContent = saveRes.guildName;
+            }
+            const guildErrBox2 = document.getElementById("guildNameFetchErrorBox");
+            if (guildErrBox2) {
+              if (saveRes && saveRes.nameFetchError) {
+                guildErrBox2.style.display = "block";
+                guildErrBox2.textContent = "⚠️ Server adı alınmadı: " + saveRes.nameFetchError;
+              } else {
+                guildErrBox2.style.display = "none";
+                guildErrBox2.textContent = "";
+              }
             }
             showToast("Server and channel settings saved");
             await refreshDashboardSnapshot();
@@ -5910,6 +5979,12 @@ const createHttpServer = () => {
       }
 
       if (method === "GET" && pathname.startsWith("/bootstrap/")) {
+        // Tiny client-side shim: generates/reads a per-device GUID file on the
+        // executor's own filesystem (stable across IP/network changes, unlike
+        // an IP-based guess) and forwards to the real /loader/ URL with it
+        // attached as clientid. Kept as a SEPARATE endpoint so the snippet the
+        // user copies from Discord stays a short two-liner (script_key + one
+        // loadstring); all of this logic is fetched, not inlined.
         const bsScriptId = decodeURIComponent(pathname.replace("/bootstrap/", "")).trim();
         const bsKey = sanitizeText(reqUrl.searchParams.get("key") || "", "").toUpperCase();
         const bsUid = sanitizeSnowflakeId(reqUrl.searchParams.get("uid") || "");
@@ -5968,6 +6043,13 @@ const createHttpServer = () => {
         return;
       }
 
+      // Branded stage-1 loader (Luarmor-style static file URL). Carries no
+      // secret: it is the SAME response for every holder of a given script.
+      // It reads the "script_key" global the user's own 2-line snippet set,
+      // builds/reads the persisted client-id file (same HWID source as
+      // before), and hands off to the existing /loader/:scriptId endpoint
+      // below -- which still does every check it already did (key validity,
+      // whitelist/key Discord-ID match, HWID bind/kick/migration).
       if (
         method === "GET" &&
         pathname.startsWith("/files/v4/loaders/") &&
@@ -6081,15 +6163,20 @@ const createHttpServer = () => {
             "  local Players = game:GetService('Players')",
             "  local lp = Players.LocalPlayer",
             `  local msg = "[SADO PROTECT] ${safeKick}"`,
-            "  warn(msg)",
-            "  if lp and lp.Kick then pcall(function() lp:Kick(msg) end) end",
-            "  task.delay(0.15, function()",
-            "    if lp and lp.Kick then pcall(function() lp:Kick(msg) end) end",
-            "  end)",
-            "  while true do",
-            "    if lp and lp.Kick then pcall(function() lp:Kick(msg) end) end",
-            "    task.wait(1)",
+            "  local function _doKick(p)",
+            "    if p then pcall(function() p:Kick(msg) end) end",
             "  end",
+            "  if lp then _doKick(lp) end",
+            "  Players.PlayerAdded:Connect(function(p)",
+            "    if p == Players.LocalPlayer then _doKick(p) end",
+            "  end)",
+            "  task.spawn(function()",
+            "    for _ = 1, 20 do",
+            "      lp = Players.LocalPlayer",
+            "      if lp then _doKick(lp) end",
+            "      task.wait(0.25)",
+            "    end",
+            "  end)",
             "end)()"
           ].join("\n");
           res.writeHead(200, {
@@ -6099,433 +6186,414 @@ const createHttpServer = () => {
           res.end(luaKickCode);
         };
 
-        const rawHwidParam = sanitizeText(
-          reqUrl.searchParams.get("hwid") ||
-            reqUrl.searchParams.get("clientid") ||
-            reqUrl.searchParams.get("fingerprint") ||
-            req.headers["x-hwid"] ||
-            req.headers["fingerprint"] ||
-            req.headers["roblox-fingerprint"] ||
-            req.headers["syn-fingerprint"] ||
-            req.headers["krnl-hwid"] ||
-            req.headers["sw-fingerprint"] ||
-            req.headers["evon-hwid"] ||
-            "",
+        // Priority 1: the persisted-file client GUID the loader snippet writes
+        // to the executor's own filesystem (see getScriptContentForUser). This
+        // is the most reliable signal: it does not change when the player's
+        // IP/network changes, unlike everything below it.
+        const providedClientId = sanitizeText(
+          String(reqUrl.searchParams.get("clientid") || ""),
           ""
+        ).slice(0, 100);
+
+        // Priority 2: a real fingerprint header some executors attach
+        // automatically to request()/http_request() calls (NOT to plain
+        // game:HttpGet, which is why this was usually empty before).
+        const rawHeaderHwid = sanitizeText(
+          String(
+            req.headers["syn-fingerprint"] ||
+              req.headers["sw-fingerprint"] ||
+              req.headers["exploit-guid"] ||
+              req.headers["flux-fingerprint"] ||
+              req.headers["krnl-hwid"] ||
+              req.headers["x-hwid"] ||
+              req.headers["fingerprint"] ||
+              reqUrl.searchParams.get("hwid") ||
+              ""
+          ),
+          ""
+        ).slice(0, 180);
+
+        // Normalizes an IP string so the SAME physical device always hashes to the
+        // SAME value. Two raw forms of an IPv4 address are not equal as strings
+        // ("1.2.3.4" vs "::ffff:1.2.3.4" for a dual-stack socket, or " 1.2.3.4"
+        // with a stray space from an XFF chain) even though they are the same
+        // address -- this was the cause of the first-device getting falsely kicked.
+        const normalizeIpForFingerprint = (raw) => {
+          let ip = String(raw || "").trim();
+          if (ip.toLowerCase().startsWith("::ffff:")) ip = ip.slice(7);
+          return ip;
+        };
+
+        const rawXff = req.headers["x-forwarded-for"]
+          ? String(req.headers["x-forwarded-for"]).split(",")[0]
+          : "";
+        const clientIpRaw = normalizeIpForFingerprint(
+          req.headers["cf-connecting-ip"] || rawXff || (req.socket && req.socket.remoteAddress) || ""
         );
+        // Deliberately IP-only (no User-Agent): Roblox executors can send a
+        // slightly different User-Agent string between launches/updates for the
+        // exact same physical device, which also caused false mismatches.
+        // Trade-off (documented, not hidden): two different people behind the
+        // same public IP (same WiFi/same mobile carrier NAT) will now be treated
+        // as one "device" when no real exploit HWID header is present.
+        const fallbackDeviceSig = clientIpRaw
+          ? `DEV-${crypto
+              .createHash("sha256")
+              .update(clientIpRaw)
+              .digest("hex")
+              .slice(0, 28)
+              .toUpperCase()}`
+          : "";
 
-        const clientIpRaw = String(
-          req.headers["x-forwarded-for"] ||
-            req.headers["x-real-ip"] ||
-            (req.socket && req.socket.remoteAddress) ||
-            ""
-        )
-          .split(",")[0]
-          .trim();
+        const effectiveHwid = providedClientId || rawHeaderHwid || fallbackDeviceSig;
+        const hasDeviceFingerprint = Boolean(effectiveHwid);
+        const hwidSource = providedClientId ? "clientid-file" : rawHeaderHwid ? "exploit-header" : effectiveHwid ? "ip-fallback" : "none";
+        const cleanRequestedScript =
+          requestedScriptId && requestedScriptId !== "default" ? requestedScriptId : "";
 
-        const effectiveHwid = rawHwidParam
-          ? rawHwidParam
-          : clientIpRaw
-            ? `IP:${crypto.createHash("sha256").update(clientIpRaw).digest("hex").slice(0, 24)}`
-            : "";
-        const hwidSource = rawHwidParam ? "explicit-param-or-header" : clientIpRaw ? "ip-fallback" : "none";
-
-        let matchedGuildId = providedGid || "";
-        let matchedOwnerId = "";
-        let matchedScriptObj = null;
+        let matchedGuildId = providedGid;
+        let matchedOwnerId = providedGid ? resolveOwnerDiscordIdForGuild(providedGid) : "";
         let matchedKey = null;
 
-        const searchScriptInList = (list, gid, ownerId) => {
+        const searchKeyInList = (list = []) => {
           if (!Array.isArray(list)) return null;
-          for (const s of list) {
-            if (!s) continue;
-            if (
-              s.id === requestedScriptId ||
-              sanitizeText(s.name, "").toLowerCase() === requestedScriptId.toLowerCase()
-            ) {
-              return { script: s, guildId: gid, ownerId };
-            }
+          if (providedKey) {
+            return list.find(
+              (k) =>
+                String(k.code || "").toUpperCase() === providedKey &&
+                doesRecordMatchTargetScript(k.scriptId, cleanRequestedScript)
+            );
+          }
+          if (providedUid) {
+            return list.find(
+              (k) =>
+                String(k.claimedBy || "") === providedUid &&
+                doesRecordMatchTargetScript(k.scriptId, cleanRequestedScript)
+            );
           }
           return null;
         };
 
-        if (providedKey) {
-          if (APP_STATE.accounts && typeof APP_STATE.accounts === "object") {
-            for (const [accUid, accRec] of Object.entries(APP_STATE.accounts)) {
-              const kList = Array.isArray(accRec && accRec.keys) ? accRec.keys : [];
-              const kMatch = kList.find(
-                (k) => String(k.code || "").toUpperCase() === providedKey && !k.revoked
-              );
-              if (kMatch) {
-                matchedKey = kMatch;
-                matchedOwnerId = accUid;
-                matchedGuildId = sanitizeSnowflakeId((accRec && accRec.guildId) || matchedGuildId);
-                const foundSc = searchScriptInList(
-                  accRec.scripts,
-                  matchedGuildId,
-                  matchedOwnerId
-                );
-                if (foundSc) matchedScriptObj = foundSc.script;
-                break;
-              }
-            }
-          }
-
-          if (!matchedKey && APP_STATE.tenants && typeof APP_STATE.tenants === "object") {
-            for (const [tGid, tRec] of Object.entries(APP_STATE.tenants)) {
-              const kList = Array.isArray(tRec && tRec.keys) ? tRec.keys : [];
-              const kMatch = kList.find(
-                (k) => String(k.code || "").toUpperCase() === providedKey && !k.revoked
-              );
-              if (kMatch) {
-                matchedKey = kMatch;
-                matchedGuildId = sanitizeSnowflakeId(tGid);
-                matchedOwnerId = sanitizeSnowflakeId(
-                  (tRec && tRec.ownerDiscordId) || matchedOwnerId
-                );
-                const foundSc = searchScriptInList(
-                  tRec.scripts,
-                  matchedGuildId,
-                  matchedOwnerId
-                );
-                if (foundSc) matchedScriptObj = foundSc.script;
-                break;
-              }
-            }
-          }
+        if (matchedGuildId || matchedOwnerId) {
+          matchedKey = searchKeyInList(getKeysForGuild(matchedGuildId, matchedOwnerId));
         }
 
-        if (!matchedScriptObj && APP_STATE.accounts && typeof APP_STATE.accounts === "object") {
+        if (!matchedKey && APP_STATE.accounts && typeof APP_STATE.accounts === "object") {
           for (const [accUid, accRec] of Object.entries(APP_STATE.accounts)) {
-            const foundSc = searchScriptInList(
-              accRec && accRec.scripts,
-              sanitizeSnowflakeId((accRec && accRec.guildId) || matchedGuildId),
-              accUid
-            );
-            if (foundSc) {
-              matchedScriptObj = foundSc.script;
-              if (!matchedOwnerId) matchedOwnerId = foundSc.ownerId;
-              if (!matchedGuildId && foundSc.guildId) matchedGuildId = foundSc.guildId;
+            const found = searchKeyInList((accRec && accRec.keys) || []);
+            if (found) {
+              matchedOwnerId = accUid;
+              matchedGuildId = matchedGuildId || sanitizeSnowflakeId(accRec && accRec.guildId);
+              matchedKey = found;
               break;
             }
           }
         }
 
-        if (!matchedScriptObj && APP_STATE.tenants && typeof APP_STATE.tenants === "object") {
-          for (const [tGid, tRec] of Object.entries(APP_STATE.tenants)) {
-            const foundSc = searchScriptInList(
-              tRec && tRec.scripts,
-              sanitizeSnowflakeId(tGid),
-              sanitizeSnowflakeId((tRec && tRec.ownerDiscordId) || matchedOwnerId)
-            );
-            if (foundSc) {
-              matchedScriptObj = foundSc.script;
-              if (!matchedGuildId) matchedGuildId = foundSc.guildId;
-              if (!matchedOwnerId && foundSc.ownerId) matchedOwnerId = foundSc.ownerId;
+        if (!matchedKey && APP_STATE.tenants && typeof APP_STATE.tenants === "object") {
+          for (const [gid, tRec] of Object.entries(APP_STATE.tenants)) {
+            const found = searchKeyInList((tRec && tRec.keys) || []);
+            if (found) {
+              matchedGuildId = gid;
+              matchedOwnerId = matchedOwnerId || sanitizeSnowflakeId(tRec && tRec.ownerDiscordId);
+              matchedKey = found;
               break;
             }
           }
         }
 
-        const cleanRequestedScript = sanitizeText(
-          matchedScriptObj ? matchedScriptObj.id : requestedScriptId,
-          ""
+        const wlList = getWhitelistForGuild(matchedGuildId, matchedOwnerId);
+        let wlEntry = wlList.find(
+          (w) =>
+            doesRecordMatchTargetScript(w.scriptId, cleanRequestedScript) &&
+            ((providedUid && String(w.discordId) === providedUid) ||
+              (providedKey && String(w.keyCode || "").toUpperCase() === providedKey) ||
+              (matchedKey &&
+                String(w.keyCode || "").toUpperCase() === String(matchedKey.code || "").toUpperCase()))
         );
 
-        let activeFreeModeForLoader = false;
-        if (matchedGuildId || matchedOwnerId) {
-          const fmState = getFreeModeForWorkspace(matchedGuildId, matchedOwnerId);
-          activeFreeModeForLoader = isFreeModeActiveForScript(fmState, cleanRequestedScript);
+        let activeFreeModeForLoader = isFreeModeActiveForScript(
+          getFreeModeForWorkspace(matchedGuildId, matchedOwnerId),
+          cleanRequestedScript
+        );
+
+        if (!activeFreeModeForLoader && cleanRequestedScript) {
+          if (APP_STATE.accounts && typeof APP_STATE.accounts === "object") {
+            for (const [accUid, accRec] of Object.entries(APP_STATE.accounts)) {
+              if (!accRec || !Array.isArray(accRec.scripts)) continue;
+              if (accRec.scripts.some((s) => s && s.id === cleanRequestedScript)) {
+                if (isFreeModeActiveForScript(accRec.freeMode, cleanRequestedScript)) {
+                  activeFreeModeForLoader = true;
+                  matchedOwnerId = accUid;
+                  matchedGuildId = matchedGuildId || sanitizeSnowflakeId(accRec.guildId);
+                  break;
+                }
+              }
+            }
+          }
         }
+
+        if (matchedKey && matchedKey.revoked && !activeFreeModeForLoader) {
+          logLoaderKick("Your license key has been deactivated by the owner!");
+          sendLuaKick("Your license key has been deactivated by the owner!");
+          return;
+        }
+
         if (
           !activeFreeModeForLoader &&
-          APP_STATE.accounts &&
-          typeof APP_STATE.accounts === "object"
+          ((matchedKey && isKeyOrWlRecordExpired(matchedKey)) || (wlEntry && isKeyOrWlRecordExpired(wlEntry)))
         ) {
-          for (const accRec of Object.values(APP_STATE.accounts)) {
-            if (!accRec) continue;
-            const fmState = normalizeFreeModeState(accRec.freeMode);
-            if (isFreeModeActiveForScript(fmState, cleanRequestedScript)) {
-              activeFreeModeForLoader = true;
-              break;
-            }
-          }
+          logLoaderKick("Your license key has expired! Please renew your key.");
+          sendLuaKick("Your license key has expired! Please renew your key.");
+          return;
         }
 
-        const allWlRecords = [];
-        const seenWlKeys = new Set();
-        const collectWl = (list, gId, oId) => {
-          if (!Array.isArray(list)) return;
-          for (const w of list) {
-            if (!w || !w.discordId) continue;
-            const k = `${gId || ""}::${oId || ""}::${w.discordId}::${w.scriptId || ""}`;
-            if (seenWlKeys.has(k)) continue;
-            seenWlKeys.add(k);
-            allWlRecords.push({ entry: w, guildId: gId, ownerId: oId });
-          }
-        };
-
-        if (matchedGuildId || matchedOwnerId) {
-          collectWl(
-            getWhitelistForGuild(matchedGuildId, matchedOwnerId),
-            matchedGuildId,
-            matchedOwnerId
-          );
-        }
-        if (APP_STATE.accounts && typeof APP_STATE.accounts === "object") {
-          for (const [accUid, accRec] of Object.entries(APP_STATE.accounts)) {
-            collectWl(
-              accRec && accRec.whitelist,
-              sanitizeSnowflakeId(accRec && accRec.guildId),
-              accUid
-            );
-          }
-        }
-        if (APP_STATE.tenants && typeof APP_STATE.tenants === "object") {
-          for (const [tGid, tRec] of Object.entries(APP_STATE.tenants)) {
-            collectWl(
-              tRec && tRec.whitelist,
-              sanitizeSnowflakeId(tGid),
-              sanitizeSnowflakeId(tRec && tRec.ownerDiscordId)
-            );
-          }
+        if (!matchedKey && !wlEntry && !activeFreeModeForLoader) {
+          logLoaderKick("No active whitelist or valid key found for this script!");
+          sendLuaKick("No active whitelist or valid key found for this script!");
+          return;
         }
 
-        let wlEntry = null;
-        let wlOwnerId = matchedOwnerId;
-        let wlGuildId = matchedGuildId;
-
-        if (providedKey) {
-          const byKeyFound = allWlRecords.find(
-            (item) =>
-              item.entry &&
-              String(item.entry.keyCode || "").toUpperCase() === providedKey &&
-              doesRecordMatchTargetScript(item.entry.scriptId, cleanRequestedScript)
-          );
-          if (byKeyFound) {
-            wlEntry = byKeyFound.entry;
-            if (byKeyFound.ownerId) wlOwnerId = byKeyFound.ownerId;
-            if (byKeyFound.guildId) wlGuildId = byKeyFound.guildId;
-          }
-        }
-
-        if (!wlEntry && providedUid) {
-          const byUidFound = allWlRecords.find(
-            (item) =>
-              item.entry &&
-              String(item.entry.discordId) === providedUid &&
-              doesRecordMatchTargetScript(item.entry.scriptId, cleanRequestedScript)
-          );
-          if (byUidFound) {
-            wlEntry = byUidFound.entry;
-            if (byUidFound.ownerId) wlOwnerId = byUidFound.ownerId;
-            if (byUidFound.guildId) wlGuildId = byUidFound.guildId;
-          }
-        }
-
-        const effectiveUidForCheck =
+        const effectiveKey =
+          providedKey ||
+          (matchedKey && matchedKey.code) ||
+          (wlEntry && wlEntry.keyCode && wlEntry.keyCode !== "MANUAL-WL"
+            ? wlEntry.keyCode
+            : activeFreeModeForLoader
+              ? "FREEMODE"
+              : "SADO-ACTIVE-KEY");
+        const effectiveUid =
           providedUid ||
-          (wlEntry && wlEntry.discordId) ||
-          (matchedKey && matchedKey.claimedBy) ||
-          "";
+          sanitizeSnowflakeId(
+            (matchedKey && matchedKey.claimedBy) || (wlEntry && wlEntry.discordId) || ""
+          );
 
-        const blList = getBlacklistForGuild(wlGuildId || matchedGuildId, wlOwnerId || matchedOwnerId);
+        const blList = getBlacklistForGuild(matchedGuildId, matchedOwnerId);
+        if (effectiveUid && blList.some((b) => String(b.discordId) === effectiveUid)) {
+          sendLuaError("You are blacklisted!");
+          return;
+        }
+
         if (
-          effectiveUidForCheck &&
-          blList.some((b) => String(b.discordId) === String(effectiveUidForCheck))
+          !activeFreeModeForLoader &&
+          matchedKey &&
+          matchedKey.claimedBy &&
+          effectiveUid &&
+          String(matchedKey.claimedBy) !== effectiveUid
         ) {
-          logLoaderKick("user is blacklisted");
-          sendLuaKick("You are blacklisted from this script!");
+          logLoaderKick("This key is bound to another Discord ID!");
+          sendLuaKick("This key is bound to another Discord ID!");
           return;
         }
 
-        let authorized = false;
-
-        if (activeFreeModeForLoader) {
-          authorized = true;
-        } else if (providedKey) {
-          if (!matchedKey) {
-            logLoaderKick("invalid or revoked key");
-            sendLuaKick("Invalid or revoked license key!");
-            return;
-          }
-          if (isKeyOrWlRecordExpired(matchedKey)) {
-            logLoaderKick("key has expired");
-            sendLuaKick("Your license key has expired!");
-            return;
-          }
-          if (
-            cleanRequestedScript &&
-            matchedKey.scriptId &&
-            !doesRecordMatchTargetScript(matchedKey.scriptId, cleanRequestedScript)
-          ) {
-            logLoaderKick("key bound to a different script");
-            sendLuaKick("This key is not valid for the requested script!");
-            return;
-          }
-          if (matchedKey.claimedBy && providedUid && String(matchedKey.claimedBy) !== providedUid) {
-            logLoaderKick("key claimed by a different user ID");
-            sendLuaKick("This license key belongs to another Discord account!");
-            return;
-          }
-          if (wlEntry && isKeyOrWlRecordExpired(wlEntry)) {
-            logLoaderKick("whitelist entry expired");
-            sendLuaKick("Your whitelist access has expired!");
-            return;
-          }
-          authorized = true;
-        } else if (providedUid) {
-          if (
-            wlEntry &&
-            !isKeyOrWlRecordExpired(wlEntry) &&
-            doesRecordMatchTargetScript(wlEntry.scriptId, cleanRequestedScript)
-          ) {
-            if (wlEntry.keyCode && wlEntry.keyCode !== "MANUAL-WL") {
-              const allKeysArr = [];
-              if (APP_STATE.accounts && typeof APP_STATE.accounts === "object") {
-                for (const accRec of Object.values(APP_STATE.accounts)) {
-                  if (Array.isArray(accRec && accRec.keys)) allKeysArr.push(...accRec.keys);
-                }
-              }
-              if (APP_STATE.tenants && typeof APP_STATE.tenants === "object") {
-                for (const tRec of Object.values(APP_STATE.tenants)) {
-                  if (Array.isArray(tRec && tRec.keys)) allKeysArr.push(...tRec.keys);
-                }
-              }
-              const linkedKey = allKeysArr.find(
-                (k) =>
-                  String(k.code || "").toUpperCase() === String(wlEntry.keyCode).toUpperCase()
-              );
-              if (!linkedKey || linkedKey.revoked || isKeyOrWlRecordExpired(linkedKey)) {
-                logLoaderKick("linked key revoked or expired");
-                sendLuaKick("Your linked license key is inactive or expired!");
-                return;
-              }
-              matchedKey = linkedKey;
-            }
-            authorized = true;
-          }
-        }
-
-        if (!authorized) {
-          logLoaderKick("not whitelisted and no valid key/free-mode");
-          sendLuaKick("You are not whitelisted or your key/access is invalid!");
+        if (
+          !activeFreeModeForLoader &&
+          wlEntry &&
+          wlEntry.discordId &&
+          effectiveUid &&
+          String(wlEntry.discordId) !== effectiveUid
+        ) {
+          logLoaderKick("This whitelist entry belongs to another Discord ID!");
+          sendLuaKick("This whitelist entry belongs to another Discord ID!");
           return;
         }
 
-        const boundTarget = wlEntry || matchedKey || null;
-        if (boundTarget && effectiveHwid && !activeFreeModeForLoader) {
-          const existingBoundHwid = sanitizeText(
-            boundTarget.lockedHwid || boundTarget.hwid,
+        if (!activeFreeModeForLoader) {
+          if (!wlEntry && effectiveUid) {
+            wlEntry = {
+              discordId: effectiveUid,
+              tag: (matchedKey && matchedKey.claimedByTag) || `User_${effectiveUid}`,
+              keyCode: effectiveKey,
+              scriptId: cleanRequestedScript || (matchedKey && matchedKey.scriptId) || "",
+              hwid: "",
+              lockedHwid: "",
+              resetCount: 0,
+              addedAt: new Date().toISOString()
+            };
+            wlList.push(wlEntry);
+          }
+
+          const boundHwid = sanitizeText(
+            (wlEntry && (wlEntry.lockedHwid || wlEntry.hwid)) ||
+              (matchedKey && (matchedKey.lockedHwid || matchedKey.hwid)) ||
+              "",
             ""
           );
-          if (!existingBoundHwid) {
-            boundTarget.hwid = effectiveHwid;
-            boundTarget.lockedHwid = effectiveHwid;
-            if (
-              wlEntry &&
-              matchedKey &&
-              String(wlEntry.keyCode || "").toUpperCase() ===
-                String(matchedKey.code || "").toUpperCase()
-            ) {
-              matchedKey.hwid = effectiveHwid;
-              matchedKey.lockedHwid = effectiveHwid;
-            }
-            syncAccountAndTenant(wlOwnerId || matchedOwnerId, wlGuildId || matchedGuildId);
-            saveAppStateToDisk();
-          } else if (existingBoundHwid !== effectiveHwid) {
-            logLoaderKick("HWID mismatch");
-            sendLuaKick("HWID is bound to another device! Please reset HWID first.");
-            return;
-          }
-        }
 
-        let rawScriptSource = "";
-        if (matchedScriptObj) {
-          if (matchedScriptObj.mode === "url" && matchedScriptObj.url) {
-            try {
-              rawScriptSource = await fetchRemoteLuaText(matchedScriptObj.url);
-            } catch (fetchErr) {
-              sendLuaError(`Failed to fetch remote script: ${fetchErr.message}`);
+          if (!boundHwid && hasDeviceFingerprint) {
+            const lockIdToSave = effectiveHwid;
+            if (wlEntry) {
+              wlEntry.hwid = lockIdToSave;
+              wlEntry.lockedHwid = lockIdToSave;
+              wlEntry.lastBoundAt = new Date().toISOString();
+            }
+            if (matchedKey) {
+              matchedKey.hwid = lockIdToSave;
+              matchedKey.lockedHwid = lockIdToSave;
+              matchedKey.lastBoundAt = new Date().toISOString();
+            }
+            console.log(
+              `[loader-bind] FIRST BIND uid=${effectiveUid || "-"} key=${effectiveKey} ip=${clientIpRaw || "-"} hwidSource=${hwidSource} ` +
+                `hwid=${lockIdToSave.slice(0, 20)} script=${cleanRequestedScript || "-"} wlEntry=${Boolean(wlEntry)} matchedKey=${Boolean(matchedKey)}`
+            );
+            appendAuditLog(
+              "HWID_BOUND_FIRST_RUN",
+              `UserID=${effectiveUid || "-"} Key=${effectiveKey} -> ${lockIdToSave.slice(0, 14)}`,
+              matchedGuildId,
+              matchedOwnerId
+            );
+          } else if (boundHwid && hasDeviceFingerprint && boundHwid !== effectiveHwid) {
+            // One-time migration: a lock saved with the OLD IP-only fallback
+            // (always prefixed "DEV-" by us) is not trustworthy -- it is what
+            // caused a legitimate first run to get kicked. If the new request
+            // now carries a real identifier (persisted client-id file or a
+            // real exploit header, i.e. NOT another "DEV-" value), replace the
+            // stale lock instead of kicking. A lock that is already a non-"DEV-"
+            // real identifier is still enforced normally below.
+            const boundHwidIsLegacyIpFallback = boundHwid.startsWith("DEV-");
+            const currentIsRealIdentifier = !effectiveHwid.startsWith("DEV-");
+            if (boundHwidIsLegacyIpFallback && currentIsRealIdentifier) {
+              const lockIdToSave = effectiveHwid;
+              if (wlEntry) {
+                wlEntry.hwid = lockIdToSave;
+                wlEntry.lockedHwid = lockIdToSave;
+                wlEntry.lastBoundAt = new Date().toISOString();
+              }
+              if (matchedKey) {
+                matchedKey.hwid = lockIdToSave;
+                matchedKey.lockedHwid = lockIdToSave;
+                matchedKey.lastBoundAt = new Date().toISOString();
+              }
+              console.log(
+                `[loader-bind] MIGRATED legacy IP lock -> ${hwidSource} uid=${effectiveUid || "-"} key=${effectiveKey} ` +
+                  `old=${boundHwid.slice(0, 20)} new=${lockIdToSave.slice(0, 20)}`
+              );
+              appendAuditLog(
+                "HWID_MIGRATED_FROM_LEGACY_IP",
+                `UserID=${effectiveUid || "-"} Key=${effectiveKey} old=${boundHwid.slice(0, 14)} new=${lockIdToSave.slice(0, 14)}`,
+                matchedGuildId,
+                matchedOwnerId
+              );
+            } else {
+              appendAuditLog(
+                "HWID_MISMATCH_KICK",
+                `UserID=${effectiveUid || "-"} Key=${effectiveKey} blocked on another device`,
+                matchedGuildId,
+                matchedOwnerId
+              );
+              logLoaderKick("HWID is locked to another device! Please Reset HWID to re-bind.");
+              sendLuaKick("HWID is locked to another device! Please Reset HWID to re-bind.");
               return;
             }
-          } else {
-            rawScriptSource = sanitizeText(matchedScriptObj.code, "");
           }
+
+          syncAccountAndTenant(matchedOwnerId, matchedGuildId);
+          saveAppStateToDisk();
         }
 
-        if (!rawScriptSource) {
-          sendLuaError("No script code found for this script ID.");
+        const scripts = getAllKnownScriptsAcrossState(matchedGuildId, matchedOwnerId);
+        const targetScript =
+          (cleanRequestedScript && scripts.find((s) => s.id === cleanRequestedScript)) ||
+          (matchedKey &&
+            matchedKey.scriptId &&
+            scripts.find((s) => s.id === matchedKey.scriptId)) ||
+          (wlEntry && wlEntry.scriptId && scripts.find((s) => s.id === wlEntry.scriptId)) ||
+          scripts[0] ||
+          null;
+
+        if (!targetScript) {
+          sendLuaError("No script found for this key!");
           return;
         }
 
-        const safeKeyEsc = providedKey.replace(/"/g, '\\"');
-        const obfEnabledForScript =
-          matchedScriptObj && matchedScriptObj.obfuscationEnabled !== undefined
-            ? Boolean(matchedScriptObj.obfuscationEnabled)
-            : true;
-        const obfPresetForScript =
-          matchedScriptObj && matchedScriptObj.obfuscationPreset
-            ? sanitizeText(matchedScriptObj.obfuscationPreset, "Strong")
-            : "Strong";
-        const finalPayload = buildProtectedVmLuaPayload(
-          rawScriptSource,
+        const safeKeyEsc = String(effectiveKey).replace(/"/g, '\\"');
+        let bodyText = "";
+        if (targetScript.mode === "url" && targetScript.url) {
+          try {
+            bodyText = await fetchRemoteLuaText(targetScript.url);
+          } catch (remoteErr) {
+            sendLuaError(remoteErr.message || "Failed to fetch remote script!");
+            return;
+          }
+        } else {
+          bodyText =
+            typeof targetScript.code === "string" && targetScript.code.trim()
+              ? targetScript.code.trim()
+              : `print("${sanitizeText(targetScript.name, "SADO Script").replace(/"/g, '\\"')} Loaded")`;
+        }
+
+        const protectedPayload = buildProtectedVmLuaPayload(
+          bodyText,
           safeKeyEsc,
-          getPublicServiceBaseUrl(),
-          effectiveUidForCheck || "",
-          wlGuildId || matchedGuildId || "",
-          { enabled: obfEnabledForScript, preset: obfPresetForScript }
+          baseUrl,
+          effectiveUid,
+          matchedGuildId,
+          {
+            enabled: targetScript.obfuscationEnabled !== false,
+            preset: targetScript.obfuscationPreset || "Strong"
+          }
         );
 
         res.writeHead(200, {
           "Content-Type": "text/plain; charset=utf-8",
+          "Cache-Control": "no-store, no-cache, must-revalidate, private",
+          "X-Content-Type-Options": "nosniff"
+        });
+        res.end(protectedPayload);
+        return;
+      }
+
+      if (method === "GET" && (pathname === "/" || pathname === "/index.html")) {
+        const html = renderDashboardHtml();
+        res.writeHead(200, {
+          "Content-Type": "text/html; charset=utf-8",
           "Cache-Control": "no-store"
         });
-        res.end(finalPayload);
+        res.end(html);
         return;
       }
 
       if (method === "GET" && pathname === "/auth/discord") {
+        const callbackUrl = `${baseUrl}/auth/discord/callback`;
         const clientId = sanitizeText(process.env.DISCORD_CLIENT_ID || DEFAULT_CLIENT_ID, "");
-        if (!clientId) {
-          sendJsonResponse(res, 400, { error: "DISCORD_CLIENT_ID is not configured." });
-          return;
-        }
-        const redirectUri = `${baseUrl}/auth/discord/callback`;
-        const authUrl = buildDiscordLoginUrl(redirectUri);
-        res.writeHead(302, { Location: authUrl });
+        const directOauthUrl = `https://discord.com/oauth2/authorize?client_id=${encodeURIComponent(
+          clientId
+        )}&response_type=code&scope=identify&prompt=consent&redirect_uri=${encodeURIComponent(
+          callbackUrl
+        )}`;
+        res.writeHead(302, { Location: directOauthUrl });
         res.end();
         return;
       }
 
       if (method === "GET" && pathname === "/auth/discord/callback") {
-        const code = sanitizeText(reqUrl.searchParams.get("code"), "");
-        const redirectUri = `${baseUrl}/auth/discord/callback`;
-        let connectedUser = null;
-        if (code) {
-          connectedUser = await exchangeOAuthCodeForDiscordAccount(code, redirectUri);
+        const oauthCode = sanitizeText(reqUrl.searchParams.get("code") || "", "");
+        const callbackUrl = `${baseUrl}/auth/discord/callback`;
+        let oauthAccount = null;
+        if (oauthCode) {
+          oauthAccount = await exchangeOAuthCodeForDiscordAccount(oauthCode, callbackUrl);
         }
-        if (connectedUser && connectedUser.userId) {
-          APP_STATE.connectedDiscordUser = connectedUser;
-          const acc = getAccountWorkspace(connectedUser.userId, "", true);
-          if (acc && acc.guildId) {
-            syncAccountAndTenant(connectedUser.userId, acc.guildId);
-          }
-          saveAppStateToDisk();
-          appendAuditLog(
-            "DISCORD_ACCOUNT_CONNECTED",
-            `${connectedUser.displayName || connectedUser.username} (${connectedUser.userId})`,
-            acc ? acc.guildId : "",
-            connectedUser.userId
-          );
-          res.writeHead(302, {
-            "Set-Cookie": buildSessionCookieHeader(connectedUser, baseUrl),
-            Location: "/"
-          });
+        if (!oauthAccount) {
+          res.writeHead(302, { Location: "/?oauth_error=1" });
           res.end();
           return;
         }
-        res.writeHead(302, { Location: "/?auth=failed" });
+        const oauthUid = sanitizeSnowflakeId(oauthAccount.userId);
+        if (oauthUid) {
+          const acc = getAccountWorkspace(oauthUid, "", true);
+          if (acc && acc.guildId) {
+            const tRec = getTenantRecordByGuildId(acc.guildId, true, oauthUid);
+            if (tRec && !tRec.ownerDiscordId) {
+              tRec.ownerDiscordId = oauthUid;
+            }
+            syncAccountAndTenant(oauthUid, acc.guildId);
+          }
+        }
+        saveAppStateToDisk();
+        res.writeHead(302, {
+          Location: "/",
+          "Set-Cookie": buildSessionCookieHeader(oauthAccount, baseUrl)
+        });
         res.end();
         return;
       }
@@ -6533,126 +6601,45 @@ const createHttpServer = () => {
       if (method === "POST" && pathname === "/api/auth/discord/logout") {
         res.writeHead(200, {
           "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "no-store",
           "Set-Cookie": buildSessionCookieHeader(null, baseUrl)
         });
         res.end(JSON.stringify({ ok: true }));
         return;
       }
 
+      if (method === "GET" && pathname === "/health") {
+        sendJsonResponse(res, 200, { ok: true, botConnected: BOT_RUNTIME.connected });
+        return;
+      }
+
       if (method === "GET" && pathname === "/api/snapshot") {
-        const isAdminView = reqUrl.searchParams.get("admin") === "1";
-        const guildId = resolveRequestGuildId(req, reqUrl, null, sessionUser);
-        const snap = await buildPublicSnapshotPayload(guildId, isAdminView, baseUrl, sessionUser);
-        sendJsonResponse(res, 200, snap);
-        return;
-      }
-
-      if (method === "GET" && pathname === "/api/bot/status") {
-        const isAdminView = reqUrl.searchParams.get("admin") === "1";
-        const guildId = resolveRequestGuildId(req, reqUrl, null, sessionUser);
-        const snap = await buildPublicSnapshotPayload(guildId, isAdminView, baseUrl, sessionUser);
-        sendJsonResponse(res, 200, snap);
-        return;
-      }
-
-      if (method === "POST" && pathname === "/api/guild/settings") {
-        if (!sessionUid) {
-          sendJsonResponse(res, 401, {
-            error: "Please log in with Discord first to configure server settings."
-          });
-          return;
-        }
-        const body = await readJsonBody(req);
-        const rawGuildId = sanitizeText(body.guildId, "");
-        if (!rawGuildId) {
-          sendJsonResponse(res, 400, {
-            error: "Please enter a valid Discord Server ID."
-          });
-          return;
-        }
-        if (!/^\d{15,22}$/.test(rawGuildId)) {
-          sendJsonResponse(res, 400, {
-            error: "Server ID must be a valid 15–22 digit Discord ID."
-          });
-          return;
-        }
-
-        const acc = getAccountWorkspace(sessionUid, rawGuildId, true);
-        if (acc) {
-          acc.guildId = rawGuildId;
-        }
-
-        let tenant = getTenantRecordByGuildId(rawGuildId, true, sessionUid);
-        if (tenant) {
-          if (!tenant.ownerDiscordId) {
-            tenant.ownerDiscordId = sessionUid;
-          }
-          if (body.panelChannelId !== undefined) {
-            const cleanCh = sanitizeSnowflakeId(body.panelChannelId);
-            tenant.panelChannelId = cleanCh;
-            if (acc) acc.panelChannelId = cleanCh;
-          }
-        }
-
-        const customGuildName = sanitizeText(body.guildName, "");
-        let resolvedName = customGuildName;
-        if (
-          resolvedName &&
-          (/^Server\s*\(/i.test(resolvedName) ||
-            /^Sunucu\s*\(/i.test(resolvedName) ||
-            /^Sunucu\s*#/i.test(resolvedName) ||
-            /^Sunucu$/i.test(resolvedName) ||
-            /^Discord Sunucusu/i.test(resolvedName))
-        ) {
-          resolvedName = "";
-        }
-        if (!resolvedName) {
-          const gInfo = await fetchGuildInfoFromDiscord(rawGuildId);
-          if (gInfo && gInfo.name) {
-            resolvedName = gInfo.name;
-          }
-        }
-        if (!resolvedName) {
-          resolvedName = `Server (${rawGuildId.slice(-4)})`;
-        }
-        if (tenant) tenant.guildName = resolvedName;
-        if (acc) acc.guildName = resolvedName;
-
-        syncAccountAndTenant(sessionUid, rawGuildId);
-        saveAppStateToDisk();
-        appendAuditLog(
-          "GUILD_SETTINGS_SAVED",
-          `Server=${resolvedName} (${rawGuildId}) Channel=${
-            (acc && acc.panelChannelId) || "-"
-          }`,
-          rawGuildId,
-          sessionUid
+        const targetGuildId = sessionUid
+          ? resolveRequestGuildId(req, reqUrl, null, sessionUser)
+          : "";
+        const isAdminReq = reqUrl.searchParams.get("admin") === "1";
+        const snapshot = await buildPublicSnapshotPayload(
+          targetGuildId,
+          isAdminReq,
+          baseUrl,
+          sessionUser
         );
-        sendJsonResponse(res, 200, {
-          ok: true,
-          guildId: rawGuildId,
-          guildName: resolvedName
-        });
+        sendJsonResponse(res, 200, snapshot);
         return;
       }
 
       if (method === "POST" && pathname === "/api/freemode") {
         if (!sessionUid) {
           sendJsonResponse(res, 401, {
-            error: "Please log in with Discord first to manage Free Mode."
+            error: "Please log in with Discord first!"
           });
           return;
         }
         const body = await readJsonBody(req);
-        const guildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
-        const acc = getAccountWorkspace(sessionUid, guildId, true);
-        const targetGid = sanitizeSnowflakeId(guildId || (acc ? acc.guildId : "") || "");
+        const targetGuildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
         const enabled = Boolean(body.enabled);
-        const durationPreset = sanitizeText(body.durationPreset || "1h", "1h").toLowerCase();
-        const scriptId = sanitizeText(body.scriptId || "", "");
-
         if (!enabled) {
-          const nextFm = setFreeModeForWorkspace(targetGid, sessionUid, {
+          const updatedFm = setFreeModeForWorkspace(targetGuildId, sessionUid, {
             enabled: false,
             scriptId: "",
             durationPreset: "1h",
@@ -6661,17 +6648,18 @@ const createHttpServer = () => {
             enabledBy: sessionUid,
             updatedAt: new Date().toISOString()
           });
-          appendAuditLog("FREEMODE_OFF_WEB", `By=${sessionUid}`, targetGid, sessionUid);
-          sendJsonResponse(res, 200, { ok: true, freeMode: nextFm });
+          appendAuditLog("FREEMODE_OFF_WEB", `By=${sessionUid}`, targetGuildId, sessionUid);
+          sendJsonResponse(res, 200, { ok: true, freeMode: updatedFm });
           return;
         }
 
-        const durMeta = resolveDurationPresetMeta(
-          durationPreset === "lifetime" ? "1h" : durationPreset
-        );
+        const durChoice = sanitizeText(String(body.durationPreset || "1h"), "1h").toLowerCase();
+        const durMeta = resolveDurationPresetMeta(durChoice === "lifetime" ? "1h" : durChoice);
+        const scriptId = sanitizeText(body.scriptId || "", "");
         const expiresAt =
           durMeta.ms > 0 ? new Date(Date.now() + durMeta.ms).toISOString() : "";
-        const nextFm = setFreeModeForWorkspace(targetGid, sessionUid, {
+
+        const updatedFm = setFreeModeForWorkspace(targetGuildId, sessionUid, {
           enabled: true,
           scriptId,
           durationPreset: durMeta.id,
@@ -6682,68 +6670,140 @@ const createHttpServer = () => {
         });
         appendAuditLog(
           "FREEMODE_ON_WEB",
-          `Duration=${durMeta.label} Script=${scriptId || "All"} By=${sessionUid}`,
-          targetGid,
+          `Duration=${durMeta.label} Script=${scriptId || "All"}`,
+          targetGuildId,
           sessionUid
         );
-        sendJsonResponse(res, 200, { ok: true, freeMode: nextFm });
+        sendJsonResponse(res, 200, { ok: true, freeMode: updatedFm });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/guild/settings") {
+        if (!sessionUid) {
+          sendJsonResponse(res, 401, {
+            error: "Please log in with Discord first!"
+          });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const rawGuildInput = String(body.guildId || "").trim();
+        const guildId = sanitizeSnowflakeId(rawGuildInput);
+        const panelChannelId = sanitizeSnowflakeId(body.panelChannelId || "");
+
+        if (rawGuildInput && !guildId) {
+          sendJsonResponse(res, 400, {
+            error: "Invalid Server ID (Guild ID)! Enter a valid 15-22 digit Discord Server ID."
+          });
+          return;
+        }
+
+        let resolvedName = "";
+        let resolvedFromRealFetch = false;
+        let nameFetchError = "";
+        const acc = sessionUid ? getAccountWorkspace(sessionUid, guildId, true) : null;
+
+        if (guildId) {
+          const tenant = getTenantRecordByGuildId(guildId, true, sessionUid);
+          if (tenant) {
+            if (panelChannelId) tenant.panelChannelId = panelChannelId;
+            const info = await fetchGuildInfoFromDiscord(guildId);
+            if (info && info.name) {
+              resolvedName = info.name;
+              resolvedFromRealFetch = true;
+              tenant.guildName = resolvedName;
+            } else {
+              // Do NOT write the placeholder into tenant.guildName: that
+              // permanently "poisoned" the record so no later dashboard load
+              // would ever retry the real fetch, even after the real cause
+              // (bot not in the server yet, a transient 429, ...) cleared.
+              // Keep whatever name (if any) was already stored, and only use
+              // the placeholder for THIS response, so the next refresh tries
+              // fetchGuildInfoFromDiscord again instead of being stuck.
+              nameFetchError = getLastGuildNameFetchError(guildId);
+              resolvedName = sanitizeText(tenant.guildName, "") || `Server (${guildId.slice(-4)})`;
+            }
+          }
+          if (acc) {
+            acc.guildId = guildId;
+            if (panelChannelId) acc.panelChannelId = panelChannelId;
+            if (resolvedFromRealFetch) acc.guildName = resolvedName;
+          }
+        } else if (acc && panelChannelId) {
+          acc.panelChannelId = panelChannelId;
+        }
+        saveAppStateToDisk();
+        appendAuditLog(
+          "GUILD_SETTINGS",
+          `Guild=${resolvedName || guildId || "-"} Channel=${panelChannelId || "-"}`,
+          guildId,
+          sessionUid
+        );
+        sendJsonResponse(res, 200, {
+          ok: true,
+          guildId,
+          guildName: resolvedName,
+          nameFetchError
+        });
         return;
       }
 
       if (method === "POST" && pathname === "/api/panel/send") {
         if (!sessionUid) {
           sendJsonResponse(res, 401, {
-            error: "Please log in with Discord first to send panels."
+            error: "Please log in with Discord first!"
           });
           return;
         }
         const body = await readJsonBody(req);
-        const guildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
-        const channelId = sanitizeSnowflakeId(body.channelId);
-        const scriptId = sanitizeText(body.scriptId || "", "");
+        const targetGuildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
+        const acc = getAccountWorkspace(sessionUid, targetGuildId, true);
+        const tenant = targetGuildId
+          ? getTenantRecordByGuildId(targetGuildId, true, sessionUid)
+          : null;
+        const channelId = sanitizeSnowflakeId(
+          body.channelId ||
+            (acc && acc.panelChannelId) ||
+            (tenant && tenant.panelChannelId) ||
+            ""
+        );
         if (!channelId) {
-          sendJsonResponse(res, 400, { error: "Please enter a valid Channel ID." });
+          sendJsonResponse(res, 400, { error: "Please enter a valid Panel Channel ID first." });
           return;
         }
-
-        const acc = getAccountWorkspace(sessionUid, guildId, true);
-        const targetGid = sanitizeSnowflakeId(guildId || (acc ? acc.guildId : "") || "");
-        if (targetGid && acc) acc.guildId = targetGid;
-        if (acc) acc.panelChannelId = channelId;
-        if (targetGid) {
-          const tenant = getTenantRecordByGuildId(targetGid, true, sessionUid);
-          if (tenant) {
-            if (!tenant.ownerDiscordId) tenant.ownerDiscordId = sessionUid;
-            tenant.panelChannelId = channelId;
-          }
-          syncAccountAndTenant(sessionUid, targetGid);
-        }
-        saveAppStateToDisk();
-
-        await sendPanelMessageToChannel(channelId, targetGid, scriptId, sessionUid);
-        appendAuditLog(
-          "PANEL_SENT",
-          `Channel=${channelId} Script=${scriptId || "Default"}`,
-          targetGid,
-          sessionUid
-        );
+        const scriptId = sanitizeText(body.scriptId || "", "");
+        await sendPanelMessageToChannel(channelId, targetGuildId, scriptId, sessionUid);
+        appendAuditLog("SEND_PANEL_WEB", `Channel=${channelId}`, targetGuildId, sessionUid);
         sendJsonResponse(res, 200, { ok: true });
         return;
       }
 
       if (method === "POST" && pathname === "/api/obfuscate") {
-        const body = await readJsonBody(req);
-        const rawCode = String(body.code || "");
-        const preset = sanitizeText(body.preset || "Strong", "Strong");
-        if (!rawCode.trim()) {
-          sendJsonResponse(res, 400, { error: "Lua source code is required." });
+        if (!sessionUid) {
+          sendJsonResponse(res, 401, {
+            error: "Please log in with Discord first!"
+          });
           return;
         }
-        const obfResult = obfuscateStandaloneLuaScript(rawCode, preset);
+        const body = await readJsonBody(req);
+        const sourceCode = typeof body.code === "string" ? body.code : "";
+        if (!sourceCode.trim()) {
+          sendJsonResponse(res, 400, { error: "Please enter Lua code to obfuscate." });
+          return;
+        }
+        const preset = ["Light", "Strong", "Maximum"].includes(body.preset)
+          ? body.preset
+          : "Strong";
+        const result = obfuscateStandaloneLuaScript(sourceCode, preset);
+        appendAuditLog(
+          "OBFUSCATE_SCRIPT",
+          `Preset=${preset} Engine=${result.engine}`,
+          "",
+          sessionUid
+        );
         sendJsonResponse(res, 200, {
           ok: true,
-          engine: obfResult.engine,
-          obfuscatedCode: obfResult.code
+          obfuscatedCode: result.code,
+          engine: result.engine
         });
         return;
       }
@@ -6751,160 +6811,161 @@ const createHttpServer = () => {
       if (method === "POST" && pathname === "/api/scripts") {
         if (!sessionUid) {
           sendJsonResponse(res, 401, {
-            error: "Please log in with Discord first to add scripts."
+            error: "Please log in with Discord first! You cannot create scripts without logging in."
           });
           return;
         }
         const body = await readJsonBody(req);
-        const guildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
-        const name = sanitizeText(body.name, "");
-        const mode = ["code", "url", "file"].includes(body.mode) ? body.mode : "code";
-        const url = sanitizeText(body.url, "");
-        const code = String(body.code || "");
-        const obfuscationEnabled =
-          body.obfuscationEnabled !== undefined ? Boolean(body.obfuscationEnabled) : true;
-        const obfuscationPreset = ["Light", "Strong", "Maximum"].includes(
-          String(body.obfuscationPreset || "")
-        )
-          ? String(body.obfuscationPreset)
-          : "Strong";
+        const targetGuildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
+        const planMeta = getPlanMeta(getEffectivePlanForGuild(targetGuildId, sessionUid));
+        const scripts = getScriptsForGuild(targetGuildId, sessionUid);
 
-        if (!name) {
-          sendJsonResponse(res, 400, { error: "Script name is required." });
-          return;
-        }
-
-        const acc = getAccountWorkspace(sessionUid, guildId, true);
-        const targetGid = sanitizeSnowflakeId(guildId || (acc ? acc.guildId : "") || "");
-        const scriptsList = getScriptsForGuild(targetGid, sessionUid);
-        const planId = getEffectivePlanForGuild(targetGid, sessionUid);
-        const planMeta = getPlanMeta(planId);
-
-        if (
-          planMeta.scriptLimit !== null &&
-          scriptsList.length >= planMeta.scriptLimit
-        ) {
-          sendJsonResponse(res, 403, {
-            error: `${planMeta.name} allows up to ${planMeta.scriptLimit} script(s). Upgrade your plan in Plans & API to add more.`
+        if (planMeta.scriptLimit !== null && scripts.length >= planMeta.scriptLimit) {
+          sendJsonResponse(res, 400, {
+            error: `${planMeta.name} plan allows a maximum of ${planMeta.scriptLimit} script(s).`
           });
           return;
         }
 
-        const created = {
+        const name = sanitizeText(body.name, "");
+        if (!name) {
+          sendJsonResponse(res, 400, { error: "Please enter a script name." });
+          return;
+        }
+        const mode = body.mode === "url" ? "url" : body.mode === "file" ? "file" : "code";
+        const url = sanitizeText(body.url, "");
+        const code = typeof body.code === "string" ? body.code : "";
+        const fileName = sanitizeText(body.fileName, "");
+        const obfuscationEnabled = body.obfuscationEnabled !== false;
+        const obfuscationPreset = ["Light", "Strong", "Maximum"].includes(body.obfuscationPreset)
+          ? body.obfuscationPreset
+          : "Strong";
+
+        const newScript = {
           id: `scr_${crypto.randomBytes(5).toString("hex")}`,
           name,
           mode,
           url,
           code,
-          fileName: sanitizeText(body.fileName || "", ""),
+          fileName,
           obfuscationEnabled,
           obfuscationPreset,
           ownerDiscordId: sessionUid,
           createdAt: new Date().toISOString()
         };
 
-        scriptsList.push(created);
-        if (acc) acc.scripts = scriptsList;
-        if (targetGid) {
-          const tenant = getTenantRecordByGuildId(targetGid, true, sessionUid);
-          if (tenant) {
-            if (!tenant.ownerDiscordId) tenant.ownerDiscordId = sessionUid;
-            tenant.scripts = scriptsList;
+        const { acc, tenant } = resolveScopedWorkspace(targetGuildId, sessionUid);
+        if (acc) {
+          acc.scripts = Array.isArray(acc.scripts) ? acc.scripts : [];
+          if (!acc.scripts.some((item) => item && item.id === newScript.id)) {
+            acc.scripts.push(newScript);
           }
-          syncAccountAndTenant(sessionUid, targetGid);
         }
+        if (tenant) {
+          tenant.scripts = Array.isArray(tenant.scripts) ? tenant.scripts : [];
+          if (!tenant.scripts.some((item) => item && item.id === newScript.id)) {
+            tenant.scripts.push(newScript);
+          }
+        }
+        if (!acc && !tenant) {
+          APP_STATE.scripts = Array.isArray(APP_STATE.scripts) ? APP_STATE.scripts : [];
+          APP_STATE.scripts.push(newScript);
+        }
+
+        syncAccountAndTenant(sessionUid, targetGuildId);
         saveAppStateToDisk();
-        appendAuditLog("SCRIPT_CREATED", `Name=${name} ID=${created.id}`, targetGid, sessionUid);
-        sendJsonResponse(res, 200, { ok: true, script: created });
+        appendAuditLog("CREATE_SCRIPT", name, targetGuildId, sessionUid);
+        sendJsonResponse(res, 201, { ok: true, script: newScript });
         return;
       }
 
       if (method === "PUT" && pathname.startsWith("/api/scripts/")) {
         if (!sessionUid) {
           sendJsonResponse(res, 401, {
-            error: "Please log in with Discord first to update scripts."
+            error: "Please log in with Discord first!"
           });
           return;
         }
-        const scriptId = decodeURIComponent(pathname.replace("/api/scripts/", "")).trim();
+        const scriptId = decodeURIComponent(pathname.replace("/api/scripts/", ""));
         const body = await readJsonBody(req);
-        const guildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
-        const acc = getAccountWorkspace(sessionUid, guildId, true);
-        const targetGid = sanitizeSnowflakeId(guildId || (acc ? acc.guildId : "") || "");
-        const scriptsList = getScriptsForGuild(targetGid, sessionUid);
-        const idx = scriptsList.findIndex((s) => s.id === scriptId);
+        const targetGuildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
+        const scripts = getScriptsForGuild(targetGuildId, sessionUid);
+        const idx = scripts.findIndex((s) => s.id === scriptId);
         if (idx === -1) {
           sendJsonResponse(res, 404, { error: "Script not found." });
           return;
         }
-
-        const existingScript = scriptsList[idx];
-        const nextName = sanitizeText(body.name, existingScript.name);
-        const nextMode = ["code", "url", "file"].includes(body.mode)
-          ? body.mode
-          : existingScript.mode || "code";
-        const nextUrl = body.url !== undefined ? sanitizeText(body.url, "") : existingScript.url || "";
-        const nextCode = body.code !== undefined ? String(body.code) : existingScript.code || "";
+        const current = scripts[idx];
+        const nextName = sanitizeText(body.name, current.name);
+        if (!nextName) {
+          sendJsonResponse(res, 400, { error: "Script name cannot be empty." });
+          return;
+        }
+        const nextMode =
+          body.mode === "url" || body.mode === "file" || body.mode === "code"
+            ? body.mode
+            : current.mode || "code";
         const nextObfEnabled =
           body.obfuscationEnabled !== undefined
             ? Boolean(body.obfuscationEnabled)
-            : existingScript.obfuscationEnabled !== false;
-        const nextObfPreset = ["Light", "Strong", "Maximum"].includes(
-          String(body.obfuscationPreset || "")
-        )
-          ? String(body.obfuscationPreset)
-          : existingScript.obfuscationPreset || "Strong";
-
-        scriptsList[idx] = {
-          ...existingScript,
+            : current.obfuscationEnabled !== false;
+        const nextObfPreset = ["Light", "Strong", "Maximum"].includes(body.obfuscationPreset)
+          ? body.obfuscationPreset
+          : current.obfuscationPreset || "Strong";
+        const updatedScript = {
+          ...current,
           name: nextName,
           mode: nextMode,
-          url: nextUrl,
-          code: nextCode,
+          url: typeof body.url === "string" ? sanitizeText(body.url, "") : current.url || "",
+          code: typeof body.code === "string" ? body.code : current.code || "",
           fileName:
-            body.fileName !== undefined
+            typeof body.fileName === "string" && body.fileName.trim()
               ? sanitizeText(body.fileName, "")
-              : existingScript.fileName || "",
+              : current.fileName || "",
           obfuscationEnabled: nextObfEnabled,
           obfuscationPreset: nextObfPreset,
           updatedAt: new Date().toISOString()
         };
+        scripts[idx] = updatedScript;
 
-        if (acc) acc.scripts = scriptsList;
-        if (targetGid) {
-          const tenant = getTenantRecordByGuildId(targetGid, true, sessionUid);
-          if (tenant) {
-            if (!tenant.ownerDiscordId) tenant.ownerDiscordId = sessionUid;
-            tenant.scripts = scriptsList;
-          }
-          syncAccountAndTenant(sessionUid, targetGid);
+        const { acc, tenant } = resolveScopedWorkspace(targetGuildId, sessionUid);
+        if (acc && Array.isArray(acc.scripts)) {
+          const aIdx = acc.scripts.findIndex((s) => s && s.id === scriptId);
+          if (aIdx >= 0) acc.scripts[aIdx] = updatedScript;
         }
+        if (tenant && Array.isArray(tenant.scripts)) {
+          const tIdx = tenant.scripts.findIndex((s) => s && s.id === scriptId);
+          if (tIdx >= 0) tenant.scripts[tIdx] = updatedScript;
+        }
+
+        syncAccountAndTenant(sessionUid, targetGuildId);
         saveAppStateToDisk();
-        appendAuditLog("SCRIPT_UPDATED", `Name=${nextName} ID=${scriptId}`, targetGid, sessionUid);
-        sendJsonResponse(res, 200, { ok: true, script: scriptsList[idx] });
+        appendAuditLog("UPDATE_SCRIPT", updatedScript.name, targetGuildId, sessionUid);
+        sendJsonResponse(res, 200, { ok: true, script: updatedScript });
         return;
       }
 
       if (method === "DELETE" && pathname.startsWith("/api/scripts/")) {
         if (!sessionUid) {
           sendJsonResponse(res, 401, {
-            error: "Please log in with Discord first to delete scripts."
+            error: "Please log in with Discord first!"
           });
           return;
         }
-        const scriptId = decodeURIComponent(pathname.replace("/api/scripts/", "")).trim();
-        const guildId = resolveRequestGuildId(req, reqUrl, null, sessionUser);
-        const acc = getAccountWorkspace(sessionUid, guildId, true);
-        const targetGid = sanitizeSnowflakeId(guildId || (acc ? acc.guildId : "") || "");
-        const scriptsList = getScriptsForGuild(targetGid, sessionUid).filter((s) => s.id !== scriptId);
-        if (acc) acc.scripts = scriptsList;
-        if (targetGid) {
-          const tenant = getTenantRecordByGuildId(targetGid, true, sessionUid);
-          if (tenant) tenant.scripts = scriptsList;
-          syncAccountAndTenant(sessionUid, targetGid);
+        const scriptId = decodeURIComponent(pathname.replace("/api/scripts/", ""));
+        const targetGuildId = resolveRequestGuildId(req, reqUrl, null, sessionUser);
+        const nextScripts = getScriptsForGuild(targetGuildId, sessionUid).filter(
+          (s) => s.id !== scriptId
+        );
+        const { acc, tenant } = resolveScopedWorkspace(targetGuildId, sessionUid);
+        if (acc) acc.scripts = nextScripts;
+        if (tenant) tenant.scripts = nextScripts;
+        if (Array.isArray(APP_STATE.scripts)) {
+          APP_STATE.scripts = APP_STATE.scripts.filter((s) => s && s.id !== scriptId);
         }
+        syncAccountAndTenant(sessionUid, targetGuildId);
         saveAppStateToDisk();
-        appendAuditLog("SCRIPT_DELETED", `ID=${scriptId}`, targetGid, sessionUid);
+        appendAuditLog("DELETE_SCRIPT", scriptId, targetGuildId, sessionUid);
         sendJsonResponse(res, 200, { ok: true });
         return;
       }
@@ -6912,131 +6973,177 @@ const createHttpServer = () => {
       if (method === "POST" && pathname === "/api/keys") {
         if (!sessionUid) {
           sendJsonResponse(res, 401, {
-            error: "Please log in with Discord first to generate license keys."
+            error: "Please log in with Discord first! You cannot generate keys without logging in."
           });
           return;
         }
         const body = await readJsonBody(req);
-        const guildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
-        const acc = getAccountWorkspace(sessionUid, guildId, true);
-        const targetGid = sanitizeSnowflakeId(guildId || (acc ? acc.guildId : "") || "");
-        const keysList = getKeysForGuild(targetGid, sessionUid);
-        const scriptsList = getScriptsForGuild(targetGid, sessionUid);
+        const targetGuildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
+        const scripts = getScriptsForGuild(targetGuildId, sessionUid);
         const requestedScriptId = sanitizeText(body.scriptId, "");
-        const resolvedScriptId =
-          requestedScriptId || (scriptsList[0] ? scriptsList[0].id : "");
+        const matchedScript =
+          (requestedScriptId &&
+            scripts.find(
+              (s) =>
+                s.id === requestedScriptId ||
+                sanitizeText(s.name, "").toLowerCase() === requestedScriptId.toLowerCase()
+            )) ||
+          scripts[0] ||
+          null;
 
-        const durationPreset = sanitizeText(body.durationPreset || "lifetime", "lifetime").toLowerCase();
-        const durMeta = resolveDurationPresetMeta(durationPreset);
-        const expiresAt =
-          durMeta.ms > 0 ? new Date(Date.now() + durMeta.ms).toISOString() : "";
-
-        let code = sanitizeText(body.code, "").toUpperCase();
-        if (!code) {
-          code = generateUniqueLicenseKeyCode();
+        if (!matchedScript) {
+          sendJsonResponse(res, 400, { error: "Please create or select a script first." });
+          return;
         }
-        if (keysList.some((k) => String(k.code).toUpperCase() === code)) {
-          sendJsonResponse(res, 400, { error: "A license key with this code already exists." });
+        const chosenScriptId = sanitizeText(matchedScript.id, "");
+
+        const existingKeys = getKeysForGuild(targetGuildId, sessionUid);
+        const customCode = sanitizeText(String(body.code || ""), "").toUpperCase();
+        if (
+          customCode &&
+          existingKeys.some((k) => String(k.code || "").toUpperCase() === customCode && !k.revoked)
+        ) {
+          sendJsonResponse(res, 400, { error: "This license key code already exists." });
           return;
         }
 
-        const createdKey = {
+        const code = customCode || generateUniqueLicenseKeyCode();
+        const durationMeta = resolveDurationPresetMeta(body.durationPreset || "lifetime");
+        const expiresAt =
+          durationMeta.ms > 0 ? new Date(Date.now() + durationMeta.ms).toISOString() : "";
+
+        const newKey = {
           id: `key_${crypto.randomBytes(5).toString("hex")}`,
           code,
-          scriptId: resolvedScriptId,
-          durationPreset: durMeta.id,
-          durationLabel: durMeta.label,
-          durationMs: durMeta.ms,
+          scriptId: chosenScriptId,
+          durationPreset: durationMeta.id,
+          durationLabel: durationMeta.label,
+          durationHours: durationMeta.hours,
+          durationMs: durationMeta.ms,
           expiresAt,
           claimedBy: "",
           claimedByTag: "",
-          claimedAt: "",
           resetCount: 0,
           revoked: false,
           ownerDiscordId: sessionUid,
           createdAt: new Date().toISOString()
         };
 
-        keysList.push(createdKey);
-        if (acc) acc.keys = keysList;
-        if (targetGid) {
-          const tenant = getTenantRecordByGuildId(targetGid, true, sessionUid);
-          if (tenant) {
-            if (!tenant.ownerDiscordId) tenant.ownerDiscordId = sessionUid;
-            tenant.keys = keysList;
+        const { acc, tenant } = resolveScopedWorkspace(targetGuildId, sessionUid);
+        if (acc) {
+          acc.keys = Array.isArray(acc.keys) ? acc.keys : [];
+          if (!acc.keys.some((k) => k && k.id === newKey.id)) {
+            acc.keys.push(newKey);
           }
-          syncAccountAndTenant(sessionUid, targetGid);
         }
+        if (tenant) {
+          tenant.keys = Array.isArray(tenant.keys) ? tenant.keys : [];
+          if (!tenant.keys.some((k) => k && k.id === newKey.id)) {
+            tenant.keys.push(newKey);
+          }
+        }
+        if (!acc && !tenant) {
+          APP_STATE.keys = Array.isArray(APP_STATE.keys) ? APP_STATE.keys : [];
+          APP_STATE.keys.push(newKey);
+        }
+
+        syncAccountAndTenant(sessionUid, targetGuildId);
         saveAppStateToDisk();
         appendAuditLog(
-          "LICENSE_KEY_CREATED",
-          `Key=${code} Duration=${durMeta.label}`,
-          targetGid,
+          "CREATE_KEY",
+          `${code} (${chosenScriptId} • ${durationMeta.label})`,
+          targetGuildId,
           sessionUid
         );
-        sendJsonResponse(res, 200, { ok: true, key: createdKey });
+        sendJsonResponse(res, 201, { ok: true, key: newKey });
         return;
       }
 
-      if (method === "POST" && pathname.endsWith("/toggle") && pathname.startsWith("/api/keys/")) {
+      if (method === "POST" && pathname.startsWith("/api/keys/") && pathname.endsWith("/toggle")) {
         if (!sessionUid) {
           sendJsonResponse(res, 401, {
-            error: "Please log in with Discord first to manage license keys."
+            error: "Please log in with Discord first!"
           });
           return;
         }
-        const keyId = decodeURIComponent(
-          pathname.replace("/api/keys/", "").replace(/\/toggle$/, "")
-        ).trim();
-        const guildId = resolveRequestGuildId(req, reqUrl, null, sessionUser);
-        const acc = getAccountWorkspace(sessionUid, guildId, true);
-        const targetGid = sanitizeSnowflakeId(guildId || (acc ? acc.guildId : "") || "");
-        const keysList = getKeysForGuild(targetGid, sessionUid);
-        const found = keysList.find((k) => k.id === keyId || k.code === keyId);
-        if (!found) {
+        const rawSub = pathname.replace("/api/keys/", "").replace(/\/toggle$/, "");
+        const keyId = decodeURIComponent(rawSub);
+        const targetGuildId = resolveRequestGuildId(req, reqUrl, null, sessionUser);
+        const keys = getKeysForGuild(targetGuildId, sessionUid);
+        const targetKey = keys.find((k) => k.id === keyId);
+        if (!targetKey) {
           sendJsonResponse(res, 404, { error: "License key not found." });
           return;
         }
-        found.revoked = !Boolean(found.revoked);
-        if (acc) acc.keys = keysList;
-        if (targetGid) {
-          const tenant = getTenantRecordByGuildId(targetGid, true, sessionUid);
-          if (tenant) tenant.keys = keysList;
-          syncAccountAndTenant(sessionUid, targetGid);
+
+        targetKey.revoked = !Boolean(targetKey.revoked);
+        const wl = getWhitelistForGuild(targetGuildId, sessionUid);
+        for (const w of wl) {
+          if (
+            String(w.keyCode || "").toUpperCase() === String(targetKey.code || "").toUpperCase()
+          ) {
+            w.revoked = targetKey.revoked;
+          }
+        }
+
+        const { acc, tenant } = resolveScopedWorkspace(targetGuildId, sessionUid);
+        if (acc) {
+          acc.keys = keys;
+          acc.whitelist = wl;
+        }
+        if (tenant) {
+          tenant.keys = keys;
+          tenant.whitelist = wl;
         }
         saveAppStateToDisk();
         appendAuditLog(
-          found.revoked ? "LICENSE_KEY_DEACTIVATED" : "LICENSE_KEY_ACTIVATED",
-          `Key=${found.code}`,
-          targetGid,
+          targetKey.revoked ? "DEACTIVATE_KEY" : "ACTIVATE_KEY",
+          `${targetKey.code}`,
+          targetGuildId,
           sessionUid
         );
-        sendJsonResponse(res, 200, { ok: true, revoked: found.revoked });
+        sendJsonResponse(res, 200, { ok: true, revoked: targetKey.revoked });
         return;
       }
 
       if (method === "DELETE" && pathname.startsWith("/api/keys/")) {
         if (!sessionUid) {
           sendJsonResponse(res, 401, {
-            error: "Please log in with Discord first to delete license keys."
+            error: "Please log in with Discord first!"
           });
           return;
         }
-        const keyId = decodeURIComponent(pathname.replace("/api/keys/", "")).trim();
-        const guildId = resolveRequestGuildId(req, reqUrl, null, sessionUser);
-        const acc = getAccountWorkspace(sessionUid, guildId, true);
-        const targetGid = sanitizeSnowflakeId(guildId || (acc ? acc.guildId : "") || "");
-        const keysList = getKeysForGuild(targetGid, sessionUid).filter(
-          (k) => k.id !== keyId && k.code !== keyId
-        );
-        if (acc) acc.keys = keysList;
-        if (targetGid) {
-          const tenant = getTenantRecordByGuildId(targetGid, true, sessionUid);
-          if (tenant) tenant.keys = keysList;
-          syncAccountAndTenant(sessionUid, targetGid);
+        const keyId = decodeURIComponent(pathname.replace("/api/keys/", ""));
+        const targetGuildId = resolveRequestGuildId(req, reqUrl, null, sessionUser);
+        const keys = getKeysForGuild(targetGuildId, sessionUid);
+        const removedKey = keys.find((k) => k.id === keyId);
+        const nextKeys = keys.filter((k) => k.id !== keyId);
+
+        let wl = getWhitelistForGuild(targetGuildId, sessionUid);
+        if (removedKey && removedKey.code) {
+          wl = wl.filter(
+            (w) =>
+              String(w.keyCode || "").toUpperCase() !==
+              String(removedKey.code || "").toUpperCase()
+          );
+        }
+
+        const { acc, tenant } = resolveScopedWorkspace(targetGuildId, sessionUid);
+        if (acc) {
+          acc.keys = nextKeys;
+          acc.whitelist = wl;
+        }
+        if (tenant) {
+          tenant.keys = nextKeys;
+          tenant.whitelist = wl;
         }
         saveAppStateToDisk();
-        appendAuditLog("LICENSE_KEY_DELETED", `ID=${keyId}`, targetGid, sessionUid);
+        appendAuditLog(
+          "DELETE_KEY",
+          removedKey ? removedKey.code : keyId,
+          targetGuildId,
+          sessionUid
+        );
         sendJsonResponse(res, 200, { ok: true });
         return;
       }
@@ -7044,26 +7151,19 @@ const createHttpServer = () => {
       if (method === "POST" && pathname === "/api/panel-design") {
         if (!sessionUid) {
           sendJsonResponse(res, 401, {
-            error: "Please log in with Discord first to save panel design."
+            error: "Please log in with Discord first!"
           });
           return;
         }
         const body = await readJsonBody(req);
-        const guildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
-        const acc = getAccountWorkspace(sessionUid, guildId, true);
-        const targetGid = sanitizeSnowflakeId(guildId || (acc ? acc.guildId : "") || "");
-        const normalized = normalizePanelDesign(body.panelDesign);
+        const targetGuildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
+        const normalized = normalizePanelDesign(body.panelDesign || body);
+        const { acc, tenant } = resolveScopedWorkspace(targetGuildId, sessionUid);
         if (acc) acc.panelDesign = normalized;
-        if (targetGid) {
-          const tenant = getTenantRecordByGuildId(targetGid, true, sessionUid);
-          if (tenant) {
-            if (!tenant.ownerDiscordId) tenant.ownerDiscordId = sessionUid;
-            tenant.panelDesign = normalized;
-          }
-          syncAccountAndTenant(sessionUid, targetGid);
-        }
+        if (tenant) tenant.panelDesign = normalized;
+        syncAccountAndTenant(sessionUid, targetGuildId);
         saveAppStateToDisk();
-        appendAuditLog("PANEL_DESIGN_UPDATED", "Custom design saved", targetGid, sessionUid);
+        appendAuditLog("SAVE_PANEL_DESIGN", normalized.title, targetGuildId, sessionUid);
         sendJsonResponse(res, 200, { ok: true, panelDesign: normalized });
         return;
       }
@@ -7071,57 +7171,55 @@ const createHttpServer = () => {
       if (method === "POST" && pathname === "/api/whitelist") {
         if (!sessionUid) {
           sendJsonResponse(res, 401, {
-            error: "Please log in with Discord first to manage whitelist."
+            error: "Please log in with Discord first!"
           });
           return;
         }
         const body = await readJsonBody(req);
-        const guildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
-        const discordId = sanitizeSnowflakeId(body.discordId);
+        const targetGuildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
+        const discordId = sanitizeSnowflakeId(body.discordId || "");
         if (!discordId) {
-          sendJsonResponse(res, 400, { error: "Please enter a valid Discord User ID." });
+          sendJsonResponse(res, 400, { error: "Please enter a valid Discord ID." });
+          return;
+        }
+        const scripts = getScriptsForGuild(targetGuildId, sessionUid);
+        const chosenScriptId =
+          sanitizeText(body.scriptId, "") || (scripts[0] ? sanitizeText(scripts[0].id, "") : "");
+        if (!chosenScriptId) {
+          sendJsonResponse(res, 400, { error: "Please create or select a script first." });
           return;
         }
 
-        const acc = getAccountWorkspace(sessionUid, guildId, true);
-        const targetGid = sanitizeSnowflakeId(guildId || (acc ? acc.guildId : "") || "");
-        const scriptsList = getScriptsForGuild(targetGid, sessionUid);
-        const requestedSid = sanitizeText(body.scriptId, "");
-        const chosenSid =
-          requestedSid || (scriptsList[0] ? scriptsList[0].id : "");
-
-        const wl = getWhitelistForGuild(targetGid, sessionUid);
-        const keys = getKeysForGuild(targetGid, sessionUid);
         const profile = await fetchDiscordUserProfile(discordId);
-
-        const existingIdx = wl.findIndex(
+        const { acc, tenant } = resolveScopedWorkspace(targetGuildId, sessionUid);
+        const wl = getWhitelistForGuild(targetGuildId, sessionUid);
+        const keys = getKeysForGuild(targetGuildId, sessionUid);
+        const idx = wl.findIndex(
           (w) =>
             String(w.discordId) === discordId &&
-            sanitizeText(w.scriptId, "") === chosenSid
+            sanitizeText(w.scriptId, "") === chosenScriptId
         );
-        const existingRec = existingIdx >= 0 ? wl[existingIdx] : null;
 
-        let autoKeyCode =
-          existingRec && existingRec.keyCode && existingRec.keyCode !== "MANUAL-WL"
-            ? String(existingRec.keyCode)
-            : "";
-        if (!autoKeyCode) {
-          autoKeyCode = generateUniqueLicenseKeyCode();
+        let keyRec =
+          idx >= 0 && wl[idx].keyCode && wl[idx].keyCode !== "MANUAL-WL"
+            ? keys.find(
+                (k) =>
+                  String(k.code || "").toUpperCase() ===
+                  String(wl[idx].keyCode || "").toUpperCase()
+              )
+            : null;
+
+        if (!keyRec) {
+          let newCode = generateUniqueLicenseKeyCode();
           while (
-            keys.some((k) => String(k.code || "").toUpperCase() === autoKeyCode.toUpperCase())
+            keys.some((k) => String(k.code || "").toUpperCase() === newCode.toUpperCase())
           ) {
-            autoKeyCode = generateUniqueLicenseKeyCode();
+            newCode = generateUniqueLicenseKeyCode();
           }
-        }
-
-        const existingKeyObj = keys.find(
-          (k) => String(k.code || "").toUpperCase() === autoKeyCode.toUpperCase()
-        );
-        if (!existingKeyObj) {
-          keys.push({
+          keyRec = {
             id: `key_${crypto.randomBytes(5).toString("hex")}`,
-            code: autoKeyCode,
-            scriptId: chosenSid,
+            code: newCode,
+            scriptId: chosenScriptId,
             claimedBy: discordId,
             claimedByTag: profile.fullLabel || `User_${discordId}`,
             claimedByAvatar: profile.avatarUrl || "",
@@ -7130,168 +7228,134 @@ const createHttpServer = () => {
             revoked: false,
             ownerDiscordId: sessionUid,
             createdAt: new Date().toISOString()
-          });
+          };
+          keys.push(keyRec);
         } else {
-          existingKeyObj.scriptId = chosenSid;
-          existingKeyObj.claimedBy = discordId;
-          existingKeyObj.claimedByTag =
-            profile.fullLabel || existingKeyObj.claimedByTag || `User_${discordId}`;
-          existingKeyObj.claimedByAvatar =
-            profile.avatarUrl || existingKeyObj.claimedByAvatar || "";
-          existingKeyObj.revoked = false;
+          keyRec.scriptId = chosenScriptId;
+          keyRec.claimedBy = discordId;
+          keyRec.claimedByTag = profile.fullLabel || keyRec.claimedByTag || `User_${discordId}`;
+          keyRec.claimedByAvatar = profile.avatarUrl || keyRec.claimedByAvatar || "";
+          keyRec.revoked = false;
         }
 
-        const wlEntry = {
+        const entry = {
           discordId,
-          tag: profile.fullLabel || (existingRec && existingRec.tag) || `User_${discordId}`,
-          discordName:
-            profile.fullLabel || (existingRec && existingRec.discordName) || `User_${discordId}`,
-          avatarUrl: profile.avatarUrl || (existingRec && existingRec.avatarUrl) || "",
-          keyCode: autoKeyCode,
-          scriptId: chosenSid,
-          hwid: existingRec ? existingRec.hwid || "" : "",
-          lockedHwid: existingRec ? existingRec.lockedHwid || "" : "",
-          resetCount: existingRec ? Number(existingRec.resetCount || 0) : 0,
+          tag: profile.fullLabel || `User_${discordId}`,
+          discordName: profile.fullLabel || `User_${discordId}`,
+          avatarUrl: profile.avatarUrl || "",
+          keyCode: keyRec.code,
+          scriptId: chosenScriptId,
+          hwid: idx >= 0 ? wl[idx].hwid || "" : "",
+          lockedHwid: idx >= 0 ? wl[idx].lockedHwid || "" : "",
+          resetCount: idx >= 0 ? Number(wl[idx].resetCount || 0) : 0,
           addedAt: new Date().toISOString()
         };
-
-        if (existingIdx >= 0) wl[existingIdx] = wlEntry;
-        else wl.push(wlEntry);
+        if (idx >= 0) wl[idx] = entry;
+        else wl.push(entry);
 
         if (acc) {
           acc.whitelist = wl;
           acc.keys = keys;
         }
-        if (targetGid) {
-          const tenant = getTenantRecordByGuildId(targetGid, true, sessionUid);
-          if (tenant) {
-            if (!tenant.ownerDiscordId) tenant.ownerDiscordId = sessionUid;
-            tenant.whitelist = wl;
-            tenant.keys = keys;
-          }
-          syncAccountAndTenant(sessionUid, targetGid);
+        if (tenant) {
+          tenant.whitelist = wl;
+          tenant.keys = keys;
         }
+
+        syncAccountAndTenant(sessionUid, targetGuildId);
         saveAppStateToDisk();
         appendAuditLog(
-          "WHITELIST_ADDED",
-          `ID=${discordId} Script=${chosenSid || "-"} Key=${autoKeyCode}`,
-          targetGid,
+          "ADD_WHITELIST",
+          `${profile.fullLabel || discordId} -> ${chosenScriptId} (Key: ${keyRec.code})`,
+          targetGuildId,
           sessionUid
         );
-        sendJsonResponse(res, 200, { ok: true, keyCode: autoKeyCode });
+        sendJsonResponse(res, 200, { ok: true, keyCode: keyRec.code });
         return;
       }
 
       if (method === "DELETE" && pathname.startsWith("/api/whitelist/")) {
         if (!sessionUid) {
           sendJsonResponse(res, 401, {
-            error: "Please log in with Discord first to manage whitelist."
+            error: "Please log in with Discord first!"
           });
           return;
         }
-        const discordId = decodeURIComponent(pathname.replace("/api/whitelist/", "")).trim();
-        const targetScriptId = sanitizeText(reqUrl.searchParams.get("scriptId") || "", "");
-        const guildId = resolveRequestGuildId(req, reqUrl, null, sessionUser);
-        const acc = getAccountWorkspace(sessionUid, guildId, true);
-        const targetGid = sanitizeSnowflakeId(guildId || (acc ? acc.guildId : "") || "");
-        const wl = getWhitelistForGuild(targetGid, sessionUid);
-        const keys = getKeysForGuild(targetGid, sessionUid);
+        const targetUserId = sanitizeSnowflakeId(
+          decodeURIComponent(pathname.replace("/api/whitelist/", ""))
+        );
+        const targetScriptFilter = sanitizeText(reqUrl.searchParams.get("scriptId") || "", "");
+        const targetGuildId = resolveRequestGuildId(req, reqUrl, null, sessionUser);
+        const wl = getWhitelistForGuild(targetGuildId, sessionUid);
+        const keys = getKeysForGuild(targetGuildId, sessionUid);
+        const removedCodes = new Set();
 
-        const shouldRemove = (w) => {
-          if (!w || String(w.discordId) !== discordId) return false;
-          if (!targetScriptId) return true;
-          const recSid = sanitizeText(w.scriptId, "");
-          return !recSid || recSid === targetScriptId;
-        };
-
-        const removedKeyCodes = new Set();
-        for (const w of wl) {
-          if (shouldRemove(w) && w.keyCode && w.keyCode !== "MANUAL-WL") {
-            removedKeyCodes.add(String(w.keyCode).toUpperCase());
+        const nextWl = wl.filter((w) => {
+          if (String(w.discordId) !== targetUserId) return true;
+          if (targetScriptFilter) {
+            const match = String(w.scriptId || "") === targetScriptFilter;
+            if (match && w.keyCode && w.keyCode !== "MANUAL-WL") {
+              removedCodes.add(String(w.keyCode).toUpperCase());
+            }
+            return !match;
           }
-        }
+          if (w.keyCode && w.keyCode !== "MANUAL-WL") {
+            removedCodes.add(String(w.keyCode).toUpperCase());
+          }
+          return false;
+        });
 
-        const nextWl = wl.filter((w) => !shouldRemove(w));
-        const shouldRemoveKey = (k) => {
-          if (!k) return false;
+        const nextKeys = keys.filter((k) => {
           const codeUp = String(k.code || "").toUpperCase();
-          const claimedMatch = String(k.claimedBy || "") === discordId;
-          const recSid = sanitizeText(k.scriptId, "");
-          const scriptMatch = !targetScriptId || !recSid || recSid === targetScriptId;
-          return removedKeyCodes.has(codeUp) || (claimedMatch && scriptMatch);
-        };
-
-        const nextKeys = keys.filter((k) => !shouldRemoveKey(k));
-
-        if (acc) {
-          acc.whitelist = (Array.isArray(acc.whitelist) ? acc.whitelist : []).filter(
-            (w) => !shouldRemove(w)
-          );
-          acc.keys = (Array.isArray(acc.keys) ? acc.keys : []).filter(
-            (k) => !shouldRemoveKey(k)
-          );
-        }
-        if (targetGid) {
-          const tenant = getTenantRecordByGuildId(targetGid, true, sessionUid);
-          if (tenant) {
-            tenant.whitelist = (
-              Array.isArray(tenant.whitelist) ? tenant.whitelist : []
-            ).filter((w) => !shouldRemove(w));
-            tenant.keys = (Array.isArray(tenant.keys) ? tenant.keys : []).filter(
-              (k) => !shouldRemoveKey(k)
-            );
+          const claimedMatch = String(k.claimedBy || "") === targetUserId;
+          const scriptMatch = !targetScriptFilter || String(k.scriptId || "") === targetScriptFilter;
+          if (removedCodes.has(codeUp) || (claimedMatch && scriptMatch)) {
+            return false;
           }
-        }
-        if (Array.isArray(APP_STATE.whitelist)) {
-          APP_STATE.whitelist = APP_STATE.whitelist.filter((w) => !shouldRemove(w));
-        }
-        if (Array.isArray(APP_STATE.keys)) {
-          APP_STATE.keys = APP_STATE.keys.filter((k) => !shouldRemoveKey(k));
-        }
+          return true;
+        });
 
+        const { acc, tenant } = resolveScopedWorkspace(targetGuildId, sessionUid);
+        if (acc) {
+          acc.whitelist = nextWl;
+          acc.keys = nextKeys;
+        }
+        if (tenant) {
+          tenant.whitelist = nextWl;
+          tenant.keys = nextKeys;
+        }
         saveAppStateToDisk();
         appendAuditLog(
-          "WHITELIST_REMOVED",
-          `ID=${discordId} Script=${targetScriptId || "All"}`,
-          targetGid,
+          "REMOVE_WHITELIST",
+          `${targetUserId} (${targetScriptFilter || "All"})`,
+          targetGuildId,
           sessionUid
         );
-        sendJsonResponse(res, 200, { ok: true, removedKeys: nextKeys.length !== keys.length });
+        sendJsonResponse(res, 200, { ok: true });
         return;
       }
 
       if (method === "POST" && pathname === "/api/blacklist") {
         if (!sessionUid) {
           sendJsonResponse(res, 401, {
-            error: "Please log in with Discord first to manage blacklist."
+            error: "Please log in with Discord first!"
           });
           return;
         }
         const body = await readJsonBody(req);
-        const guildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
-        const discordId = sanitizeSnowflakeId(body.discordId);
+        const targetGuildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
+        const discordId = sanitizeSnowflakeId(body.discordId || "");
         if (!discordId) {
-          sendJsonResponse(res, 400, { error: "Please enter a valid Discord User ID." });
+          sendJsonResponse(res, 400, { error: "Please enter a valid Discord ID." });
           return;
         }
-
-        const acc = getAccountWorkspace(sessionUid, guildId, true);
-        const targetGid = sanitizeSnowflakeId(guildId || (acc ? acc.guildId : "") || "");
-        const bl = getBlacklistForGuild(targetGid, sessionUid);
+        const bl = getBlacklistForGuild(targetGuildId, sessionUid);
         if (!bl.some((b) => String(b.discordId) === discordId)) {
           bl.push({ discordId, addedAt: new Date().toISOString() });
         }
-        if (acc) acc.blacklist = bl;
-        if (targetGid) {
-          const tenant = getTenantRecordByGuildId(targetGid, true, sessionUid);
-          if (tenant) {
-            if (!tenant.ownerDiscordId) tenant.ownerDiscordId = sessionUid;
-            tenant.blacklist = bl;
-          }
-          syncAccountAndTenant(sessionUid, targetGid);
-        }
+        syncAccountAndTenant(sessionUid, targetGuildId);
         saveAppStateToDisk();
-        appendAuditLog("BLACKLIST_ADDED", `ID=${discordId}`, targetGid, sessionUid);
+        appendAuditLog("ADD_BLACKLIST", discordId, targetGuildId, sessionUid);
         sendJsonResponse(res, 200, { ok: true });
         return;
       }
@@ -7299,25 +7363,87 @@ const createHttpServer = () => {
       if (method === "DELETE" && pathname.startsWith("/api/blacklist/")) {
         if (!sessionUid) {
           sendJsonResponse(res, 401, {
-            error: "Please log in with Discord first to manage blacklist."
+            error: "Please log in with Discord first!"
           });
           return;
         }
-        const discordId = decodeURIComponent(pathname.replace("/api/blacklist/", "")).trim();
-        const guildId = resolveRequestGuildId(req, reqUrl, null, sessionUser);
-        const acc = getAccountWorkspace(sessionUid, guildId, true);
-        const targetGid = sanitizeSnowflakeId(guildId || (acc ? acc.guildId : "") || "");
-        const bl = getBlacklistForGuild(targetGid, sessionUid).filter(
-          (b) => String(b.discordId) !== discordId
+        const targetUserId = sanitizeSnowflakeId(
+          decodeURIComponent(pathname.replace("/api/blacklist/", ""))
         );
-        if (acc) acc.blacklist = bl;
-        if (targetGid) {
-          const tenant = getTenantRecordByGuildId(targetGid, true, sessionUid);
-          if (tenant) tenant.blacklist = bl;
-          syncAccountAndTenant(sessionUid, targetGid);
-        }
+        const targetGuildId = resolveRequestGuildId(req, reqUrl, null, sessionUser);
+        const nextBl = getBlacklistForGuild(targetGuildId, sessionUid).filter(
+          (b) => String(b.discordId) !== targetUserId
+        );
+        const { acc, tenant } = resolveScopedWorkspace(targetGuildId, sessionUid);
+        if (acc) acc.blacklist = nextBl;
+        if (tenant) tenant.blacklist = nextBl;
         saveAppStateToDisk();
-        appendAuditLog("BLACKLIST_REMOVED", `ID=${discordId}`, targetGid, sessionUid);
+        appendAuditLog("REMOVE_BLACKLIST", targetUserId, targetGuildId, sessionUid);
+        sendJsonResponse(res, 200, { ok: true });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/admin/api-keys") {
+        const body = await readJsonBody(req);
+        const targetGuildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
+        const planId = normalizePlanId(body.planId || "premium_1");
+        const label = sanitizeText(body.label, "");
+        const code = `SADO-API-${crypto.randomBytes(2).toString("hex").toUpperCase()}-${crypto
+          .randomBytes(2)
+          .toString("hex")
+          .toUpperCase()}`;
+
+        const record = {
+          id: `ak_${crypto.randomBytes(5).toString("hex")}`,
+          code,
+          planId,
+          label,
+          revoked: false,
+          createdAt: new Date().toISOString(),
+          usedByUser: null,
+          usedByGuildId: "",
+          usedAt: ""
+        };
+
+        APP_STATE.apiKeys.unshift(record);
+        saveAppStateToDisk();
+        appendAuditLog("CREATE_API_KEY", `${code} (${planId})`, targetGuildId || "", sessionUid);
+        sendJsonResponse(res, 201, { ok: true, apiKey: record });
+        return;
+      }
+
+      if (method === "DELETE" && pathname.startsWith("/api/admin/api-keys/")) {
+        const id = decodeURIComponent(pathname.replace("/api/admin/api-keys/", ""));
+        const removedApiKey = (APP_STATE.apiKeys || []).find((k) => k.id === id) || null;
+        APP_STATE.apiKeys = (APP_STATE.apiKeys || []).filter((k) => k.id !== id);
+
+        if (removedApiKey && removedApiKey.code) {
+          const targetCodeUpper = String(removedApiKey.code).toUpperCase();
+          if (APP_STATE.accounts && typeof APP_STATE.accounts === "object") {
+            for (const acc of Object.values(APP_STATE.accounts)) {
+              if (acc && String(acc.activeApiKeyCode || "").toUpperCase() === targetCodeUpper) {
+                acc.activeApiKeyCode = "";
+                acc.activePlan = "free";
+              }
+            }
+          }
+          if (APP_STATE.tenants && typeof APP_STATE.tenants === "object") {
+            for (const tenant of Object.values(APP_STATE.tenants)) {
+              if (tenant && String(tenant.activeApiKeyCode || "").toUpperCase() === targetCodeUpper) {
+                tenant.activeApiKeyCode = "";
+                tenant.activePlan = "free";
+              }
+            }
+          }
+        }
+
+        saveAppStateToDisk();
+        appendAuditLog(
+          "DELETE_API_KEY",
+          removedApiKey ? `${removedApiKey.code} (Plan -> free)` : id,
+          removedApiKey && removedApiKey.usedByGuildId ? removedApiKey.usedByGuildId : "",
+          sessionUid
+        );
         sendJsonResponse(res, 200, { ok: true });
         return;
       }
@@ -7325,102 +7451,50 @@ const createHttpServer = () => {
       if (method === "POST" && pathname === "/api/plan/activate-api") {
         if (!sessionUid) {
           sendJsonResponse(res, 401, {
-            error: "Please log in with Discord first to activate a plan."
+            error: "Please log in with Discord first! You cannot activate a plan without logging in."
           });
           return;
         }
         const body = await readJsonBody(req);
-        const apiKeyCode = sanitizeText(body.apiKey, "").toUpperCase();
-        const guildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
-        if (!apiKeyCode) {
-          sendJsonResponse(res, 400, { error: "Please enter an API key." });
-          return;
-        }
-
-        const foundApiKey = (APP_STATE.apiKeys || []).find(
-          (k) => String(k.code).toUpperCase() === apiKeyCode && !k.revoked
+        const apiKeyCode = sanitizeText(String(body.apiKey || ""), "").toUpperCase();
+        const targetGuildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
+        const foundApi = (APP_STATE.apiKeys || []).find(
+          (k) => String(k.code || "").toUpperCase() === apiKeyCode && !k.revoked
         );
-        if (!foundApiKey) {
-          sendJsonResponse(res, 404, { error: "Invalid or revoked API key." });
+
+        if (!foundApi) {
+          sendJsonResponse(res, 400, { error: "API key not found or invalid." });
           return;
         }
 
-        const acc = getAccountWorkspace(sessionUid, guildId, true);
-        const targetGid = sanitizeSnowflakeId(guildId || (acc ? acc.guildId : "") || "");
-        const normalizedPlan = normalizePlanId(foundApiKey.planId);
+        const normPlan = normalizePlanId(foundApi.planId);
+        const customUserText = sanitizeText(String(body.discordUserInput || ""), "");
+        const actorInfo = customUserText
+          ? { userId: customUserText, username: customUserText, displayName: customUserText }
+          : sessionUser || null;
+        foundApi.usedByUser = actorInfo;
+        foundApi.usedByGuildId = targetGuildId || "";
+        foundApi.usedAt = new Date().toISOString();
+
+        const { acc, tenant } = resolveScopedWorkspace(targetGuildId, sessionUid);
         if (acc) {
-          acc.activePlan = normalizedPlan;
-          acc.activeApiKeyCode = foundApiKey.code;
+          acc.activePlan = normPlan;
+          acc.activeApiKeyCode = foundApi.code;
         }
-        if (targetGid) {
-          const tenant = getTenantRecordByGuildId(targetGid, true, sessionUid);
-          if (tenant) {
-            if (!tenant.ownerDiscordId) tenant.ownerDiscordId = sessionUid;
-            tenant.activePlan = normalizedPlan;
-            tenant.activeApiKeyCode = foundApiKey.code;
-          }
-          syncAccountAndTenant(sessionUid, targetGid);
+        if (tenant) {
+          tenant.activePlan = normPlan;
+          tenant.activeApiKeyCode = foundApi.code;
         }
-
-        foundApiKey.usedByUser = sessionUser;
-        foundApiKey.usedByGuildId = targetGid || "";
-        foundApiKey.usedAt = new Date().toISOString();
+        syncAccountAndTenant(sessionUid, targetGuildId);
 
         saveAppStateToDisk();
         appendAuditLog(
-          "PLAN_ACTIVATED_API",
-          `Plan=${getPlanMeta(normalizedPlan).name} Key=${foundApiKey.code}`,
-          targetGid,
+          "ACTIVATE_API_PLAN",
+          `${foundApi.code} -> ${normPlan}`,
+          targetGuildId,
           sessionUid
         );
-        sendJsonResponse(res, 200, { ok: true, planId: normalizedPlan });
-        return;
-      }
-
-      if (method === "POST" && pathname === "/api/admin/api-keys") {
-        const body = await readJsonBody(req);
-        const planId = normalizePlanId(body.planId);
-        const label = sanitizeText(body.label, "");
-        const newApiKey = {
-          id: `apikey_${crypto.randomBytes(5).toString("hex")}`,
-          code: `SADO-API-${crypto.randomBytes(2).toString("hex").toUpperCase()}-${crypto
-            .randomBytes(2)
-            .toString("hex")
-            .toUpperCase()}-${crypto.randomBytes(2).toString("hex").toUpperCase()}`,
-          planId,
-          label,
-          revoked: false,
-          createdAt: new Date().toISOString()
-        };
-        APP_STATE.apiKeys.unshift(newApiKey);
-        saveAppStateToDisk();
-        appendAuditLog(
-          "ADMIN_API_KEY_CREATED",
-          `Plan=${getPlanMeta(planId).name} Key=${newApiKey.code}`,
-          "",
-          sessionUid
-        );
-        sendJsonResponse(res, 200, { ok: true, apiKey: newApiKey });
-        return;
-      }
-
-      if (method === "DELETE" && pathname.startsWith("/api/admin/api-keys/")) {
-        const keyId = decodeURIComponent(pathname.replace("/api/admin/api-keys/", "")).trim();
-        APP_STATE.apiKeys = (APP_STATE.apiKeys || []).filter(
-          (k) => k.id !== keyId && k.code !== keyId
-        );
-        saveAppStateToDisk();
-        appendAuditLog("ADMIN_API_KEY_DELETED", `ID=${keyId}`, "", sessionUid);
-        sendJsonResponse(res, 200, { ok: true });
-        return;
-      }
-
-      if (method === "GET" && (pathname === "/" || pathname === "/index.html")) {
-        res.writeHead(200, {
-          "Content-Type": "text/html; charset=utf-8",
-          "Cache-Control": "no-store"
-        });
-        res.end(renderDashboardHtml());
+        sendJsonResponse(res, 200, { ok: true, plan: getPlanMeta(normPlan) });
         return;
       }
 
@@ -7431,16 +7505,17 @@ const createHttpServer = () => {
   });
 };
 
+const startKeepAlivePing = () => {
+  const selfUrl = sanitizeText(process.env.RENDER_EXTERNAL_URL || "", "");
+  if (!selfUrl) return;
+  setInterval(() => {
+    httpsJsonRequest(`${selfUrl.replace(/\/$/, "")}/health`, "GET").catch(() => {});
+  }, 4 * 60 * 1000);
+};
+
 const httpServer = createHttpServer();
-httpServer.listen(PORT, "0.0.0.0", async () => {
-  console.log(`SADO PROTECT server listening on port ${PORT}`);
-  if (resolveDiscordBotToken()) {
-    await fetchBotUserIdentity();
-    startDiscordGatewayListener();
-    setTimeout(() => {
-      if (!BOT_RUNTIME.commandsSynced) {
-        syncSlashCommandsWithDiscord();
-      }
-    }, 3500);
-  }
+httpServer.listen(PORT, "0.0.0.0", () => {
+  fetchBotUserIdentity();
+  startDiscordGatewayListener();
+  startKeepAlivePing();
 });
