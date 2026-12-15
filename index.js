@@ -4697,7 +4697,9 @@ const renderDashboardHtml = () => {
     const clientState = {
       deviceGuildId: localStorage.getItem(CLIENT_GUILD_STORAGE_KEY) || "",
       snapshot: null,
-      draftDesign: null
+      draftDesign: null,
+      guildNameRetryCount: 0,
+      guildNameRetryTimer: null
     };
 
     const escapeHtmlClient = (str) => {
@@ -4939,6 +4941,31 @@ const renderDashboardHtml = () => {
           guildErrBox.style.display = "none";
           guildErrBox.textContent = "";
         }
+      }
+
+      // Background auto-retry: if the real name failed (typically a transient
+      // 429), the previous behavior left this stuck showing "Server (xxxx)"
+      // and the error box until the person pressed "Təzələyin" by hand, often
+      // before the rate-limit window had even cleared. Instead, silently
+      // re-fetch a few times with growing delay; stop as soon as the name
+      // resolves, the error clears, or the guild link disappears.
+      const MAX_GUILD_NAME_RETRIES = 6; // ~ up to a few minutes total, matches the 429 cache window
+      if (clientState.guildNameRetryTimer) {
+        clearTimeout(clientState.guildNameRetryTimer);
+        clientState.guildNameRetryTimer = null;
+      }
+      if (guild.nameFetchError && guild.guildId) {
+        if (clientState.guildNameRetryCount < MAX_GUILD_NAME_RETRIES) {
+          const attempt = clientState.guildNameRetryCount + 1;
+          const delayMs = Math.min(15000 * attempt, 60000); // 15s, 30s, 45s, 60s cap
+          clientState.guildNameRetryCount = attempt;
+          clientState.guildNameRetryTimer = setTimeout(() => {
+            clientState.guildNameRetryTimer = null;
+            refreshDashboardSnapshot().catch(() => {});
+          }, delayMs);
+        }
+      } else {
+        clientState.guildNameRetryCount = 0;
       }
       if (document.getElementById("headerPlanName")) {
         document.getElementById("headerPlanName").textContent = plan.name || "Free";
