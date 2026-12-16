@@ -6126,12 +6126,15 @@ const createHttpServer = () => {
           /"/g,
           '\\"'
         );
+        // Shortened: dropped the isfolder/makefolder step entirely -- a bare
+        // filename (no "/") doesn't need a folder, so this needs one fewer
+        // executor API (isfolder/makefolder), which is also one less thing
+        // that can be missing on a given executor. Same client-id behavior.
         const stubCode = [
-          'local k = (getgenv and getgenv().script_key) or script_key or ""',
-          'local c = "" pcall(function() if not isfolder("SADO_PROTECT") then makefolder("SADO_PROTECT") end ' +
-            'local p = "SADO_PROTECT/client_id.txt" if isfile(p) then c = readfile(p) else ' +
-            'c = game:GetService("HttpService"):GenerateGUID(false) writefile(p, c) end end)',
-          `loadstring(game:HttpGet("${runUrl}?key=" .. k .. "&clientid=" .. c))()`
+          'local k=(getgenv and getgenv().script_key)or script_key or""',
+          'local c="" pcall(function() if isfile("sp_id.txt")then c=readfile("sp_id.txt")else ' +
+            'c=game:GetService("HttpService"):GenerateGUID(false) writefile("sp_id.txt",c)end end)',
+          `loadstring(game:HttpGet("${runUrl}?key="..k.."&clientid="..c))()`
         ].join("\n");
         res.end(stubCode);
         return;
