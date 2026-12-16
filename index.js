@@ -1612,6 +1612,66 @@ const getLastGuildNameFetchError = (guildId) => {
 // NOT a secret and carries no access rights by itself -- the stub it serves
 // is identical for every holder of that script; the actual per-user key is
 // the "script_key" global the user's own 2-line snippet sets beforehand.
+// Shown to a browser/bot that opens a loader link directly instead of a
+// Roblox executor. Blocks nothing it didn't already block (the real
+// executor-only check is the User-Agent/Accept sniff at each call site) --
+// this only replaces the old bare "-- Protected by SADO PROTECT" plaintext
+// with a branded page, the same idea as Luarmor/Opium-style loader links.
+const buildBrowserBlockPageHtml = () => `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SADO PROTECT</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; height: 100%;
+    background: radial-gradient(circle at 50% 20%, #0c1324 0%, #05070f 70%);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+  }
+  body { display: flex; align-items: center; justify-content: center; padding: 24px; }
+  .card {
+    max-width: 420px; width: 100%;
+    background: #10162a;
+    border: 1px solid #1f2b4d;
+    border-radius: 20px;
+    padding: 40px 28px;
+    text-align: center;
+    box-shadow: 0 20px 60px rgba(0,0,0,0.5);
+  }
+  .icon-wrap {
+    width: 68px; height: 68px;
+    margin: 0 auto 24px;
+    border-radius: 18px;
+    background: linear-gradient(145deg, #1a2550, #101a38);
+    border: 1px solid #2d3f7a;
+    display: flex; align-items: center; justify-content: center;
+    box-shadow: 0 0 24px rgba(59,130,246,0.35);
+  }
+  .icon-wrap svg { width: 30px; height: 30px; }
+  h1 { color: #eef2ff; font-size: 26px; margin: 0 0 14px; font-weight: 700; }
+  p { color: #9aa5c7; font-size: 15px; line-height: 1.6; margin: 0; }
+  p b { color: #7eb0ff; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="icon-wrap">
+      <svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+        <path d="M6 10V8a6 6 0 1 1 12 0v2" stroke="#7eb0ff" stroke-width="1.8" stroke-linecap="round"/>
+        <rect x="4.5" y="10" width="15" height="11" rx="2.5" fill="#3b82f6" fill-opacity="0.18" stroke="#3b82f6" stroke-width="1.8"/>
+        <circle cx="12" cy="15" r="1.8" fill="#7eb0ff"/>
+        <path d="M12 16.8v1.7" stroke="#7eb0ff" stroke-width="1.8" stroke-linecap="round"/>
+      </svg>
+    </div>
+    <h1>Not Available</h1>
+    <p>This link only runs inside a <b>Roblox executor</b>. Browsers, bots and automated tools cannot read SADO PROTECT scripts.</p>
+  </div>
+</body>
+</html>`;
+
 const getLoaderStubHashForScript = (scriptId) =>
   crypto.createHash("md5").update(`SADO_LOADER_V1_${scriptId}`).digest("hex");
 
@@ -6084,6 +6144,21 @@ const createHttpServer = () => {
         pathname.startsWith("/files/v4/loaders/") &&
         pathname.endsWith(".lua")
       ) {
+        const stubUaHeader = String(req.headers["user-agent"] || "").toLowerCase();
+        const stubAcceptHeader = String(req.headers["accept"] || "").toLowerCase();
+        const stubIsBrowserRequest =
+          stubAcceptHeader.includes("text/html") &&
+          !stubUaHeader.includes("roblox") &&
+          /mozilla|chrome|safari|firefox|edge|opera/.test(stubUaHeader);
+        if (stubIsBrowserRequest) {
+          res.writeHead(403, {
+            "Content-Type": "text/html; charset=utf-8",
+            "Cache-Control": "no-store, no-cache, must-revalidate, private"
+          });
+          res.end(buildBrowserBlockPageHtml());
+          return;
+        }
+
         const hashPart = pathname
           .slice("/files/v4/loaders/".length, -".lua".length)
           .toLowerCase();
@@ -6155,10 +6230,10 @@ const createHttpServer = () => {
 
         if (isBrowserRequest) {
           res.writeHead(403, {
-            "Content-Type": "text/plain; charset=utf-8",
+            "Content-Type": "text/html; charset=utf-8",
             "Cache-Control": "no-store, no-cache, must-revalidate, private"
           });
-          res.end("-- Protected by SADO PROTECT");
+          res.end(buildBrowserBlockPageHtml());
           return;
         }
 
