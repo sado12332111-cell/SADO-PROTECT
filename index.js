@@ -2766,7 +2766,7 @@ const handleDiscordInteraction = async (interaction) => {
           }
         }
 
-        const removedCount = Math.max(wl.length - nextWl.length, keysUpdatedCount);
+        let removedCount = Math.max(wl.length - nextWl.length, keysUpdatedCount);
 
         if (unwlAcc) {
           unwlAcc.whitelist = (Array.isArray(unwlAcc.whitelist) ? unwlAcc.whitelist : []).filter(
@@ -2807,7 +2807,82 @@ const handleDiscordInteraction = async (interaction) => {
           });
         }
 
+        // The "Get Script" button (btn_get_script) does NOT only check the
+        // scope resolved above when deciding access -- if it finds nothing
+        // there, it falls back to scanning EVERY account and EVERY tenant in
+        // the whole app for a matching record for this Discord ID + script,
+        // and grants access from whichever one it finds first. That fallback
+        // exists so a legitimate user isn't blocked just because the bot
+        // can't tell which server/owner scope they're in -- but it also means
+        // a stray duplicate record anywhere else (from an earlier account
+        // merge, a prior Render data reset, etc.) silently un-does this
+        // removal. So the removal has to be exhaustive too: sweep every
+        // account and every tenant, not just the one scope resolved above.
+        let strayRemovedCount = 0;
+        const sweepRemove = (list) => {
+          if (!Array.isArray(list)) return list;
+          const before = list.length;
+          const kept = list.filter((w) => !shouldRemoveWlEntry(w));
+          strayRemovedCount += before - kept.length;
+          return kept;
+        };
+        const sweepRemoveKeys = (list) => {
+          if (!Array.isArray(list)) return list;
+          const before = list.length;
+          const kept = list.filter((k) => {
+            const codeUp = String((k && k.code) || "").toUpperCase();
+            const claimedMatch = memberIdsToRemove.has(String((k && k.claimedBy) || ""));
+            const recSid = sanitizeText(k && k.scriptId, "");
+            const scriptMatch = !matchedScript || !recSid || recSid === String(matchedScript.id || "");
+            return !(removedKeyCodes.has(codeUp) || (claimedMatch && scriptMatch));
+          });
+          strayRemovedCount += before - kept.length;
+          return kept;
+        };
+        if (APP_STATE.accounts && typeof APP_STATE.accounts === "object") {
+          for (const accRec of Object.values(APP_STATE.accounts)) {
+            if (!accRec || accRec === unwlAcc) continue;
+            if (Array.isArray(accRec.whitelist)) accRec.whitelist = sweepRemove(accRec.whitelist);
+            if (Array.isArray(accRec.keys)) accRec.keys = sweepRemoveKeys(accRec.keys);
+          }
+        }
+        if (APP_STATE.tenants && typeof APP_STATE.tenants === "object") {
+          for (const tRec of Object.values(APP_STATE.tenants)) {
+            if (!tRec || tRec === unwlTenant) continue;
+            if (Array.isArray(tRec.whitelist)) tRec.whitelist = sweepRemove(tRec.whitelist);
+            if (Array.isArray(tRec.keys)) tRec.keys = sweepRemoveKeys(tRec.keys);
+          }
+        }
+        if (strayRemovedCount > 0) {
+          console.log(
+            `[unwhitelist] swept ${strayRemovedCount} stray duplicate record(s) from other accounts/tenants ` +
+              `for the same Discord ID(s) -- this is what was letting "Get Script" keep working after unwhitelist`
+          );
+          removedCount += strayRemovedCount;
+        }
+
+        // /whitelist (the add path, a few hundred lines up) calls
+        // syncAccountAndTenant right after writing, so the account-view and
+        // tenant-view copies of keys/whitelist get reconciled immediately.
+        // /unwhitelist never did -- so a removal could land only on one of
+        // the two copies and the other (stale) copy would still grant access
+        // the next time something read from it, making the removal look like
+        // it "didn't work". mergeUniqueRecordsByKey is a union, but calling it
+        // here AFTER the filters above is safe: both copies have already had
+        // the entry deleted, so there is nothing left for the union to bring
+        // back from either side.
+        syncAccountAndTenant(targetOwnerForUnwl, guildId);
         saveAppStateToDisk();
+
+        console.log(
+          `[unwhitelist] owner=${targetOwnerForUnwl || "-"} guild=${guildId || "-"} ` +
+            `script=${matchedScript ? matchedScript.id : "ALL"} removedCount=${removedCount} ` +
+            `accKeysAfter=${(unwlAcc && unwlAcc.keys && unwlAcc.keys.length) || 0} ` +
+            `accWlAfter=${(unwlAcc && unwlAcc.whitelist && unwlAcc.whitelist.length) || 0} ` +
+            `tenantKeysAfter=${(unwlTenant && unwlTenant.keys && unwlTenant.keys.length) || 0} ` +
+            `tenantWlAfter=${(unwlTenant && unwlTenant.whitelist && unwlTenant.whitelist.length) || 0}`
+        );
+
         appendAuditLog(
           "SLASH_UNWHITELIST",
           `Removed=${removedCount} Script=${matchedScript ? matchedScript.name : "All"}`,
@@ -2818,7 +2893,12 @@ const handleDiscordInteraction = async (interaction) => {
         await respondToDiscordInteraction(interactionId, interactionToken, {
           type: 4,
           data: {
-            content: `🗑️ **Unwhitelist Complete!**\n• **Removed Count:** \`${removedCount}\`\n• **Script:** \`${matchedScript ? matchedScript.name : "All scripts"}\``,
+            content:
+              `🗑️ **Unwhitelist Complete!**\n• **Removed Count:** \`${removedCount}\`\n` +
+              `• **Script:** \`${matchedScript ? matchedScript.name : "All scripts"}\`\n` +
+              `• Their next \`/panel\` **Get Script** will be refused, and if they are already running the script, ` +
+              `the next time it calls the loader URL it will be kicked (HWID/key is re-checked on every load, ` +
+              `not just once) -- it is not an instant push-kick to a session already running in memory.`,
             flags: 64
           }
         });
