@@ -215,10 +215,11 @@ const buildProtectedVmLuaPayload = (
   }
 
   const v = () => `_S${crypto.randomBytes(4).toString("hex")}`;
-  const vXorKey = v();
+  const vK1 = v(), vK2 = v(), vK3 = v();
   const vSbox = v();
   const vByteStream = v();
   const vBitXor = v();
+  const vMod256 = v();
   const vDecode = v();
   const vEnvGuard = v();
   const vLoadFn = v();
@@ -227,8 +228,18 @@ const buildProtectedVmLuaPayload = (
   const vCompileErr = v();
   const vRunOk = v();
   const vRunErr = v();
-  const vStateReg = v();
-  const vPc = v();
+  const vScore = v();
+  const vCanaryExp = v();
+
+  // Watermark: ties the integrity canary to uid+gid so stripping/altering
+  // the canary check (or the uid/gid strings) breaks execution instead of
+  // silently removing the trace. If a build leaks, re-hash each customer's
+  // uid:gid and compare against the embedded canary to find the source.
+  const wmSource = `${uid}:${gid}:SADO_WM_v4`;
+  const wmHash = crypto.createHash("sha256").update(wmSource).digest("hex");
+  const wmA = parseInt(wmHash.slice(0, 4), 16);
+  const wmB = parseInt(wmHash.slice(4, 8), 16);
+  const wmC = parseInt(wmHash.slice(8, 12), 16);
 
   const sbox = Array.from({ length: 256 }, (_, idx) => idx);
   for (let i = 255; i > 0; i--) {
@@ -239,82 +250,57 @@ const buildProtectedVmLuaPayload = (
   }
 
   const keyLen = presetLevel === "Light" ? 20 : presetLevel === "Maximum" ? 48 : 32;
-  const xorKey = crypto.randomBytes(keyLen).toString("hex");
+  const genKeyTable = () => Array.from({ length: keyLen }, () => crypto.randomBytes(1)[0]);
+  const K1 = genKeyTable();
+  const K2 = genKeyTable();
+  const K3 = genKeyTable();
+  const combinedKeyByte = (i) =>
+    (((K1[i % keyLen] + K2[i % keyLen]) % 256) ^ K3[i % keyLen]) & 255;
+
   const saltA = (crypto.randomBytes(1)[0] % 211) + 17;
   const saltB = (crypto.randomBytes(1)[0] % 29) + 5;
   const saltC = (crypto.randomBytes(1)[0] % 47) + 11;
+
   const rawBuf = Buffer.from(sourceLuaText, "utf8");
   const encBytes = new Array(rawBuf.length);
+  let checksum = 0;
 
   for (let i = 0; i < rawBuf.length; i++) {
-    const kByte = xorKey.charCodeAt(i % xorKey.length);
+    const kByte = combinedKeyByte(i);
     const rolling = (i * saltB + saltA) & 255;
-    const secondary = presetLevel === "Light" ? 0 : ((i ^ saltC) * 13) & 255;
-    const mixed = (rawBuf[i] ^ kByte ^ rolling ^ secondary) & 255;
-    encBytes[i] = sbox[mixed];
+    const salt = presetLevel === "Light" ? 0 : ((i ^ saltC) * 13) & 255;
+    const branch = i % 4;
+    let mixed;
+    if (branch === 0) {
+      mixed = rawBuf[i] ^ kByte ^ rolling ^ salt;
+    } else if (branch === 1) {
+      mixed = ((rawBuf[i] + kByte) % 256) ^ rolling ^ salt;
+    } else if (branch === 2) {
+      mixed = (((rawBuf[i] ^ kByte) + rolling) % 256) ^ salt;
+    } else {
+      mixed = rawBuf[i] ^ ((kByte + rolling + salt) % 256);
+    }
+    mixed &= 255;
+    const finalByte = sbox[mixed];
+    encBytes[i] = finalByte;
+    checksum = (checksum + finalByte * (i + 1)) % 1000000007;
   }
+
+  const canary = (checksum ^ wmA ^ wmB ^ wmC) % 2147483647;
 
   const safeReportUrl = String(reportBaseUrl || "").replace(/"/g, '\\"');
   const safeUid = String(uid || "").replace(/"/g, '\\"');
   const safeGid = String(gid || "").replace(/"/g, '\\"');
+  const report = (reason) =>
+    safeReportUrl && safeUid
+      ? `pcall(function() game:HttpGet("${safeReportUrl}/loader-report?uid=${safeUid}&gid=${safeGid}&reason=${reason}") end)`
+      : `-- ${reason}`;
 
   const lines = [
-    "-- Protected by SADO PROTECT VM v3 (" + presetLevel + ")",
+    "-- Protected by SADO PROTECT VM v4 (" + presetLevel + ")",
     "do",
     `  script_key = "${safeKeyEsc}"`,
     `  if getgenv then getgenv().script_key = "${safeKeyEsc}" end`,
-    `  local ${vEnvGuard} = function()`,
-    "    local _ls = loadstring or (getgenv and getgenv().loadstring)",
-    "    if type(_ls) ~= 'function' then return nil end",
-    "    if debug then",
-    "      if debug.info then",
-    "        local ok, what = pcall(debug.info, _ls, 's')",
-    "        if ok and type(what) == 'string' and what ~= '' and what ~= '[C]' then",
-    "          local low = string.lower(what)",
-    "          if string.find(low, 'writefile', 1, true) or string.find(low, 'hook', 1, true) or string.find(low, 'dump', 1, true) or string.find(low, 'spy', 1, true) or string.find(low, 'decompile', 1, true) then",
-    safeReportUrl && safeUid
-      ? `            pcall(function() game:HttpGet("${safeReportUrl}/loader-report?uid=${safeUid}&gid=${safeGid}&reason=HOOK_DETECTED") end)`
-      : "            -- hook detected",
-    "            return nil",
-    "          end",
-    "        end",
-    "      end",
-    "      if debug.getupvalue and debug.getconstants then",
-    "        local okUp = pcall(debug.getupvalue, _ls, 1)",
-    "        if okUp then",
-    safeReportUrl && safeUid
-      ? `          pcall(function() game:HttpGet("${safeReportUrl}/loader-report?uid=${safeUid}&gid=${safeGid}&reason=ANTI_DUMP_TRIGGER") end)`
-      : "          -- anti dump",
-    "          return nil",
-    "        end",
-    "      end",
-    "    end",
-    "    if getgenv then",
-    "      local genv = getgenv()",
-    "      if rawget(genv, 'loadstring') and rawget(genv, 'loadstring') ~= loadstring then",
-    "        local gls = rawget(genv, 'loadstring')",
-    "        if debug and debug.info then",
-    "          local ok2, src2 = pcall(debug.info, gls, 's')",
-    "          if ok2 and type(src2) == 'string' and src2 ~= '' and src2 ~= '[C]' then",
-    safeReportUrl && safeUid
-      ? `            pcall(function() game:HttpGet("${safeReportUrl}/loader-report?uid=${safeUid}&gid=${safeGid}&reason=GENV_HOOK") end)`
-      : "            -- genv hook",
-    "            return nil",
-    "          end",
-    "        end",
-    "      end",
-    "    end",
-    "    return loadstring or _ls",
-    "  end",
-    `  local ${vLoadFn} = ${vEnvGuard}()`,
-    `  if not ${vLoadFn} then`,
-    "    local _lp = game:GetService('Players').LocalPlayer",
-    "    if _lp then pcall(function() _lp:Kick('[SADO PROTECT] Anti-Dump / Hook Tampering Detected') end) end",
-    "    return",
-    "  end",
-    `  local ${vXorKey} = "${xorKey}"`,
-    `  local ${vSbox} = {${sbox.join(",")}}`,
-    `  local ${vByteStream} = {${encBytes.join(",")}}`,
     `  local function ${vBitXor}(a, b)`,
     "    if bit32 and bit32.bxor then return bit32.bxor(a, b) end",
     "    local r, p = 0, 1",
@@ -327,58 +313,122 @@ const buildProtectedVmLuaPayload = (
     "    end",
     "    return r",
     "  end",
-    "  local _invSbox = {}",
-    `  for idx = 1, #${vSbox} do`,
-    `    _invSbox[${vSbox}[idx]] = idx - 1`,
-    "  end"
-  ];
-
-  if (presetLevel === "Maximum") {
-    lines.push(
-      `  local ${vStateReg} = { [${saltA}] = ${saltB}, [${saltC}] = 13 }`,
-      `  local ${vPc} = 1`,
-      `  while ${vPc} <= 3 do`,
-      `    if ${vPc} == 1 then`,
-      `      ${vStateReg}[0] = (${vStateReg}[${saltA}] or 0) + (${vStateReg}[${saltC}] or 0)`,
-      `      ${vPc} = 2`,
-      `    elseif ${vPc} == 2 then`,
-      `      ${vStateReg}[1] = ${vBitXor}(${saltA}, ${saltC})`,
-      `      ${vPc} = 3`,
-      "    else",
-      `      ${vPc} = 4`,
-      "    end",
-      "  end"
-    );
-  }
-
-  lines.push(
-    `  local ${vSrcBuf} = {}`,
-    `  for i = 1, #${vByteStream} do`,
-    `    local _unbox = _invSbox[${vByteStream}[i]] or 0`,
-    `    local _kb = string.byte(${vXorKey}, ((i - 1) % #${vXorKey}) + 1)`,
-    `    local _rl = ((i - 1) * ${saltB} + ${saltA}) % 256`,
-    presetLevel === "Light"
-      ? "    local _sc = 0"
-      : `    local _sc = (${vBitXor}(i - 1, ${saltC}) * 13) % 256`,
-    `    local _dec = ${vBitXor}(${vBitXor}(${vBitXor}(_unbox, _kb), _rl), _sc)`,
-    `    ${vSrcBuf}[i] = string.char(_dec)`,
+    `  local function ${vMod256}(x)`,
+    "    return ((x % 256) + 256) % 256",
     "  end",
+    "",
+    `  local function ${vEnvGuard}()`,
+    "    local score = 0",
+    "    local _ls = loadstring or (getgenv and getgenv().loadstring)",
+    "    if type(_ls) ~= 'function' then return nil, 99 end",
+    "    if debug and debug.info then",
+    "      local ok, what = pcall(debug.info, _ls, 's')",
+    "      if ok and type(what) == 'string' and what ~= '' and what ~= '[C]' then",
+    "        local low = string.lower(what)",
+    "        if string.find(low, 'writefile', 1, true) or string.find(low, 'hook', 1, true) or string.find(low, 'dump', 1, true) or string.find(low, 'spy', 1, true) or string.find(low, 'decompile', 1, true) then",
+    "          score = score + 2",
+    "        end",
+    "      end",
+    "      if debug.getupvalue and debug.getconstants then",
+    "        local okUp = pcall(debug.getupvalue, _ls, 1)",
+    "        if okUp then score = score + 2 end",
+    "      end",
+    "    end",
+    "    if getgenv then",
+    "      local genv = getgenv()",
+    "      if rawget(genv, 'loadstring') and rawget(genv, 'loadstring') ~= loadstring then",
+    "        if debug and debug.info then",
+    "          local ok2, src2 = pcall(debug.info, rawget(genv, 'loadstring'), 's')",
+    "          if ok2 and type(src2) == 'string' and src2 ~= '' and src2 ~= '[C]' then score = score + 2 end",
+    "        end",
+    "      end",
+    "    end",
+    "    local t0 = os.clock()",
+    "    for i = 1, 40 do pcall(_ls, 'return 1') end",
+    "    local perCall = (os.clock() - t0) / 40",
+    "    if perCall > 0.0015 then score = score + 1 end",
+    "    return _ls, score",
+    "  end",
+    "",
+    `  local ${vLoadFn}, ${vScore} = ${vEnvGuard}()`,
+    `  if not ${vLoadFn} or ${vScore} >= 2 then`,
+    `    ${report("HOOK_DETECTED")}`,
+    "    local _lp = game:GetService('Players').LocalPlayer",
+    "    if _lp then pcall(function() _lp:Kick('[SADO PROTECT] Anti-Dump / Hook Tampering Detected') end) end",
+    "    return",
+    "  end",
+    "",
+    `  local ${vK1} = {${K1.join(",")}}`,
+    `  local ${vK2} = {${K2.join(",")}}`,
+    `  local ${vK3} = {${K3.join(",")}}`,
+    `  local ${vSbox} = {${sbox.join(",")}}`,
+    `  local ${vByteStream} = {${encBytes.join(",")}}`,
+    "  local _invSbox = {}",
+    `  for idx = 1, #${vSbox} do _invSbox[${vSbox}[idx]] = idx - 1 end`,
+    "",
+    `  local ${vSrcBuf} = {}`,
+    "  local cs = 0",
+    `  local keyLen = ${keyLen}`,
+    `  for i = 1, #${vByteStream} do`,
+    `    cs = (cs + ${vByteStream}[i] * i) % 1000000007`,
+    `    local _unbox = _invSbox[${vByteStream}[i]] or 0`,
+    `    local _n = i - 1`,
+    `    local _kb = ${vBitXor}((${vK1}[(_n % keyLen) + 1] + ${vK2}[(_n % keyLen) + 1]) % 256, ${vK3}[(_n % keyLen) + 1])`,
+    `    local _rl = (_n * ${saltB} + ${saltA}) % 256`,
+    presetLevel === "Light" ? "    local _sc = 0" : `    local _sc = (${vBitXor}(_n, ${saltC}) * 13) % 256`,
+    "    local _branch = _n % 4",
+    "    local _raw",
+    "    if _branch == 0 then",
+    `      _raw = ${vBitXor}(${vBitXor}(${vBitXor}(_unbox, _kb), _rl), _sc)`,
+    "    elseif _branch == 1 then",
+    `      local _tmp = ${vBitXor}(${vBitXor}(_unbox, _rl), _sc)`,
+    `      _raw = ${vMod256}(_tmp - _kb)`,
+    "    elseif _branch == 2 then",
+    `      local _tmp = ${vBitXor}(_unbox, _sc)`,
+    `      local _tmp2 = ${vMod256}(_tmp - _rl)`,
+    `      _raw = ${vBitXor}(_tmp2, _kb)`,
+    "    else",
+    `      local _combo = (_kb + _rl + _sc) % 256`,
+    `      _raw = ${vBitXor}(_unbox, _combo)`,
+    "    end",
+    `    ${vSrcBuf}[i] = string.char(_raw)`,
+    "  end",
+    "",
+    `  local _wmA, _wmB, _wmC = ${wmA}, ${wmB}, ${wmC}`,
+    `  local ${vCanaryExp} = ${canary}`,
+    `  local _computedCanary = ${vBitXor}(${vBitXor}(${vBitXor}(cs, _wmA), _wmB), _wmC) % 2147483647`,
+    `  if _computedCanary ~= ${vCanaryExp} then`,
+    `    ${report("INTEGRITY_FAIL")}`,
+    "    return",
+    "  end",
+    "",
     `  local ${vDecode} = table.concat(${vSrcBuf})`,
     `  for i = 1, #${vSrcBuf} do ${vSrcBuf}[i] = nil end`,
     `  ${vSrcBuf} = nil`,
     "  _invSbox = nil",
-    `  local ${vCompiled}, ${vCompileErr} = ${vLoadFn}(${vDecode}, "@SADO_PROTECT_VM_V3")`,
+    `  local ${vCompiled}, ${vCompileErr} = ${vLoadFn}(${vDecode}, "@SADO_PROTECT_VM_V4")`,
     `  ${vDecode} = nil`,
     "  if collectgarbage then pcall(collectgarbage, 'collect') end",
-    `  if not ${vCompiled} then`,
-    "    return",
+    `  if not ${vCompiled} then return end`,
+    "",
+    "  if task and task.spawn then",
+    `    task.spawn(function()`,
+    "      task.wait(math.random(3, 9))",
+    `      local _, lateScore = ${vEnvGuard}()`,
+    "      if lateScore >= 2 then",
+    `        ${report("LATE_HOOK_DETECTED")}`,
+    "        local _lp2 = game:GetService('Players').LocalPlayer",
+    "        if _lp2 then pcall(function() _lp2:Kick('[SADO PROTECT] Late Tamper Detected') end) end",
+    "      end",
+    "    end)",
     "  end",
+    "",
     `  local ${vRunOk}, ${vRunErr} = pcall(${vCompiled})`,
     `  if not ${vRunOk} then`,
     `    warn("[SADO PROTECT] Execution Error: " .. tostring(${vRunErr}))`,
     "  end",
     "end"
-  );
+  ];
   return lines.join("\n");
 };
 
