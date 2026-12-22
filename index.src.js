@@ -29,6 +29,49 @@ const DATA_DIR = process.env.DATA_DIR
 const STATE_FILE = path.join(DATA_DIR, "arx_auth_state.json");
 const BACKUP_STATE_FILE = path.join(DATA_DIR, "arx_auth_state.backup.json");
 
+// Free alternative to a paid Render Disk: Upstash Redis free tier (REST API,
+// no SDK needed since this runs on Node's built-in fetch). Set these two env
+// vars on Render (from your Upstash database's REST API section) and state
+// survives redeploys even with zero Disk. If they are unset, this is fully
+// inert: no network calls, behavior is identical to before.
+const UPSTASH_URL = String(process.env.UPSTASH_REDIS_REST_URL || "").trim().replace(/\/$/, "");
+const UPSTASH_TOKEN = String(process.env.UPSTASH_REDIS_REST_TOKEN || "").trim();
+const UPSTASH_STATE_KEY = "sado_protect_state_v1";
+const remoteStateConfigured = () => Boolean(UPSTASH_URL && UPSTASH_TOKEN);
+
+const fetchRemoteState = async () => {
+  if (!remoteStateConfigured()) return null;
+  try {
+    const res = await fetch(`${UPSTASH_URL}/get/${UPSTASH_STATE_KEY}`, {
+      headers: { Authorization: `Bearer ${UPSTASH_TOKEN}` }
+    });
+    if (!res.ok) return null;
+    const json = await res.json();
+    if (!json || typeof json.result !== "string") return null;
+    const parsed = JSON.parse(json.result);
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch (_err) {
+    return null;
+  }
+};
+
+let _remotePushTimer = null;
+const pushRemoteStateAsync = (stateSnapshot) => {
+  if (!remoteStateConfigured()) return;
+  clearTimeout(_remotePushTimer);
+  _remotePushTimer = setTimeout(() => {
+    const serialized = JSON.stringify(stateSnapshot);
+    fetch(`${UPSTASH_URL}/set/${UPSTASH_STATE_KEY}`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${UPSTASH_TOKEN}`,
+        "Content-Type": "text/plain"
+      },
+      body: serialized
+    }).catch((_err) => {});
+  }, 1500);
+};
+
 const logDataDirPersistenceWarning = () => {
   const usingDefault = !process.env.DATA_DIR;
   console.log(`[data-dir] using: ${DATA_DIR}`);
@@ -603,6 +646,7 @@ const saveAppStateToDisk = () => {
     fs.writeFileSync(tmpFile, serialized, "utf8");
     fs.renameSync(tmpFile, STATE_FILE);
     fs.writeFileSync(BACKUP_STATE_FILE, serialized, "utf8");
+    pushRemoteStateAsync(APP_STATE);
   } catch (_err) {}
 };
 
@@ -7751,9 +7795,36 @@ const startKeepAlivePing = () => {
 };
 
 logDataDirPersistenceWarning();
-const httpServer = createHttpServer();
-httpServer.listen(PORT, "0.0.0.0", () => {
-  fetchBotUserIdentity();
-  startDiscordGatewayListener();
-  startKeepAlivePing();
-});
+if (remoteStateConfigured()) {
+  console.log("[data-dir] Upstash remote backup is configured (state will survive redeploys without a Disk)");
+} else {
+  console.log("[data-dir] Upstash remote backup is NOT configured (UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN unset)");
+}
+
+const bootstrap = async () => {
+  if (remoteStateConfigured()) {
+    const localLooksEmpty =
+      (!Array.isArray(APP_STATE.scripts) || APP_STATE.scripts.length === 0) &&
+      (!Array.isArray(APP_STATE.keys) || APP_STATE.keys.length === 0) &&
+      (!APP_STATE.accounts || Object.keys(APP_STATE.accounts).length === 0);
+    if (localLooksEmpty) {
+      const remote = await fetchRemoteState();
+      if (remote) {
+        Object.assign(APP_STATE, remote);
+        console.log("[data-dir] hydrated state from Upstash (local disk was empty, likely a fresh redeploy)");
+        saveAppStateToDisk();
+      } else {
+        console.log("[data-dir] no usable state found in Upstash yet (first run, or key not set)");
+      }
+    }
+  }
+
+  const httpServer = createHttpServer();
+  httpServer.listen(PORT, "0.0.0.0", () => {
+    fetchBotUserIdentity();
+    startDiscordGatewayListener();
+    startKeepAlivePing();
+  });
+};
+
+bootstrap();
