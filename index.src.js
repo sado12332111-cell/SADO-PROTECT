@@ -737,6 +737,7 @@ const createEmptyAccountWorkspace = (discordId = "", guildId = "") => {
     whitelist: [],
     blacklist: [],
     panelDesign: normalizePanelDesign(DEFAULT_PANEL_DESIGN),
+    activePanels: [],
     auditLogs: []
   };
 };
@@ -1071,6 +1072,13 @@ const syncAccountAndTenant = (ownerDiscordId = "", guildId = "") => {
           (b) => sanitizeSnowflakeId(b && b.discordId)
         );
         tenant.blacklist = acc.blacklist;
+
+        acc.activePanels = mergeUniqueRecordsByKey(
+          Array.isArray(acc.activePanels) ? acc.activePanels : [],
+          Array.isArray(tenant.activePanels) ? tenant.activePanels : [],
+          (p) => `${sanitizeSnowflakeId(p && p.channelId)}:${sanitizeSnowflakeId(p && p.messageId)}`
+        ).slice(-25);
+        tenant.activePanels = acc.activePanels;
       }
     }
   }
@@ -1358,17 +1366,25 @@ const getUserAccessSummary = (
 
 const BOT_RUNTIME = {
   connected: false,
+  gatewayReady: false,
   botUserId: "",
   botUsername: "SADO PROTECT",
   sessionId: "",
   resumeGatewayUrl: "",
   seq: null,
   heartbeatTimer: null,
+  heartbeatAcked: true,
+  lastHeartbeatAckAt: 0,
+  watchdogTimer: null,
   reconnectTimer: null,
+  reconnectAttempts: 0,
   lastHeartbeatAt: 0,
+  lastKeepAliveAt: 0,
+  lastKeepAliveOk: null,
   lastError: "",
   ws: null,
-  commandsSynced: false
+  commandsSynced: false,
+  startedAt: Date.now()
 };
 
 const resolveDiscordBotToken = () => {
@@ -2166,17 +2182,74 @@ const sadoCountLicensed = (guildId, ownerDiscordId, scriptId) => {
   }
 };
 
-const sendPanelMessageToChannel = async (
-  channelId,
-  guildId = "",
-  scriptId = "",
-  ownerDiscordId = ""
-) => {
-  const targetChannelId = sanitizeSnowflakeId(channelId);
-  if (!targetChannelId) {
-    throw new Error("Invalid target channel ID.");
+const sadoGetButtonMeta = (design, btnId, fallbackLabel, fallbackEmoji = "", fallbackStyle = 2) => {
+  const buttons = design && Array.isArray(design.buttons) ? design.buttons : [];
+  const found = buttons.find((b) => b && b.id === btnId);
+  if (!found) {
+    return {
+      label: sanitizeText(fallbackLabel, "Button").slice(0, 80),
+      emoji: sanitizeText(fallbackEmoji, "").slice(0, 16),
+      style: normalizeButtonStyle(fallbackStyle)
+    };
   }
+  return {
+    label: sanitizeText(found.label, fallbackLabel).slice(0, 80),
+    emoji: sanitizeText(found.emoji, "").slice(0, 16),
+    style: normalizeButtonStyle(found.style)
+  };
+};
 
+const normalizeActivePanels = (rawList) => {
+  const arr = Array.isArray(rawList) ? rawList : [];
+  const seen = new Set();
+  const out = [];
+  for (const item of arr) {
+    const channelId = sanitizeSnowflakeId(item && item.channelId);
+    const messageId = sanitizeSnowflakeId(item && item.messageId);
+    if (!channelId || !messageId) continue;
+    const key = `${channelId}:${messageId}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      channelId,
+      messageId,
+      scriptId: sanitizeText(item && item.scriptId, ""),
+      updatedAt: sanitizeText(item && item.updatedAt, new Date().toISOString())
+    });
+  }
+  return out.slice(-25);
+};
+
+const recordActivePanelMessage = (
+  guildId = "",
+  ownerDiscordId = "",
+  channelId = "",
+  messageId = "",
+  scriptId = ""
+) => {
+  const cleanChannelId = sanitizeSnowflakeId(channelId);
+  const cleanMessageId = sanitizeSnowflakeId(messageId);
+  if (!cleanChannelId || !cleanMessageId) return;
+  const entry = {
+    channelId: cleanChannelId,
+    messageId: cleanMessageId,
+    scriptId: sanitizeText(scriptId, ""),
+    updatedAt: new Date().toISOString()
+  };
+  const { acc, tenant } = resolveScopedWorkspace(guildId, ownerDiscordId);
+  const existing = [
+    ...((acc && Array.isArray(acc.activePanels) ? acc.activePanels : [])),
+    ...((tenant && Array.isArray(tenant.activePanels) ? tenant.activePanels : []))
+  ].filter((p) => !(p && p.channelId === cleanChannelId && p.messageId === cleanMessageId));
+  existing.push(entry);
+  const nextList = normalizeActivePanels(existing);
+  if (acc) acc.activePanels = nextList;
+  if (tenant) tenant.activePanels = nextList;
+  syncAccountAndTenant(ownerDiscordId, guildId);
+  saveAppStateToDisk();
+};
+
+const buildPanelMessagePayload = (guildId = "", scriptId = "", ownerDiscordId = "") => {
   const design = getPanelDesignForGuild(guildId, ownerDiscordId);
   const scripts = getScriptsForGuild(guildId, ownerDiscordId);
   const selectedScript = scriptId
@@ -2222,40 +2295,42 @@ const sendPanelMessageToChannel = async (
       footer: { text: design.footerText.slice(0, 2048) }
     };
     if (design.imageUrl) embed.image = { url: design.imageUrl };
-    const resClassic = await discordApiRequest(`/channels/${targetChannelId}/messages`, "POST", {
+    return {
       embeds: [embed],
       components
-    });
-    return resClassic && resClassic.data ? resClassic.data : null;
+    };
   }
 
-  const scriptName = selectedScript ? selectedScript.name : "All Scripts";
-  const licensed = sadoCountLicensed(guildId, ownerDiscordId, selectedScript ? selectedScript.id : "");
   const now = Math.floor(Date.now() / 1000);
   const accent = design.color && design.color !== 3899382 ? design.color : SADO_COLORS.brand;
+
+  const redeemMeta = sadoGetButtonMeta(design, "btn_redeem_key", "Redeem Key", "🔑", 1);
+  const getScriptMeta = sadoGetButtonMeta(design, "btn_get_script", "Get Script", "📜", 3);
+  const resetMeta = sadoGetButtonMeta(design, "btn_reset_hwid", "Reset HWID", "⚙️", 4);
+  const statsMeta = sadoGetButtonMeta(design, "btn_stats", "My Stats", "📊", 2);
+
+  const fmtStep = (num, meta, desc) =>
+    `\`${num}\` ${meta.emoji ? `${meta.emoji} ` : ""}**${meta.label}** — ${desc}`;
 
   const children = [];
   if (design.imageUrl) {
     children.push({ type: 12, items: [{ media: { url: design.imageUrl } }] });
   }
+  const subtitleText = selectedScript
+    ? `-# ${selectedScript.name} • Key system • HWID lock`
+    : `-# Premium script protection • Key system • HWID lock`;
+
   children.push(
-    sadoText(`# 🛡️ ${design.title}\n-# Premium script protection • Key system • HWID lock`),
-    sadoSep(),
-    sadoText(
-      `> 📦 **Script** \u2003\`${scriptName}\`\n` +
-        `> 🟢 **Status** \u2003\`Online • Undetected\`\n` +
-        `> 👥 **Licensed users** \u2003\`${licensed}\`\n` +
-        `> 🔒 **Protection** \u2003\`Obfuscated • HWID-locked\``
-    ),
+    sadoText(`# 🛡️ ${design.title}\n${subtitleText}`),
     sadoSep(),
     sadoText(design.description),
     sadoGap(),
     sadoText(
       "**How it works**\n" +
-        "`1` 🔑 **Redeem Key** — activate your license\n" +
-        "`2` 📜 **Get Script** — receive your personal loader\n" +
-        "`3` ⚙️ **Reset HWID** — moved to a new device? reset here\n" +
-        "`4` 📊 **My Stats** — check your key, time left & HWID"
+        fmtStep(1, redeemMeta, "activate your license") + "\n" +
+        fmtStep(2, getScriptMeta, "receive your personal loader") + "\n" +
+        fmtStep(3, resetMeta, "moved to a new device? reset here") + "\n" +
+        fmtStep(4, statsMeta, "check your key, time left & HWID")
     ),
     sadoSep(true),
     ...components,
@@ -2263,11 +2338,93 @@ const sendPanelMessageToChannel = async (
     sadoText(`-# ${design.footerText} • Updated <t:${now}:R>`)
   );
 
-  const res = await discordApiRequest(`/channels/${targetChannelId}/messages`, "POST", {
+  return {
     flags: SADO_V2_FLAG,
     components: [sadoBox(accent, children)]
-  });
-  return res && res.data ? res.data : null;
+  };
+};
+
+const sendPanelMessageToChannel = async (
+  channelId,
+  guildId = "",
+  scriptId = "",
+  ownerDiscordId = ""
+) => {
+  const targetChannelId = sanitizeSnowflakeId(channelId);
+  if (!targetChannelId) {
+    throw new Error("Invalid target channel ID.");
+  }
+
+  const payload = buildPanelMessagePayload(guildId, scriptId, ownerDiscordId);
+  const res = await discordApiRequest(`/channels/${targetChannelId}/messages`, "POST", payload);
+  const msgData = res && res.data ? res.data : null;
+  if (msgData && msgData.id) {
+    recordActivePanelMessage(guildId, ownerDiscordId, targetChannelId, msgData.id, scriptId);
+  }
+  return msgData;
+};
+
+const refreshActivePanelsForWorkspace = async (
+  guildId = "",
+  ownerDiscordId = "",
+  changedScriptId = ""
+) => {
+  const { acc, tenant } = resolveScopedWorkspace(guildId, ownerDiscordId);
+  const combined = normalizeActivePanels([
+    ...((acc && Array.isArray(acc.activePanels) ? acc.activePanels : [])),
+    ...((tenant && Array.isArray(tenant.activePanels) ? tenant.activePanels : []))
+  ]);
+  if (combined.length === 0) {
+    return { updated: 0, removed: 0, failed: 0, total: 0 };
+  }
+
+  const filterScriptId = sanitizeText(changedScriptId, "");
+  let updated = 0;
+  let removed = 0;
+  let failed = 0;
+  const kept = [];
+
+  for (const panel of combined) {
+    const shouldUpdate =
+      !filterScriptId || !panel.scriptId || panel.scriptId === filterScriptId;
+    if (!shouldUpdate) {
+      kept.push(panel);
+      continue;
+    }
+    try {
+      const payload = buildPanelMessagePayload(guildId, panel.scriptId, ownerDiscordId);
+      await discordApiRequest(
+        `/channels/${panel.channelId}/messages/${panel.messageId}`,
+        "PATCH",
+        payload
+      );
+      kept.push({ ...panel, updatedAt: new Date().toISOString() });
+      updated += 1;
+    } catch (err) {
+      const status = Number((err && err.statusCode) || 0);
+      const errMsg = String((err && err.message) || "");
+      const isGone =
+        status === 404 ||
+        errMsg.includes("10008") ||
+        errMsg.includes("10003") ||
+        /Unknown (Message|Channel)/i.test(errMsg);
+      if (isGone) {
+        removed += 1;
+      } else {
+        failed += 1;
+        kept.push(panel);
+      }
+    }
+  }
+
+  const nextPanels = normalizeActivePanels(kept);
+  if (acc) acc.activePanels = nextPanels;
+  if (tenant) tenant.activePanels = nextPanels;
+  if (removed > 0 || updated > 0) {
+    syncAccountAndTenant(ownerDiscordId, guildId);
+    saveAppStateToDisk();
+  }
+  return { updated, removed, failed, total: combined.length };
 };
 
 const parseCustomIdAndScript = (rawCustomId = "") => {
@@ -3542,6 +3699,8 @@ const handleDiscordInteraction = async (interaction) => {
 
         const copyCustomId = buildSafeCustomId("btn_copy_script", chosenScriptId);
         const fmBadge = freeModeGranted && !accessInfo.hasAccess ? " • 🎉 Free Mode" : "";
+        const designForReply = getPanelDesignForGuild(resolvedGuildForScript, resolvedOwnerForScript);
+        const statsBtnMeta = sadoGetButtonMeta(designForReply, "btn_stats", "My Stats", "📊", 2);
 
         await respondToDiscordInteraction(
           interactionId,
@@ -3557,7 +3716,7 @@ const handleDiscordInteraction = async (interaction) => {
                 type: 1,
                 components: [
                   sadoBtn(copyCustomId, "Copy Script", 1, "📋"),
-                  sadoBtn(buildSafeCustomId("btn_stats", chosenScriptId), "My Stats", 2, "📊")
+                  sadoBtn(buildSafeCustomId("btn_stats", chosenScriptId), statsBtnMeta.label, statsBtnMeta.style, statsBtnMeta.emoji)
                 ]
               }
             ]
@@ -3697,9 +3856,12 @@ const handleDiscordInteraction = async (interaction) => {
           : freeModeGranted
             ? `Free Mode 🎉 (${formatFreeModeRemaining(workspaceFm)})`
             : "Inactive ❌";
+        const designForStats = getPanelDesignForGuild(guildId, effectiveOwnerId);
+        const statsTitleMeta = sadoGetButtonMeta(designForStats, "btn_stats", "My Stats", "📊", 2);
+        const statsHeading = `${statsTitleMeta.emoji ? statsTitleMeta.emoji + " " : ""}${statsTitleMeta.label}`;
         await respondToDiscordInteraction(interactionId, interactionToken, sadoReply(
           accessInfo.hasAccess ? SADO_COLORS.success : freeModeGranted ? SADO_COLORS.warning : SADO_COLORS.danger,
-          "📊 Your license",
+          statsHeading,
           `> 👤 **User** \u2003<@${actorId}>\n` +
             `> 📡 **Status** \u2003${statusText}\n` +
             `> 🔑 **Key** \u2003\`${accessInfo.activeKeyCode || (freeModeGranted ? "FREEMODE" : "None")}\`\n` +
@@ -4046,28 +4208,50 @@ const startDiscordGatewayListener = () => {
     return;
   }
 
-  BOT_RUNTIME.connected = true;
+  if (BOT_RUNTIME.reconnectTimer) {
+    clearTimeout(BOT_RUNTIME.reconnectTimer);
+    BOT_RUNTIME.reconnectTimer = null;
+  }
 
   let WebSocketCtor = null;
   try {
     WebSocketCtor = require("ws");
   } catch (_err) {
     BOT_RUNTIME.connected = false;
+    BOT_RUNTIME.gatewayReady = false;
     BOT_RUNTIME.lastError = 'Package "ws" is not installed. Add it to package.json dependencies.';
     console.error('[gateway] FATAL: package "ws" is not installed -> bot can NEVER receive commands. Run: npm install ws');
     return;
   }
 
+  if (BOT_RUNTIME.heartbeatTimer) {
+    clearInterval(BOT_RUNTIME.heartbeatTimer);
+    BOT_RUNTIME.heartbeatTimer = null;
+  }
   if (BOT_RUNTIME.ws) {
-    try {
-      BOT_RUNTIME.ws.terminate();
-    } catch (_err) {}
+    const oldWs = BOT_RUNTIME.ws;
     BOT_RUNTIME.ws = null;
+    try {
+      oldWs.terminate();
+    } catch (_err) {}
   }
 
   const gatewayEndpoint = BOT_RUNTIME.resumeGatewayUrl || DISCORD_GATEWAY_URL;
-  const socket = new WebSocketCtor(gatewayEndpoint);
+  let socket;
+  try {
+    socket = new WebSocketCtor(gatewayEndpoint);
+  } catch (err) {
+    BOT_RUNTIME.connected = false;
+    BOT_RUNTIME.gatewayReady = false;
+    BOT_RUNTIME.lastError = err ? err.message : "WebSocket create failed";
+    console.error("[gateway] WebSocket create failed:", BOT_RUNTIME.lastError);
+    BOT_RUNTIME.reconnectAttempts = (BOT_RUNTIME.reconnectAttempts || 0) + 1;
+    const retryMs = Math.min(30000, 3000 * Math.pow(2, Math.min(BOT_RUNTIME.reconnectAttempts - 1, 4)));
+    BOT_RUNTIME.reconnectTimer = setTimeout(() => startDiscordGatewayListener(), retryMs);
+    return;
+  }
   BOT_RUNTIME.ws = socket;
+  BOT_RUNTIME.heartbeatAcked = true;
 
   const clearHeartbeat = () => {
     if (BOT_RUNTIME.heartbeatTimer) {
@@ -4076,13 +4260,26 @@ const startDiscordGatewayListener = () => {
     }
   };
 
+  const safeSend = (obj) => {
+    if (socket.readyState !== 1) return false;
+    try {
+      socket.send(JSON.stringify(obj));
+      return true;
+    } catch (_err) {
+      return false;
+    }
+  };
+
   socket.on("open", () => {
+    if (BOT_RUNTIME.ws !== socket) return;
     console.log("[gateway] socket open");
     BOT_RUNTIME.connected = true;
+    BOT_RUNTIME.heartbeatAcked = true;
     BOT_RUNTIME.lastError = "";
   });
 
   socket.on("message", async (rawData) => {
+    if (BOT_RUNTIME.ws !== socket) return;
     let payload = null;
     try {
       payload = JSON.parse(String(rawData));
@@ -4096,48 +4293,61 @@ const startDiscordGatewayListener = () => {
     }
 
     const op = Number(payload.op);
+    if (op === 1) {
+      // Discord explicitly requested an immediate heartbeat
+      BOT_RUNTIME.lastHeartbeatAt = Date.now();
+      safeSend({ op: 1, d: BOT_RUNTIME.seq });
+      return;
+    }
+
     if (op === 10) {
       const intervalMs = Number(payload.d && payload.d.heartbeat_interval) || 41250;
       clearHeartbeat();
+      BOT_RUNTIME.heartbeatAcked = true;
       BOT_RUNTIME.heartbeatTimer = setInterval(() => {
-        if (socket.readyState === 1) {
-          BOT_RUNTIME.lastHeartbeatAt = Date.now();
-          socket.send(JSON.stringify({ op: 1, d: BOT_RUNTIME.seq }));
+        if (BOT_RUNTIME.ws !== socket || socket.readyState !== 1) return;
+        if (!BOT_RUNTIME.heartbeatAcked) {
+          console.error("[gateway] missed heartbeat ACK (zombie socket) -> terminating to reconnect");
+          clearHeartbeat();
+          try {
+            socket.terminate();
+          } catch (_err) {}
+          return;
         }
+        BOT_RUNTIME.heartbeatAcked = false;
+        BOT_RUNTIME.lastHeartbeatAt = Date.now();
+        safeSend({ op: 1, d: BOT_RUNTIME.seq });
       }, intervalMs);
 
       if (BOT_RUNTIME.sessionId && BOT_RUNTIME.resumeGatewayUrl && BOT_RUNTIME.seq !== null) {
-        socket.send(
-          JSON.stringify({
-            op: 6,
-            d: {
-              token,
-              session_id: BOT_RUNTIME.sessionId,
-              seq: BOT_RUNTIME.seq
-            }
-          })
-        );
+        safeSend({
+          op: 6,
+          d: {
+            token,
+            session_id: BOT_RUNTIME.sessionId,
+            seq: BOT_RUNTIME.seq
+          }
+        });
       } else {
-        socket.send(
-          JSON.stringify({
-            op: 2,
-            d: {
-              token,
-              intents: 1,
-              properties: {
-                os: "linux",
-                browser: "arx-auth",
-                device: "arx-auth"
-              }
+        safeSend({
+          op: 2,
+          d: {
+            token,
+            intents: 1,
+            properties: {
+              os: "linux",
+              browser: "arx-auth",
+              device: "arx-auth"
             }
-          })
-        );
+          }
+        });
       }
       return;
     }
 
     if (op === 11) {
-      BOT_RUNTIME.lastHeartbeatAt = Date.now();
+      BOT_RUNTIME.heartbeatAcked = true;
+      BOT_RUNTIME.lastHeartbeatAckAt = Date.now();
       return;
     }
 
@@ -4156,10 +4366,22 @@ const startDiscordGatewayListener = () => {
       const eventName = String(payload.t || "");
       const eventData = payload.d || {};
 
+      if (eventName === "RESUMED") {
+        console.log("[gateway] RESUMED - bot session restored");
+        BOT_RUNTIME.reconnectAttempts = 0;
+        BOT_RUNTIME.connected = true;
+        BOT_RUNTIME.gatewayReady = true;
+        BOT_RUNTIME.heartbeatAcked = true;
+        BOT_RUNTIME.lastError = "";
+        return;
+      }
+
       if (eventName === "READY") {
         console.log("[gateway] READY - bot is connected and will receive commands");
         BOT_RUNTIME.reconnectAttempts = 0;
         BOT_RUNTIME.connected = true;
+        BOT_RUNTIME.gatewayReady = true;
+        BOT_RUNTIME.heartbeatAcked = true;
         BOT_RUNTIME.sessionId = String(eventData.session_id || "");
         BOT_RUNTIME.resumeGatewayUrl = eventData.resume_gateway_url
           ? `${eventData.resume_gateway_url}?v=10&encoding=json`
@@ -4228,22 +4450,47 @@ const startDiscordGatewayListener = () => {
   });
 
   socket.on("close", (code) => {
-    console.error(`[gateway] closed, code=${code}` + (code === 4014 ? " (privileged intent not enabled in Developer Portal)" : ""));
+    if (BOT_RUNTIME.ws !== socket) return;
+    BOT_RUNTIME.ws = null;
     clearHeartbeat();
-    BOT_RUNTIME.connected = Boolean(resolveDiscordBotToken());
+    BOT_RUNTIME.connected = false;
+    BOT_RUNTIME.gatewayReady = false;
+    const reasonHint =
+      code === 4004
+        ? " (invalid bot token)"
+        : code === 4014
+          ? " (privileged intent not enabled in Developer Portal)"
+          : code === 4007 || code === 4009
+            ? " (session invalidated, resetting session)"
+            : "";
+    console.error(`[gateway] closed, code=${code}${reasonHint}`);
+    if (code === 4007 || code === 4009) {
+      BOT_RUNTIME.sessionId = "";
+      BOT_RUNTIME.resumeGatewayUrl = "";
+      BOT_RUNTIME.seq = null;
+    }
     if (BOT_RUNTIME.reconnectTimer) {
       clearTimeout(BOT_RUNTIME.reconnectTimer);
+      BOT_RUNTIME.reconnectTimer = null;
+    }
+    if (!resolveDiscordBotToken()) return;
+    if (code === 4004) {
+      BOT_RUNTIME.lastError = "Discord bot token invalid (close 4004)";
+      return;
     }
     BOT_RUNTIME.reconnectAttempts = (BOT_RUNTIME.reconnectAttempts || 0) + 1;
-    const backoffMs = Math.min(60000, 3000 * Math.pow(2, Math.min(BOT_RUNTIME.reconnectAttempts - 1, 5)));
+    const backoffMs = Math.min(30000, 2000 * Math.pow(2, Math.min(BOT_RUNTIME.reconnectAttempts - 1, 4)));
     console.error(`[gateway] reconnecting in ${Math.round(backoffMs / 1000)}s (attempt ${BOT_RUNTIME.reconnectAttempts})`);
     BOT_RUNTIME.reconnectTimer = setTimeout(() => {
+      BOT_RUNTIME.reconnectTimer = null;
       startDiscordGatewayListener();
     }, backoffMs);
   });
 
   socket.on("error", (err) => {
+    if (BOT_RUNTIME.ws !== socket) return;
     BOT_RUNTIME.lastError = err ? err.message : "Gateway error";
+    console.error("[gateway] socket error:", BOT_RUNTIME.lastError);
   });
 };
 
@@ -5176,7 +5423,6 @@ const renderDashboardHtml = () => {
         <a id="topJoinDiscordLink" class="btn btn-primary btn-sm" href="https://discord.com/oauth2/authorize?client_id=1562080654282199121&permissions=8&scope=bot%20applications.commands" target="_blank" rel="noopener noreferrer">
           ➕ Invite Bot
         </a>
-        <button id="replaySplashBtn" type="button" class="btn btn-ghost btn-sm" title="Preview Opening Screen">✨ Splash</button>
         <button id="refreshSnapshotBtn" class="btn btn-ghost btn-sm">🔄 Refresh</button>
       </div>
     </header>
@@ -5408,7 +5654,6 @@ const renderDashboardHtml = () => {
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
             <button id="createScriptBtn" class="btn btn-primary">Create Script</button>
-            <button id="quickObfNewScriptBtn" type="button" class="btn btn-success">⚡ Preview Obfuscated Code</button>
           </div>
         </div>
 
@@ -6092,9 +6337,6 @@ const renderDashboardHtml = () => {
             escapeHtmlClient(obfLabel) +
             "</span></td>" +
             "<td style='display:flex;gap:6px;flex-wrap:wrap;'>" +
-            "<button type='button' class='btn btn-success btn-sm' data-obf-script='" +
-            escapeHtmlClient(s.id) +
-            "'>⚡ Obfuscate</button>" +
             "<button type='button' class='btn btn-primary btn-sm' data-edit-script='" +
             escapeHtmlClient(s.id) +
             "'>Update</button>" +
@@ -6135,29 +6377,6 @@ const renderDashboardHtml = () => {
             box.style.display = "flex";
             box.scrollIntoView({ behavior: "smooth", block: "nearest" });
           }
-        });
-      });
-
-      document.querySelectorAll("[data-obf-script]").forEach((btn) => {
-        btn.addEventListener("click", async () => {
-          const targetId = btn.getAttribute("data-obf-script");
-          const foundScript = ((clientState.snapshot && clientState.snapshot.scripts) || []).find(
-            (item) => item.id === targetId
-          );
-          if (!foundScript) return;
-          const source = foundScript.code || (foundScript.url ? 'loadstring(game:HttpGet("' + foundScript.url + '"))()' : "");
-          if (!source.trim()) {
-            showToast("This script has no Lua source code to obfuscate.");
-            return;
-          }
-          const preset = (foundScript.obfuscationPreset === "Light" || foundScript.obfuscationPreset === "Low") ? "Low" : (foundScript.obfuscationPreset === "Strong" || foundScript.obfuscationPreset === "Medium") ? "Medium" : "Maximum";
-          switchTab("obfuscation");
-          const srcEl = document.getElementById("obfSourceInput");
-          const preEl = document.getElementById("obfPresetSelect");
-          if (srcEl) srcEl.value = source;
-          if (preEl) preEl.value = preset;
-          const runBtn = document.getElementById("runObfuscateBtn");
-          if (runBtn) runBtn.click();
         });
       });
 
@@ -6714,7 +6933,7 @@ const renderDashboardHtml = () => {
               editScriptFileInput && editScriptFileInput.files && editScriptFileInput.files[0]
                 ? editScriptFileInput.files[0].name
                 : "";
-            await apiRequest("/api/scripts/" + encodeURIComponent(scriptId), "PUT", {
+            const updateRes = await apiRequest("/api/scripts/" + encodeURIComponent(scriptId), "PUT", {
               name,
               mode,
               url,
@@ -6725,7 +6944,8 @@ const renderDashboardHtml = () => {
             });
             const box = document.getElementById("editScriptModalBox");
             if (box) box.style.display = "none";
-            showToast("Script updated");
+            const updCount = updateRes && updateRes.panelSync ? Number(updateRes.panelSync.updated || 0) : 0;
+            showToast(updCount > 0 ? "Script updated & " + updCount + " active panel(s) refreshed" : "Script updated");
             await refreshDashboardSnapshot();
           } catch (err) {
             showToast(err.message);
@@ -6849,10 +7069,11 @@ const renderDashboardHtml = () => {
               clientState.draftDesign.description = document.getElementById("designDescInput").value;
               clientState.draftDesign.footerText = document.getElementById("designFooterInput").value;
             }
-            await apiRequest("/api/panel-design", "POST", {
+            const saveRes = await apiRequest("/api/panel-design", "POST", {
               panelDesign: clientState.draftDesign
             });
-            showToast("Panel design saved");
+            const updCount = saveRes && saveRes.panelSync ? Number(saveRes.panelSync.updated || 0) : 0;
+            showToast(updCount > 0 ? "Panel design saved & " + updCount + " active panel(s) refreshed" : "Panel design saved");
             await refreshDashboardSnapshot();
           } catch (err) {
             showToast(err.message);
@@ -7020,25 +7241,6 @@ const renderDashboardHtml = () => {
       const tog = document.getElementById("scriptObfuscationToggle");
       if (tog) tog.addEventListener("change", updateScriptStrengthUi);
 
-      const quickObfBtn = document.getElementById("quickObfNewScriptBtn");
-      if (quickObfBtn) {
-        quickObfBtn.onclick = () => {
-          const code = (document.getElementById("scriptCodeInput") && document.getElementById("scriptCodeInput").value) || "";
-          const url = (document.getElementById("scriptUrlInput") && document.getElementById("scriptUrlInput").value.trim()) || "";
-          const srcCode = code.trim() ? code : (url ? 'loadstring(game:HttpGet("' + url + '"))()' : "");
-          if (!srcCode.trim()) {
-            showToast("Enter Lua code or a URL first.");
-            return;
-          }
-          const preset = (document.getElementById("scriptObfPresetSelect") && document.getElementById("scriptObfPresetSelect").value) || "Maximum";
-          switchTab("obfuscation");
-          document.getElementById("obfSourceInput").value = srcCode;
-          document.getElementById("obfPresetSelect").value = preset;
-          const runBtn = document.getElementById("runObfuscateBtn");
-          if (runBtn) runBtn.click();
-        };
-      }
-
       const clearObfBtn = document.getElementById("clearObfuscatedBtn");
       if (clearObfBtn) {
         clearObfBtn.onclick = () => {
@@ -7054,8 +7256,6 @@ const renderDashboardHtml = () => {
         };
       }
 
-      const replayBtn = document.getElementById("replaySplashBtn");
-      if (replayBtn) replayBtn.onclick = () => runSadoSplash(true);
     });
   </script>
 </body>
@@ -7751,8 +7951,32 @@ const createHttpServer = () => {
         return;
       }
 
-      if (method === "GET" && pathname === "/health") {
-        sendJsonResponse(res, 200, { ok: true, botConnected: BOT_RUNTIME.connected });
+      if ((method === "GET" || method === "HEAD") && (pathname === "/health" || pathname === "/ping")) {
+        const wsReadyState = BOT_RUNTIME.ws ? BOT_RUNTIME.ws.readyState : -1;
+        const lastAckAgoSec = BOT_RUNTIME.lastHeartbeatAckAt
+          ? Math.round((Date.now() - BOT_RUNTIME.lastHeartbeatAckAt) / 1000)
+          : null;
+        if (method === "HEAD") {
+          res.writeHead(200, {
+            "Content-Type": "application/json; charset=utf-8",
+            "Cache-Control": "no-store"
+          });
+          res.end();
+          return;
+        }
+        sendJsonResponse(res, 200, {
+          ok: true,
+          status: BOT_RUNTIME.gatewayReady ? "online" : BOT_RUNTIME.connected ? "connecting" : "reconnecting",
+          botConnected: BOT_RUNTIME.connected,
+          gatewayReady: BOT_RUNTIME.gatewayReady,
+          wsReadyState,
+          lastHeartbeatAckAgoSec: lastAckAgoSec,
+          reconnectAttempts: BOT_RUNTIME.reconnectAttempts || 0,
+          uptimeSec: Math.round((Date.now() - BOT_RUNTIME.startedAt) / 1000),
+          lastKeepAliveAt: BOT_RUNTIME.lastKeepAliveAt ? new Date(BOT_RUNTIME.lastKeepAliveAt).toISOString() : null,
+          lastKeepAliveOk: BOT_RUNTIME.lastKeepAliveOk,
+          lastError: BOT_RUNTIME.lastError || null
+        });
         return;
       }
 
@@ -8084,7 +8308,8 @@ const createHttpServer = () => {
         syncAccountAndTenant(sessionUid, targetGuildId);
         saveAppStateToDisk();
         appendAuditLog("UPDATE_SCRIPT", updatedScript.name, targetGuildId, sessionUid);
-        sendJsonResponse(res, 200, { ok: true, script: updatedScript });
+        const panelSync = await refreshActivePanelsForWorkspace(targetGuildId, sessionUid, scriptId);
+        sendJsonResponse(res, 200, { ok: true, script: updatedScript, panelSync });
         return;
       }
 
@@ -8307,7 +8532,8 @@ const createHttpServer = () => {
         syncAccountAndTenant(sessionUid, targetGuildId);
         saveAppStateToDisk();
         appendAuditLog("SAVE_PANEL_DESIGN", normalized.title, targetGuildId, sessionUid);
-        sendJsonResponse(res, 200, { ok: true, panelDesign: normalized });
+        const panelSync = await refreshActivePanelsForWorkspace(targetGuildId, sessionUid, "");
+        sendJsonResponse(res, 200, { ok: true, panelDesign: normalized, panelSync });
         return;
       }
 
@@ -8648,13 +8874,119 @@ const createHttpServer = () => {
   });
 };
 
-const startKeepAlivePing = () => {
-  const selfUrl = sanitizeText(process.env.RENDER_EXTERNAL_URL || "", "");
-  if (!selfUrl) return;
-  setInterval(() => {
-    httpsJsonRequest(`${selfUrl.replace(/\/$/, "")}/health`, "GET").catch(() => {});
-  }, 4 * 60 * 1000);
+const httpOrHttpsPing = (rawUrl) => {
+  return new Promise((resolve, reject) => {
+    let parsed;
+    try {
+      parsed = new URL(rawUrl);
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    const client = parsed.protocol === "http:" ? http : https;
+    const req = client.request(
+      {
+        hostname: parsed.hostname,
+        port: parsed.port || (parsed.protocol === "http:" ? 80 : 443),
+        path: `${parsed.pathname}${parsed.search}`,
+        method: "GET",
+        headers: {
+          "User-Agent": "SADO-PROTECT-KeepAlive/2.1"
+        }
+      },
+      (res) => {
+        res.resume();
+        res.on("end", () => {
+          if (res.statusCode >= 200 && res.statusCode < 400) {
+            resolve(res.statusCode);
+          } else {
+            reject(new Error(`HTTP ${res.statusCode}`));
+          }
+        });
+      }
+    );
+    req.on("error", (err) => reject(err));
+    req.setTimeout(10000, () => req.destroy(new Error("Keep-alive timeout")));
+    req.end();
+  });
 };
+
+const resolveKeepAliveTarget = () => {
+  const raw = sanitizeText(
+    process.env.RENDER_EXTERNAL_URL ||
+      process.env.KEEP_ALIVE_URL ||
+      process.env.PUBLIC_URL ||
+      APP_STATE.detectedBaseUrl ||
+      "",
+    ""
+  );
+  if (!raw) return "";
+  const cleaned = raw.replace(/\/+$/, "");
+  if (cleaned.includes("localhost") || cleaned.includes("127.0.0.1")) return "";
+  return `${cleaned}/health`;
+};
+
+const startKeepAlivePing = () => {
+  const initialTarget = resolveKeepAliveTarget();
+  if (initialTarget) {
+    console.log(`[keep-alive] active (every 4m) -> ${initialTarget}`);
+  } else {
+    console.log(
+      "[keep-alive] waiting for RENDER_EXTERNAL_URL / KEEP_ALIVE_URL / PUBLIC_URL (or first external request). " +
+        "Note: On Render Free Tier, also add an external monitor (e.g. UptimeRobot) hitting /health every 5 minutes."
+    );
+  }
+
+  const runPing = () => {
+    const target = resolveKeepAliveTarget();
+    if (!target) return;
+    httpOrHttpsPing(target)
+      .then((code) => {
+        BOT_RUNTIME.lastKeepAliveAt = Date.now();
+        BOT_RUNTIME.lastKeepAliveOk = true;
+        console.log(`[keep-alive] OK ${code} -> ${target}`);
+      })
+      .catch((err) => {
+        BOT_RUNTIME.lastKeepAliveAt = Date.now();
+        BOT_RUNTIME.lastKeepAliveOk = false;
+        console.error(`[keep-alive] failed (${err && err.message}) -> ${target}`);
+      });
+  };
+
+  // First ping shortly after startup, then every 4 minutes
+  setTimeout(runPing, 20 * 1000);
+  setInterval(runPing, 4 * 60 * 1000);
+
+  // Gateway watchdog: ensure bot never stays silently disconnected
+  if (BOT_RUNTIME.watchdogTimer) clearInterval(BOT_RUNTIME.watchdogTimer);
+  BOT_RUNTIME.watchdogTimer = setInterval(() => {
+    if (!resolveDiscordBotToken()) return;
+    const ws = BOT_RUNTIME.ws;
+    const alive = ws && (ws.readyState === 0 || ws.readyState === 1);
+    if (!alive && !BOT_RUNTIME.reconnectTimer) {
+      console.error("[watchdog] gateway socket missing/closed with no reconnect scheduled -> reconnecting");
+      startDiscordGatewayListener();
+    } else if (
+      ws &&
+      ws.readyState === 1 &&
+      BOT_RUNTIME.lastHeartbeatAckAt > 0 &&
+      Date.now() - BOT_RUNTIME.lastHeartbeatAckAt > 3 * 60 * 1000
+    ) {
+      console.error("[watchdog] no Discord heartbeat ACK for >3m -> terminating stale socket to reconnect");
+      try {
+        ws.terminate();
+      } catch (_err) {}
+    }
+  }, 60 * 1000);
+};
+
+process.on("unhandledRejection", (reason) => {
+  console.error("[process] unhandledRejection (kept alive):", reason && reason.message ? reason.message : reason);
+});
+
+process.on("uncaughtException", (err) => {
+  console.error("[process] uncaughtException (kept alive):", err && err.message ? err.message : err);
+});
 
 logDataDirPersistenceWarning();
 if (remoteStateConfigured()) {
