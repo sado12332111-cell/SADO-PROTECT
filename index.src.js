@@ -230,6 +230,391 @@ const formatFreeModeRemaining = (fmObj) => {
   return `${days} day(s) left`;
 };
 
+// Compact byte-encoding helper using base-100? Keep Lua-native integer array for max Luau/Lua5.1 speed
+// and add Dual S-Box + 2-Pass ARX/CBC + per-string unique salt + heavy CFF + multi-API anti-hook.
+const buildSingleV6Layer = (
+  sourceLuaText,
+  safeKeyEsc,
+  reportBaseUrl = "",
+  uid = "",
+  gid = "",
+  presetLevel = "Maximum",
+  isOuterLayer = false,
+  compactEnvelope = false
+) => {
+  const usedNames = new Set();
+  const v = () => {
+    const alphabet = "lI1O0o_";
+    const lead = "lIOo_";
+    for (let attempt = 0; attempt < 120; attempt++) {
+      let name = lead[crypto.randomBytes(1)[0] % lead.length];
+      const len = compactEnvelope
+        ? 6 + (crypto.randomBytes(1)[0] % 4)
+        : 9 + (crypto.randomBytes(1)[0] % 6);
+      for (let i = 0; i < len; i++) {
+        name += alphabet[crypto.randomBytes(1)[0] % alphabet.length];
+      }
+      if (!usedNames.has(name) && !/^_+$/.test(name)) {
+        usedNames.add(name);
+        return name;
+      }
+    }
+    const fallback = `_x${crypto.randomBytes(5).toString("hex")}`;
+    usedNames.add(fallback);
+    return fallback;
+  };
+
+  // Randomized arithmetic obfuscator (5 exact integer identities, safe under 2^40)
+  const obfNum = (n) => {
+    if (compactEnvelope) return String(n);
+    const r = (crypto.randomBytes(2).readUInt16BE(0) % 900) + 100;
+    const mode = crypto.randomBytes(1)[0] % 5;
+    if (mode === 0) return `(${n + r}-${r})`;
+    if (mode === 1) return `(${n - r}+${r})`;
+    if (mode === 2) {
+      const q = Math.floor(n / 2);
+      return `(${q}*2+${n - q * 2})`;
+    }
+    if (mode === 3) {
+      const q = Math.floor(n / 3);
+      return `(${q}*3+${n - q * 3})`;
+    }
+    return `((${n + r}+${r})-${r * 2})`;
+  };
+
+  // Per-string unique key & stride so dumping one key never exposes other strings
+  const vStr = v();
+  const encStr = (str) => {
+    const k = (crypto.randomBytes(1)[0] % 187) + 33;
+    const st = (crypto.randomBytes(1)[0] % 31) + 7;
+    const buf = Buffer.from(String(str), "utf8");
+    const arr = new Array(buf.length);
+    for (let i = 0; i < buf.length; i++) {
+      arr[i] = (buf[i] ^ ((k + i * st) & 255)) & 255;
+    }
+    return `${vStr}({${arr.join(",")}},${obfNum(k)},${obfNum(st)})`;
+  };
+
+  // Watermark tied to uid+gid
+  const wmSource = `${uid}:${gid}:SADO_WM_v6`;
+  const wmHash = crypto.createHash("sha256").update(wmSource).digest("hex");
+  const wmA = parseInt(wmHash.slice(0, 4), 16);
+  const wmB = parseInt(wmHash.slice(4, 8), 16);
+  const wmC = parseInt(wmHash.slice(8, 12), 16);
+
+  // Dual independent polymorphic 256-byte S-Boxes
+  const genSbox = () => {
+    const box = Array.from({ length: 256 }, (_, idx) => idx);
+    for (let i = 255; i > 0; i--) {
+      const j = crypto.randomBytes(2).readUInt16BE(0) % (i + 1);
+      const tmp = box[i];
+      box[i] = box[j];
+      box[j] = tmp;
+    }
+    return box;
+  };
+  const sbox1 = genSbox();
+  const sbox2 = genSbox();
+
+  // Triple key tables + Park-Miller PRNG seed + CBC IV + Pass-2 rotation params
+  const keyLen =
+    presetLevel === "Low"
+      ? 16
+      : presetLevel === "Maximum"
+        ? 64
+        : 32;
+  const genKeyTable = () => Array.from({ length: keyLen }, () => crypto.randomBytes(1)[0]);
+  const K1 = genKeyTable();
+  const K2 = genKeyTable();
+  const K3 = genKeyTable();
+  const combinedKeyByte = (i) =>
+    (((K1[i % keyLen] + K2[i % keyLen]) % 256) ^ K3[i % keyLen]) & 255;
+
+  const saltA = (crypto.randomBytes(1)[0] % 211) + 17;
+  const saltB = (crypto.randomBytes(1)[0] % 29) + 5;
+  const saltC = (crypto.randomBytes(1)[0] % 37) + 11;
+  const saltD = (crypto.randomBytes(1)[0] % 199) + 23;
+  const rotSeed = (crypto.randomBytes(1)[0] % 7) + 1;
+  const prngSeed = (crypto.randomBytes(4).readUInt32BE(0) % 2147483000) + 123;
+  const iv = crypto.randomBytes(1)[0];
+
+  const rol8 = (x, s) => (((x << s) | (x >>> (8 - s))) & 255);
+
+  // Encode payload bytes:
+  //   Pass 1: 4-branch non-linear mix + Park-Miller PRNG + CBC chaining + S-Box 1
+  //   Pass 2: Rotating bit-shift (ROL) + rolling mask + S-Box 2
+  const rawBuf = Buffer.from(sourceLuaText, "utf8");
+  const encBytes = new Array(rawBuf.length);
+  let checksum = 0;
+  let prng = prngSeed;
+  let prev = iv;
+
+  for (let i = 0; i < rawBuf.length; i++) {
+    prng = (prng * 48271) % 2147483647;
+    const pk = prng % 256;
+    const kByte = combinedKeyByte(i);
+    const rolling = (i * saltB + saltA) & 255;
+    const branch = i % 4;
+    let mixed;
+    if (branch === 0) {
+      mixed = rawBuf[i] ^ kByte ^ rolling ^ pk;
+    } else if (branch === 1) {
+      mixed = ((rawBuf[i] + kByte) % 256) ^ rolling ^ pk;
+    } else if (branch === 2) {
+      mixed = (((rawBuf[i] ^ kByte) + rolling) % 256) ^ pk;
+    } else {
+      mixed = rawBuf[i] ^ ((kByte + rolling + pk) % 256);
+    }
+    mixed = (mixed ^ prev) & 255;
+    const p1 = sbox1[mixed];
+    prev = p1;
+
+    // Pass 2: bit-rotate + secondary mask + S-Box 2
+    const sh = ((i + rotSeed) % 7) + 1;
+    const m2 = (i * saltC + saltD) & 255;
+    const finalByte = sbox2[(rol8(p1, sh) ^ m2) & 255];
+    encBytes[i] = finalByte;
+    checksum = (checksum + finalByte * ((i % 251) + 1)) % 1000000007;
+  }
+
+  const canary = (checksum ^ wmA ^ wmB ^ wmC) % 2147483647;
+
+  // Split encrypted stream into shuffled chunks with decoy junk chunks
+  const chunkMin = compactEnvelope
+    ? 56
+    : presetLevel === "Maximum"
+      ? 24
+      : presetLevel === "Medium"
+        ? 36
+        : 52;
+  const chunkSpan = compactEnvelope
+    ? 28
+    : presetLevel === "Maximum"
+      ? 18
+      : 26;
+  const realChunks = [];
+  for (let offset = 0; offset < encBytes.length; ) {
+    const size = Math.min(
+      encBytes.length - offset,
+      chunkMin + (crypto.randomBytes(1)[0] % chunkSpan)
+    );
+    realChunks.push(encBytes.slice(offset, offset + size));
+    offset += size;
+  }
+  if (realChunks.length === 0) realChunks.push([]);
+
+  const pool = realChunks.map((data, realIdx) => ({ data, realIdx }));
+  const decoyCount = compactEnvelope
+    ? 2
+    : presetLevel === "Low"
+      ? 1
+      : presetLevel === "Maximum"
+        ? 6
+        : 3;
+  for (let d = 0; d < decoyCount; d++) {
+    const dLen = 14 + (crypto.randomBytes(1)[0] % 26);
+    const dData = Array.from({ length: dLen }, () => crypto.randomBytes(1)[0]);
+    pool.push({ data: dData, realIdx: -1 });
+  }
+  // Fisher-Yates shuffle
+  for (let i = pool.length - 1; i > 0; i--) {
+    const j = crypto.randomBytes(2).readUInt16BE(0) % (i + 1);
+    const t = pool[i];
+    pool[i] = pool[j];
+    pool[j] = t;
+  }
+  const orderMap = new Array(realChunks.length);
+  for (let i = 0; i < pool.length; i++) {
+    if (pool[i].realIdx >= 0) {
+      orderMap[pool[i].realIdx] = i + 1;
+    }
+  }
+
+  // Randomize state IDs for control-flow-flattened dispatcher
+  const stateIds = new Set();
+  const nextState = () => {
+    while (true) {
+      const id = (crypto.randomBytes(2).readUInt16BE(0) % 85000) + 1000;
+      if (!stateIds.has(id)) {
+        stateIds.add(id);
+        return id;
+      }
+    }
+  };
+  const ST_GUARD = nextState();
+  const ST_REASSEMBLE = nextState();
+  const ST_DECODE = nextState();
+  const ST_VERIFY = nextState();
+  const ST_EXEC = nextState();
+  const ST_DEAD1 = nextState();
+  const ST_DEAD2 = nextState();
+
+  const vXor = v();
+  const vRor = v();
+  const vMod = v();
+  const vGuard = v();
+  const vPool = v();
+  const vOrd = v();
+  const vBuf = v();
+  const vSb1 = v();
+  const vSb2 = v();
+  const vInv1 = v();
+  const vInv2 = v();
+  const vK1 = v();
+  const vK2 = v();
+  const vK3 = v();
+  const vSt = v();
+  const vOp = v();
+  const vLoad = v();
+  const vScore = v();
+  const vFn = v();
+  const vOk = v();
+  const vErr = v();
+  const vCs = v();
+  const vPrev = v();
+  const vPrng = v();
+  const vOut = v();
+  const vGenv = v();
+
+  const opSeed = (crypto.randomBytes(1)[0] % 50) + 7;
+  const safeReportUrl = String(reportBaseUrl || "");
+  const safeUid = String(uid || "");
+  const safeGid = String(gid || "");
+  const reportExpr =
+    safeReportUrl && safeUid && !isOuterLayer
+      ? `pcall(function() game:HttpGet(${encStr(`${safeReportUrl}/loader-report?uid=${safeUid}&gid=${safeGid}&reason=HOOK`)}) end)`
+      : `local _=${obfNum(opSeed)}`;
+
+  const poolLua = pool.map((p) => `{${p.data.join(",")}}`).join(",");
+  const keyAssignment =
+    safeKeyEsc && !isOuterLayer
+      ? `script_key=${encStr(safeKeyEsc)};local ${vGenv}=_G[${encStr("getgenv")}];if ${vGenv} then ${vGenv}()[${encStr("script_key")}]=${encStr(safeKeyEsc)} end;`
+      : "";
+
+  const stateHandlers = [
+    [
+      ST_GUARD,
+      `${vLoad},${vScore}=${vGuard}();` +
+        `if not ${vLoad} or ${vScore}>=2 then ${reportExpr};` +
+        `local _p=game and game:GetService(${encStr("Players")});` +
+        `local _lp=_p and _p[${encStr("LocalPlayer")}];` +
+        `if _lp then pcall(function() _lp[${encStr("Kick")}](_lp,${encStr("Access denied.")}) end) end;` +
+        `${vSt}=0 else ${vSt}=${obfNum(ST_REASSEMBLE)} end`
+    ],
+    [
+      ST_REASSEMBLE,
+      `if ((${vOp}*${vOp}+${vOp})%2)==1 then ${vSt}=${obfNum(ST_DEAD1)} else ` +
+        `local _j=1;for _a=1,#${vOrd} do local _c=${vPool}[${vOrd}[_a]];` +
+        `for _b=1,#_c do ${vBuf}[_j]=_c[_b];_j=_j+1 end end;` +
+        `${vPool}=nil;${vOrd}=nil;${vSt}=${obfNum(ST_DECODE)} end`
+    ],
+    [
+      ST_DECODE,
+      `for _i=1,#${vSb1} do ${vInv1}[${vSb1}[_i]]=_i-1 end;${vSb1}=nil;` +
+        `for _i=1,#${vSb2} do ${vInv2}[${vSb2}[_i]]=_i-1 end;${vSb2}=nil;` +
+        `local _kl=${obfNum(keyLen)};local _o={};` +
+        `for _i=1,#${vBuf} do local _e=${vBuf}[_i];` +
+        `${vCs}=(${vCs}+_e*(((_i-1)%251)+1))%1000000007;` +
+        `local _n=_i-1;` +
+        `local _sh=((_n+${obfNum(rotSeed)})%7)+1;` +
+        `local _m2=(_n*${obfNum(saltC)}+${obfNum(saltD)})%256;` +
+        `local _c=${vRor}(${vXor}(${vInv2}[_e] or 0,_m2),_sh);` +
+        `local _m=${vXor}(${vInv1}[_c] or 0,${vPrev});${vPrev}=_c;` +
+        `${vPrng}=(${vPrng}*48271)%2147483647;local _pk=${vPrng}%256;` +
+        `local _kb=${vXor}((${vK1}[(_n%_kl)+1]+${vK2}[(_n%_kl)+1])%256,${vK3}[(_n%_kl)+1]);` +
+        `local _rl=(_n*${obfNum(saltB)}+${obfNum(saltA)})%256;` +
+        `local _br=_n%4;local _r;` +
+        `if _br==0 then _r=${vXor}(${vXor}(${vXor}(_m,_kb),_rl),_pk) ` +
+        `elseif _br==1 then _r=${vMod}(${vXor}(${vXor}(_m,_rl),_pk)-_kb) ` +
+        `elseif _br==2 then _r=${vXor}(${vMod}(${vXor}(_m,_pk)-_rl),_kb) ` +
+        `else _r=${vXor}(_m,(_kb+_rl+_pk)%256) end;` +
+        `_o[_i]=string.char(_r) end;` +
+        `${vOut}=table.concat(_o);_o=nil;${vBuf}=nil;${vInv1}=nil;${vInv2}=nil;${vK1}=nil;${vK2}=nil;${vK3}=nil;` +
+        `${vSt}=${obfNum(ST_VERIFY)}`
+    ],
+    [
+      ST_VERIFY,
+      `local _cc=${vXor}(${vXor}(${vXor}(${vCs},${obfNum(wmA)}),${obfNum(wmB)}),${obfNum(wmC)})%2147483647;` +
+        `if _cc~=${obfNum(canary)} then ${vOut}=nil;${vSt}=0 else ${vSt}=${obfNum(ST_EXEC)} end`
+    ],
+    [
+      ST_EXEC,
+      `if ((${vOp}*${vOp}+${vOp})%2)==0 then ` +
+        `local _f=${vLoad}(${vOut},${encStr("@v6")});${vOut}=nil;` +
+        `if collectgarbage then pcall(collectgarbage,${encStr("collect")}) end;` +
+        `if _f then ${vFn}=_f;local ${vOk},${vErr}=pcall(${vFn});${vFn}=nil;end;` +
+        `${vSt}=0 else ${vSt}=${obfNum(ST_DEAD2)} end`
+    ],
+    [
+      ST_DEAD1,
+      `local _d={${Array.from({ length: 6 }, () => crypto.randomBytes(1)[0]).join(",")}};` +
+        `for _i=1,#_d do _d[_i]=nil end;${vSt}=0`
+    ],
+    [
+      ST_DEAD2,
+      `local _q=${obfNum((crypto.randomBytes(2).readUInt16BE(0) % 5000) + 100)};` +
+        `if _q<0 then ${vSt}=${obfNum(ST_REASSEMBLE)} else ${vSt}=0 end`
+    ]
+  ];
+
+  // Shuffle dispatch branch order
+  for (let i = stateHandlers.length - 1; i > 0; i--) {
+    const j = crypto.randomBytes(2).readUInt16BE(0) % (i + 1);
+    const t = stateHandlers[i];
+    stateHandlers[i] = stateHandlers[j];
+    stateHandlers[j] = t;
+  }
+
+  const dispatchBody = stateHandlers
+    .map(([id, code], idx) => `${idx === 0 ? "if" : "elseif"} ${vSt}==${id} then ${code}`)
+    .join(" ");
+
+  const stub =
+    `return(function() ` +
+    `local function ${vXor}(a,b) if bit32 and bit32.bxor then return bit32.bxor(a,b) end;local r,p=0,1;while a>0 or b>0 do local x,y=a%2,b%2;if x~=y then r=r+p end;a=(a-x)/2;b=(b-y)/2;p=p*2 end;return r end;` +
+    `local function ${vRor}(x,s) local p=2^s;local q=2^(8-s);return ((x%p)*q+math.floor(x/p))%256 end;` +
+    `local function ${vMod}(x) return ((x%256)+256)%256 end;` +
+    `local function ${vStr}(t,k,st) local o={};for i=1,#t do o[i]=string.char(${vXor}(t[i],(k+(i-1)*st)%256)) end;return table.concat(o) end;` +
+    keyAssignment +
+    `local function ${vGuard}() ` +
+    `local _s=0;local _gv=_G[${encStr("getgenv")}];` +
+    `local _ls=_G[${encStr("loadstring")}] or (_gv and _gv()[${encStr("loadstring")}]);` +
+    `if type(_ls)~=${encStr("function")} then return nil,99 end;` +
+    `local _icc=_G[${encStr("iscclosure")}] or (_gv and _gv()[${encStr("iscclosure")}]);` +
+    `if type(_icc)==${encStr("function")} then ` +
+    `local _ok,_ic=pcall(_icc,_ls);if _ok and _ic==false then _s=_s+2 end;` +
+    `local _ok2,_ic2=pcall(_icc,string.char);if _ok2 and _ic2==false then _s=_s+2 end;` +
+    `local _ok3,_ic3=pcall(_icc,table.concat);if _ok3 and _ic3==false then _s=_s+2 end end;` +
+    `local _dbg=_G[${encStr("debug")}];` +
+    `if _dbg and _dbg[${encStr("info")}] then local _ok,_src=pcall(_dbg[${encStr("info")}],_ls,${encStr("s")});` +
+    `if _ok and type(_src)==${encStr("string")} and _src~="" and _src~=${encStr("[C]")} then _s=_s+2 end end;` +
+    `local _t0=os and os.clock and os.clock() or 0;` +
+    `for _i=1,16 do pcall(_ls,${encStr("return 1")}) end;` +
+    `if os and os.clock and (os.clock()-_t0)>0.15 then _s=_s+1 end;` +
+    `return _ls,_s end;` +
+    `local ${vPool}={${poolLua}};` +
+    `local ${vOrd}={${orderMap.join(",")}};` +
+    `local ${vK1}={${K1.join(",")}};local ${vK2}={${K2.join(",")}};local ${vK3}={${K3.join(",")}};` +
+    `local ${vSb1}={${sbox1.join(",")}};local ${vSb2}={${sbox2.join(",")}};local ${vInv1}={};local ${vInv2}={};local ${vBuf}={};` +
+    `local ${vCs}=0;local ${vPrev}=${obfNum(iv)};local ${vPrng}=${obfNum(prngSeed)};` +
+    `local ${vOut}=nil;local ${vLoad}=nil;local ${vScore}=0;local ${vFn}=nil;` +
+    `local ${vOp}=${obfNum(opSeed)};local ${vSt}=${obfNum(ST_GUARD)};` +
+    `while ${vSt}~=0 do ${dispatchBody} end end;` +
+    `end)()`;
+
+  return stub;
+};
+
+const VALID_OBF_PRESETS = ["Low", "Medium", "Maximum"];
+
+const normalizeObfPreset = (raw) => {
+  const s = String(raw || "").trim();
+  if (s === "Low" || s === "Light") return "Low";
+  if (s === "Medium" || s === "Strong") return "Medium";
+  if (s === "Maximum" || s === "Extreme" || s === "Ultra") return "Maximum";
+  return "Maximum";
+};
+
 const buildProtectedVmLuaPayload = (
   sourceLuaText,
   safeKeyEsc,
@@ -242,9 +627,8 @@ const buildProtectedVmLuaPayload = (
     obfuscationOptions && obfuscationOptions.enabled !== undefined
       ? Boolean(obfuscationOptions.enabled)
       : true;
-  const presetLevel = sanitizeText(
-    (obfuscationOptions && obfuscationOptions.preset) || "Strong",
-    "Strong"
+  const presetLevel = normalizeObfPreset(
+    (obfuscationOptions && obfuscationOptions.preset) || "Maximum"
   );
 
   if (!enableObfuscation) {
@@ -257,241 +641,67 @@ const buildProtectedVmLuaPayload = (
     ].join("\n");
   }
 
-  const v = () => `_S${crypto.randomBytes(4).toString("hex")}`;
-  const vK1 = v(), vK2 = v(), vK3 = v();
-  const vSbox = v();
-  const vByteStream = v();
-  const vBitXor = v();
-  const vMod256 = v();
-  const vDecode = v();
-  const vEnvGuard = v();
-  const vLoadFn = v();
-  const vSrcBuf = v();
-  const vCompiled = v();
-  const vCompileErr = v();
-  const vRunOk = v();
-  const vRunErr = v();
-  const vScore = v();
-  const vCanaryExp = v();
+  // Layer 1: full VM v6 (Dual S-Box + 2-Pass ARX/CBC + PRNG + Per-String Salts + CFF + Anti-Hook + Canary Wipe)
+  const layer1 = buildSingleV6Layer(
+    sourceLuaText,
+    safeKeyEsc,
+    reportBaseUrl,
+    uid,
+    gid,
+    presetLevel,
+    false,
+    false
+  );
 
-  // Watermark: ties the integrity canary to uid+gid so stripping/altering
-  // the canary check (or the uid/gid strings) breaks execution instead of
-  // silently removing the trace. If a build leaks, re-hash each customer's
-  // uid:gid and compare against the embedded canary to find the source.
-  const wmSource = `${uid}:${gid}:SADO_WM_v4`;
-  const wmHash = crypto.createHash("sha256").update(wmSource).digest("hex");
-  const wmA = parseInt(wmHash.slice(0, 4), 16);
-  const wmB = parseInt(wmHash.slice(4, 8), 16);
-  const wmC = parseInt(wmHash.slice(8, 12), 16);
-
-  const sbox = Array.from({ length: 256 }, (_, idx) => idx);
-  for (let i = 255; i > 0; i--) {
-    const j = crypto.randomBytes(2).readUInt16BE(0) % (i + 1);
-    const tmp = sbox[i];
-    sbox[i] = sbox[j];
-    sbox[j] = tmp;
+  // Low & Medium: single hardened VM v6 layer (fast & light)
+  if (presetLevel === "Low" || presetLevel === "Medium") {
+    return layer1;
   }
 
-  const keyLen = presetLevel === "Light" ? 20 : presetLevel === "Maximum" ? 48 : 32;
-  const genKeyTable = () => Array.from({ length: keyLen }, () => crypto.randomBytes(1)[0]);
-  const K1 = genKeyTable();
-  const K2 = genKeyTable();
-  const K3 = genKeyTable();
-  const combinedKeyByte = (i) =>
-    (((K1[i % keyLen] + K2[i % keyLen]) % 256) ^ K3[i % keyLen]) & 255;
-
-  const saltA = (crypto.randomBytes(1)[0] % 211) + 17;
-  const saltB = (crypto.randomBytes(1)[0] % 29) + 5;
-  const saltC = (crypto.randomBytes(1)[0] % 47) + 11;
-
-  const rawBuf = Buffer.from(sourceLuaText, "utf8");
-  const encBytes = new Array(rawBuf.length);
-  let checksum = 0;
-
-  for (let i = 0; i < rawBuf.length; i++) {
-    const kByte = combinedKeyByte(i);
-    const rolling = (i * saltB + saltA) & 255;
-    const salt = presetLevel === "Light" ? 0 : ((i ^ saltC) * 13) & 255;
-    const branch = i % 4;
-    let mixed;
-    if (branch === 0) {
-      mixed = rawBuf[i] ^ kByte ^ rolling ^ salt;
-    } else if (branch === 1) {
-      mixed = ((rawBuf[i] + kByte) % 256) ^ rolling ^ salt;
-    } else if (branch === 2) {
-      mixed = (((rawBuf[i] ^ kByte) + rolling) % 256) ^ salt;
-    } else {
-      mixed = rawBuf[i] ^ ((kByte + rolling + salt) % 256);
-    }
-    mixed &= 255;
-    const finalByte = sbox[mixed];
-    encBytes[i] = finalByte;
-    checksum = (checksum + finalByte * (i + 1)) % 1000000007;
-  }
-
-  const canary = (checksum ^ wmA ^ wmB ^ wmC) % 2147483647;
-
-  const safeReportUrl = String(reportBaseUrl || "").replace(/"/g, '\\"');
-  const safeUid = String(uid || "").replace(/"/g, '\\"');
-  const safeGid = String(gid || "").replace(/"/g, '\\"');
-  const report = (reason) =>
-    safeReportUrl && safeUid
-      ? `pcall(function() game:HttpGet("${safeReportUrl}/loader-report?uid=${safeUid}&gid=${safeGid}&reason=${reason}") end)`
-      : `-- ${reason}`;
-
-  const lines = [
-    "-- Protected by SADO PROTECT VM v4 (" + presetLevel + ")",
-    "do",
-    `  script_key = "${safeKeyEsc}"`,
-    `  if getgenv then getgenv().script_key = "${safeKeyEsc}" end`,
-    `  local function ${vBitXor}(a, b)`,
-    "    if bit32 and bit32.bxor then return bit32.bxor(a, b) end",
-    "    local r, p = 0, 1",
-    "    while a > 0 or b > 0 do",
-    "      local aa, bb = a % 2, b % 2",
-    "      if aa ~= bb then r = r + p end",
-    "      a = (a - aa) / 2",
-    "      b = (b - bb) / 2",
-    "      p = p * 2",
-    "    end",
-    "    return r",
-    "  end",
-    `  local function ${vMod256}(x)`,
-    "    return ((x % 256) + 256) % 256",
-    "  end",
+  // Maximum: 3 independent nested VM v6 layers + decoy pools + multi-API anti-hook prologue
+  const layer2 = buildSingleV6Layer(
+    layer1,
     "",
-    `  local function ${vEnvGuard}()`,
-    "    local score = 0",
-    "    local _ls = loadstring or (getgenv and getgenv().loadstring)",
-    "    if type(_ls) ~= 'function' then return nil, 99 end",
-    "    if debug and debug.info then",
-    "      local ok, what = pcall(debug.info, _ls, 's')",
-    "      if ok and type(what) == 'string' and what ~= '' and what ~= '[C]' then",
-    "        local low = string.lower(what)",
-    "        if string.find(low, 'writefile', 1, true) or string.find(low, 'hook', 1, true) or string.find(low, 'dump', 1, true) or string.find(low, 'spy', 1, true) or string.find(low, 'decompile', 1, true) then",
-    "          score = score + 2",
-    "        end",
-    "      end",
-    "      if debug.getupvalue and debug.getconstants then",
-    "        local okUp = pcall(debug.getupvalue, _ls, 1)",
-    "        if okUp then score = score + 2 end",
-    "      end",
-    "    end",
-    "    if getgenv then",
-    "      local genv = getgenv()",
-    "      if rawget(genv, 'loadstring') and rawget(genv, 'loadstring') ~= loadstring then",
-    "        if debug and debug.info then",
-    "          local ok2, src2 = pcall(debug.info, rawget(genv, 'loadstring'), 's')",
-    "          if ok2 and type(src2) == 'string' and src2 ~= '' and src2 ~= '[C]' then score = score + 2 end",
-    "        end",
-    "      end",
-    "    end",
-    "    local t0 = os.clock()",
-    "    for i = 1, 40 do pcall(_ls, 'return 1') end",
-    "    local perCall = (os.clock() - t0) / 40",
-    "    if perCall > 0.0015 then score = score + 1 end",
-    "    return _ls, score",
-    "  end",
     "",
-    `  local ${vLoadFn}, ${vScore} = ${vEnvGuard}()`,
-    `  if not ${vLoadFn} or ${vScore} >= 2 then`,
-    `    ${report("HOOK_DETECTED")}`,
-    "    local _lp = game:GetService('Players').LocalPlayer",
-    "    if _lp then pcall(function() _lp:Kick('[SADO PROTECT] Anti-Dump / Hook Tampering Detected') end) end",
-    "    return",
-    "  end",
+    uid,
+    gid,
+    "Medium",
+    true,
+    true
+  );
+  const layer3 = buildSingleV6Layer(
+    layer2,
     "",
-    `  local ${vK1} = {${K1.join(",")}}`,
-    `  local ${vK2} = {${K2.join(",")}}`,
-    `  local ${vK3} = {${K3.join(",")}}`,
-    `  local ${vSbox} = {${sbox.join(",")}}`,
-    `  local ${vByteStream} = {${encBytes.join(",")}}`,
-    "  local _invSbox = {}",
-    `  for idx = 1, #${vSbox} do _invSbox[${vSbox}[idx]] = idx - 1 end`,
     "",
-    `  local ${vSrcBuf} = {}`,
-    "  local cs = 0",
-    `  local keyLen = ${keyLen}`,
-    `  for i = 1, #${vByteStream} do`,
-    `    cs = (cs + ${vByteStream}[i] * i) % 1000000007`,
-    `    local _unbox = _invSbox[${vByteStream}[i]] or 0`,
-    `    local _n = i - 1`,
-    `    local _kb = ${vBitXor}((${vK1}[(_n % keyLen) + 1] + ${vK2}[(_n % keyLen) + 1]) % 256, ${vK3}[(_n % keyLen) + 1])`,
-    `    local _rl = (_n * ${saltB} + ${saltA}) % 256`,
-    presetLevel === "Light" ? "    local _sc = 0" : `    local _sc = (${vBitXor}(_n, ${saltC}) * 13) % 256`,
-    "    local _branch = _n % 4",
-    "    local _raw",
-    "    if _branch == 0 then",
-    `      _raw = ${vBitXor}(${vBitXor}(${vBitXor}(_unbox, _kb), _rl), _sc)`,
-    "    elseif _branch == 1 then",
-    `      local _tmp = ${vBitXor}(${vBitXor}(_unbox, _rl), _sc)`,
-    `      _raw = ${vMod256}(_tmp - _kb)`,
-    "    elseif _branch == 2 then",
-    `      local _tmp = ${vBitXor}(_unbox, _sc)`,
-    `      local _tmp2 = ${vMod256}(_tmp - _rl)`,
-    `      _raw = ${vBitXor}(_tmp2, _kb)`,
-    "    else",
-    `      local _combo = (_kb + _rl + _sc) % 256`,
-    `      _raw = ${vBitXor}(_unbox, _combo)`,
-    "    end",
-    `    ${vSrcBuf}[i] = string.char(_raw)`,
-    "  end",
-    "",
-    `  local _wmA, _wmB, _wmC = ${wmA}, ${wmB}, ${wmC}`,
-    `  local ${vCanaryExp} = ${canary}`,
-    `  local _computedCanary = ${vBitXor}(${vBitXor}(${vBitXor}(cs, _wmA), _wmB), _wmC) % 2147483647`,
-    `  if _computedCanary ~= ${vCanaryExp} then`,
-    `    ${report("INTEGRITY_FAIL")}`,
-    "    return",
-    "  end",
-    "",
-    `  local ${vDecode} = table.concat(${vSrcBuf})`,
-    `  for i = 1, #${vSrcBuf} do ${vSrcBuf}[i] = nil end`,
-    `  ${vSrcBuf} = nil`,
-    "  _invSbox = nil",
-    `  local ${vCompiled}, ${vCompileErr} = ${vLoadFn}(${vDecode}, "@SADO_PROTECT_VM_V4")`,
-    `  ${vDecode} = nil`,
-    "  if collectgarbage then pcall(collectgarbage, 'collect') end",
-    `  if not ${vCompiled} then return end`,
-    "",
-    "  if task and task.spawn then",
-    `    task.spawn(function()`,
-    "      task.wait(math.random(3, 9))",
-    `      local _, lateScore = ${vEnvGuard}()`,
-    "      if lateScore >= 2 then",
-    `        ${report("LATE_HOOK_DETECTED")}`,
-    "        local _lp2 = game:GetService('Players').LocalPlayer",
-    "        if _lp2 then pcall(function() _lp2:Kick('[SADO PROTECT] Late Tamper Detected') end) end",
-    "      end",
-    "    end)",
-    "  end",
-    "",
-    `  local ${vRunOk}, ${vRunErr} = pcall(${vCompiled})`,
-    `  if not ${vRunOk} then`,
-    `    warn("[SADO PROTECT] Execution Error: " .. tostring(${vRunErr}))`,
-    "  end",
-    "end"
-  ];
-  return lines.join("\n");
+    uid,
+    gid,
+    "Low",
+    true,
+    true
+  );
+  // Anti-tamper/anti-hook outer gate (pure Lua 5.1 & Luau compatible)
+  const _g = `_${crypto.randomBytes(3).toString("hex")}`;
+  return (
+    `return(function() ` +
+    `local ${_g}=_G and (_G.iscclosure or (_G.getgenv and _G.getgenv().iscclosure));` +
+    `if type(string.char)~="function" or type(table.concat)~="function" or type(loadstring)~="function" then return end;` +
+    `if type(${_g})=="function" then local ok1,r1=pcall(${_g},loadstring);local ok2,r2=pcall(${_g},string.char);if (ok1 and r1==false) or (ok2 and r2==false) then return end end;` +
+    `${layer3} end)()`
+  );
 };
 
-const obfuscateStandaloneLuaScript = (sourceLuaText, preset = "Strong") => {
-  const cleanPreset = ["Light", "Strong", "Maximum"].includes(preset) ? preset : "Strong";
-  if (cleanPreset === "Light") {
-    return {
-      engine: "SADO VM v3 (S-Box + Anti-Hook)",
-      code: buildProtectedVmLuaPayload(
-        sourceLuaText,
-        "SADO_STANDALONE",
-        "",
-        "",
-        "",
-        { enabled: true, preset: "Light" }
-      )
-    };
-  }
+const obfuscateStandaloneLuaScript = (sourceLuaText, preset = "Maximum") => {
+  const cleanPreset = normalizeObfPreset(preset);
+  const engineMap = {
+    Low: "SADO VM v6 Low (1-Layer • Dual S-Box + String Salts)",
+    Medium: "SADO VM v6 Medium (1-Layer • 2-Pass ARX/CBC + CFF + Anti-Hook)",
+    Maximum: "SADO VM v6 Maximum (3-Layer Nested VM + Decoy Pool + Anti-Hook)"
+  };
+  const layerMap = { Low: 1, Medium: 1, Maximum: 3 };
   return {
-    engine: "SADO VM v3 (Polymorphic S-Box + Anti-Dump)",
+    engine: engineMap[cleanPreset] || engineMap.Maximum,
+    layers: layerMap[cleanPreset] || 3,
+    preset: cleanPreset,
     code: buildProtectedVmLuaPayload(
       sourceLuaText,
       "SADO_STANDALONE",
@@ -1892,6 +2102,70 @@ const buildSafeCustomId = (baseId, scriptId = "") => {
   return combined.length <= 100 ? combined : cleanBase;
 };
 
+// ================= SADO UI (Discord Components V2) =================
+// Set PANEL_STYLE=classic env to go back to the old embed panel.
+const SADO_V2_FLAG = 1 << 15; // IS_COMPONENTS_V2
+const SADO_EPHEMERAL = 64;
+const SADO_COLORS = {
+  brand: 0x8b5cf6,
+  success: 0x22c55e,
+  danger: 0xef4444,
+  warning: 0xf59e0b,
+  info: 0x3b82f6
+};
+const sadoUseV2 = () => String(process.env.PANEL_STYLE || "").toLowerCase() !== "classic";
+const sadoText = (content) => ({ type: 10, content: String(content || "").slice(0, 3900) });
+const sadoSep = (big = false) => ({ type: 14, divider: true, spacing: big ? 2 : 1 });
+const sadoGap = () => ({ type: 14, divider: false, spacing: 1 });
+const sadoBox = (accent, children) => ({
+  type: 17,
+  accent_color: accent,
+  components: children.filter(Boolean)
+});
+const sadoBtn = (customId, label, style, emoji) => {
+  const b = { type: 2, custom_id: customId, label: String(label).slice(0, 80), style };
+  if (emoji) b.emoji = { name: emoji };
+  return b;
+};
+// Ephemeral reply card: title, body lines, accent colour, optional button rows
+const sadoReply = (accent, title, body, rows = []) => {
+  if (!sadoUseV2()) {
+    const plain = `${title}\n${body}`.slice(0, 1990);
+    const data = { content: plain, flags: SADO_EPHEMERAL };
+    if (rows.length) data.components = rows;
+    return { type: 4, data };
+  }
+  return {
+    type: 4,
+    data: {
+      flags: SADO_EPHEMERAL | SADO_V2_FLAG,
+      components: [
+        sadoBox(accent, [
+          sadoText(`### ${title}`),
+          sadoSep(),
+          sadoText(body),
+          ...rows,
+          sadoText(`-# 🛡️ SADO PROTECT • <t:${Math.floor(Date.now() / 1000)}:R>`)
+        ])
+      ]
+    }
+  };
+};
+const sadoCountLicensed = (guildId, ownerDiscordId, scriptId) => {
+  try {
+    const ids = new Set();
+    for (const w of getWhitelistForGuild(guildId, ownerDiscordId) || []) {
+      if (w && w.discordId && !isKeyOrWlRecordExpired(w) && doesRecordMatchTargetScript(w.scriptId, scriptId)) ids.add(String(w.discordId));
+    }
+    for (const k of getKeysForGuild(guildId, ownerDiscordId) || []) {
+      if (k && k.claimedBy && !k.revoked && !isKeyOrWlRecordExpired(k) && doesRecordMatchTargetScript(k.scriptId, scriptId)) ids.add(String(k.claimedBy));
+    }
+    return ids.size;
+  } catch (_e) {
+    return 0;
+  }
+};
+
 const sendPanelMessageToChannel = async (
   channelId,
   guildId = "",
@@ -1915,7 +2189,8 @@ const sendPanelMessageToChannel = async (
 
   const rowsMap = new Map();
   (design.buttons || []).forEach((btn, index) => {
-    const rowIdx = Math.min(4, Math.floor(index / 5));
+    const perRow = sadoUseV2() ? 2 : 5;
+    const rowIdx = Math.min(4, Math.floor(index / perRow));
     if (!rowsMap.has(rowIdx)) rowsMap.set(rowIdx, []);
     const btnObj = {
       type: 2,
@@ -1934,24 +2209,63 @@ const sendPanelMessageToChannel = async (
     components: comps
   }));
 
-  const embed = {
-    title: selectedScript
-      ? `${design.title} • ${selectedScript.name}`.slice(0, 256)
-      : design.title.slice(0, 256),
-    description: (selectedScript
-      ? `**Selected Script:** \`${selectedScript.name}\`\n\n${design.description}`
-      : design.description
-    ).slice(0, 4000),
-    color: design.color,
-    footer: { text: design.footerText.slice(0, 2048) }
-  };
-  if (design.imageUrl) {
-    embed.image = { url: design.imageUrl };
+  if (!sadoUseV2()) {
+    const embed = {
+      title: selectedScript
+        ? `${design.title} • ${selectedScript.name}`.slice(0, 256)
+        : design.title.slice(0, 256),
+      description: (selectedScript
+        ? `**Selected Script:** \`${selectedScript.name}\`\n\n${design.description}`
+        : design.description
+      ).slice(0, 4000),
+      color: design.color,
+      footer: { text: design.footerText.slice(0, 2048) }
+    };
+    if (design.imageUrl) embed.image = { url: design.imageUrl };
+    const resClassic = await discordApiRequest(`/channels/${targetChannelId}/messages`, "POST", {
+      embeds: [embed],
+      components
+    });
+    return resClassic && resClassic.data ? resClassic.data : null;
   }
 
+  const scriptName = selectedScript ? selectedScript.name : "All Scripts";
+  const licensed = sadoCountLicensed(guildId, ownerDiscordId, selectedScript ? selectedScript.id : "");
+  const now = Math.floor(Date.now() / 1000);
+  const accent = design.color && design.color !== 3899382 ? design.color : SADO_COLORS.brand;
+
+  const children = [];
+  if (design.imageUrl) {
+    children.push({ type: 12, items: [{ media: { url: design.imageUrl } }] });
+  }
+  children.push(
+    sadoText(`# 🛡️ ${design.title}\n-# Premium script protection • Key system • HWID lock`),
+    sadoSep(),
+    sadoText(
+      `> 📦 **Script** \u2003\`${scriptName}\`\n` +
+        `> 🟢 **Status** \u2003\`Online • Undetected\`\n` +
+        `> 👥 **Licensed users** \u2003\`${licensed}\`\n` +
+        `> 🔒 **Protection** \u2003\`Obfuscated • HWID-locked\``
+    ),
+    sadoSep(),
+    sadoText(design.description),
+    sadoGap(),
+    sadoText(
+      "**How it works**\n" +
+        "`1` 🔑 **Redeem Key** — activate your license\n" +
+        "`2` 📜 **Get Script** — receive your personal loader\n" +
+        "`3` ⚙️ **Reset HWID** — moved to a new device? reset here\n" +
+        "`4` 📊 **My Stats** — check your key, time left & HWID"
+    ),
+    sadoSep(true),
+    ...components,
+    sadoSep(),
+    sadoText(`-# ${design.footerText} • Updated <t:${now}:R>`)
+  );
+
   const res = await discordApiRequest(`/channels/${targetChannelId}/messages`, "POST", {
-    embeds: [embed],
-    components
+    flags: SADO_V2_FLAG,
+    components: [sadoBox(accent, children)]
   });
   return res && res.data ? res.data : null;
 };
@@ -3194,13 +3508,16 @@ const handleDiscordInteraction = async (interaction) => {
           const missingMsg = boundScriptObj
             ? `❌ You do not have Whitelist or an active Key for **${boundScriptObj.name}**!\n• Redeem a valid key for this script or ask an admin to whitelist you for it.`
             : "❌ You are not whitelisted or do not have an active key! Ask an admin to `/whitelist` you or click **Redeem Key** first.";
-          await respondToDiscordInteraction(interactionId, interactionToken, {
-            type: 4,
-            data: {
-              content: missingMsg,
-              flags: 64
-            }
-          });
+          await respondToDiscordInteraction(
+            interactionId,
+            interactionToken,
+            sadoReply(
+              SADO_COLORS.danger,
+              "⛔ Access denied",
+              missingMsg.replace(/^❌\s*/, "") +
+                "\n\n-# Tip: press **🔑 Redeem Key** on the panel to activate your license."
+            )
+          );
           return;
         }
 
@@ -3226,30 +3543,26 @@ const handleDiscordInteraction = async (interaction) => {
         const copyCustomId = buildSafeCustomId("btn_copy_script", chosenScriptId);
         const fmBadge = freeModeGranted && !accessInfo.hasAccess ? " • 🎉 Free Mode" : "";
 
-        await respondToDiscordInteraction(interactionId, interactionToken, {
-          type: 4,
-          data: {
-            content:
-              `📜 **${built.scriptName}** (ID: \`${actorId}\`${fmBadge})\n` +
-              `\`\`\`lua\n${built.code}\n\`\`\`\n` +
-              `Click **Copy Script** below to get the raw copyable loader.`,
-            components: [
+        await respondToDiscordInteraction(
+          interactionId,
+          interactionToken,
+          sadoReply(
+            SADO_COLORS.success,
+            `📜 ${built.scriptName}${fmBadge}`,
+            `> 👤 <@${actorId}> \u2003🔑 \`${keyToPass ? keyToPass.slice(0, 9) + "•••" : "Whitelist"}\`\n\n` +
+              `\`\`\`lua\n${String(built.code).slice(0, 3200)}\n\`\`\`\n` +
+              `-# ⚠️ This loader is personal and HWID-locked. Do not share it.`,
+            [
               {
                 type: 1,
                 components: [
-                  {
-                    type: 2,
-                    custom_id: copyCustomId,
-                    label: "Copy Script",
-                    style: 1,
-                    emoji: { name: "📋" }
-                  }
+                  sadoBtn(copyCustomId, "Copy Script", 1, "📋"),
+                  sadoBtn(buildSafeCustomId("btn_stats", chosenScriptId), "My Stats", 2, "📊")
                 ]
               }
-            ],
-            flags: 64
-          }
-        });
+            ]
+          )
+        );
         return;
       }
 
@@ -3318,13 +3631,15 @@ const handleDiscordInteraction = async (interaction) => {
         );
 
         if (userWlEntries.length === 0 && userKeyEntries.length === 0) {
-          await respondToDiscordInteraction(interactionId, interactionToken, {
-            type: 4,
-            data: {
-              content: "❌ No active key or whitelist found for this script to reset HWID.",
-              flags: 64
-            }
-          });
+          await respondToDiscordInteraction(
+            interactionId,
+            interactionToken,
+            sadoReply(
+              SADO_COLORS.danger,
+              "⛔ Nothing to reset",
+              "No active key or whitelist was found for this script.\n-# Redeem a key first, then try again."
+            )
+          );
           return;
         }
 
@@ -3349,11 +3664,15 @@ const handleDiscordInteraction = async (interaction) => {
         );
 
         await respondToDiscordInteraction(interactionId, interactionToken, {
-          type: 4,
-          data: {
-            content: `⚙️ **HWID has been reset!** (ID: \`${actorId}\`)`,
-            flags: 64
-          }
+          ...sadoReply(
+            SADO_COLORS.info,
+            "⚙️ HWID reset successful",
+            `> 👤 <@${actorId}>\n> 🔁 **Total resets:** \`${Math.max(
+              0,
+              ...userWlEntries.map((x) => Number(x.resetCount || 0)),
+              ...userKeyEntries.map((x) => Number(x.resetCount || 0))
+            )}\`\n\nYour device lock was cleared. The next device that runs the script will be locked to your key.`
+          )
         });
         return;
       }
@@ -3378,6 +3697,18 @@ const handleDiscordInteraction = async (interaction) => {
           : freeModeGranted
             ? `Free Mode 🎉 (${formatFreeModeRemaining(workspaceFm)})`
             : "Inactive ❌";
+        await respondToDiscordInteraction(interactionId, interactionToken, sadoReply(
+          accessInfo.hasAccess ? SADO_COLORS.success : freeModeGranted ? SADO_COLORS.warning : SADO_COLORS.danger,
+          "📊 Your license",
+          `> 👤 **User** \u2003<@${actorId}>\n` +
+            `> 📡 **Status** \u2003${statusText}\n` +
+            `> 🔑 **Key** \u2003\`${accessInfo.activeKeyCode || (freeModeGranted ? "FREEMODE" : "None")}\`\n` +
+            `> ⏳ **Time left** \u2003${accessInfo.hasAccess ? accessInfo.durationLabel : freeModeGranted ? formatFreeModeRemaining(workspaceFm) : "None"}\n` +
+            `> 💻 **HWID** \u2003\`${boundHwid ? `${boundHwid.slice(0, 14)}...` : "Unbound"}\`\n` +
+            `> 🔁 **Resets** \u2003\`${accessInfo.resetCount}\``
+        ));
+        return;
+        // ---- old text kept below for reference (unreachable) ----
         await respondToDiscordInteraction(interactionId, interactionToken, {
           type: 4,
           data: {
@@ -4452,9 +4783,345 @@ const renderDashboardHtml = () => {
       body { flex-direction: column; }
       .sidebar { width: 100%; height: auto; position: static; }
     }
+
+    /* ====== SADO PROTECT Blue Opening / Splash Screen ====== */
+    #sadoSplashScreen {
+      position: fixed;
+      inset: 0;
+      z-index: 99999;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+      background:
+        radial-gradient(circle at 20% 25%, rgba(14, 165, 233, 0.34) 0%, transparent 45%),
+        radial-gradient(circle at 80% 75%, rgba(37, 99, 235, 0.42) 0%, transparent 48%),
+        radial-gradient(circle at 50% 50%, rgba(30, 64, 175, 0.28) 0%, transparent 65%),
+        #020617;
+      transition: opacity 0.6s cubic-bezier(.4,0,.2,1), transform 0.6s cubic-bezier(.4,0,.2,1), visibility 0.6s;
+    }
+    #sadoSplashScreen.splash-hide {
+      opacity: 0;
+      transform: scale(1.03);
+      visibility: hidden;
+      pointer-events: none;
+    }
+    .splash-grid {
+      position: absolute;
+      inset: -40%;
+      background-image:
+        linear-gradient(rgba(56, 189, 248, 0.08) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(56, 189, 248, 0.08) 1px, transparent 1px);
+      background-size: 46px 46px;
+      transform: perspective(600px) rotateX(55deg);
+      transform-origin: center 70%;
+      animation: splashGridMove 14s linear infinite;
+      mask-image: radial-gradient(circle at 50% 50%, #000 15%, transparent 72%);
+      -webkit-mask-image: radial-gradient(circle at 50% 50%, #000 15%, transparent 72%);
+    }
+    @keyframes splashGridMove {
+      from { background-position: 0 0; }
+      to { background-position: 0 46px; }
+    }
+    .splash-orb {
+      position: absolute;
+      border-radius: 50%;
+      filter: blur(70px);
+      opacity: 0.45;
+      pointer-events: none;
+      animation: splashOrbFloat 7s ease-in-out infinite alternate;
+    }
+    .splash-orb-1 {
+      width: 340px; height: 340px;
+      background: #0ea5e9;
+      top: -80px; left: -60px;
+    }
+    .splash-orb-2 {
+      width: 400px; height: 400px;
+      background: #2563eb;
+      bottom: -110px; right: -80px;
+      animation-delay: -3s;
+    }
+    @keyframes splashOrbFloat {
+      from { transform: translate(0, 0) scale(1); }
+      to { transform: translate(28px, 20px) scale(1.08); }
+    }
+    .splash-card {
+      position: relative;
+      z-index: 2;
+      width: min(460px, 92vw);
+      padding: 38px 34px 30px;
+      border-radius: 26px;
+      background: linear-gradient(160deg, rgba(11, 24, 52, 0.82) 0%, rgba(4, 11, 28, 0.9) 100%);
+      border: 1px solid rgba(56, 189, 248, 0.34);
+      box-shadow:
+        0 30px 90px rgba(2, 6, 23, 0.85),
+        0 0 60px rgba(37, 99, 235, 0.28),
+        inset 0 1px 0 rgba(186, 230, 253, 0.25);
+      backdrop-filter: blur(18px);
+      -webkit-backdrop-filter: blur(18px);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      text-align: center;
+      gap: 16px;
+    }
+    .splash-emblem-wrap {
+      position: relative;
+      width: 118px;
+      height: 118px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      margin-bottom: 2px;
+    }
+    .splash-ring {
+      position: absolute;
+      inset: 0;
+      border-radius: 50%;
+      border: 2px solid transparent;
+    }
+    .splash-ring-outer {
+      border-top-color: #38bdf8;
+      border-right-color: rgba(59, 130, 246, 0.45);
+      animation: splashSpin 3.4s linear infinite;
+      box-shadow: 0 0 24px rgba(56, 189, 248, 0.35);
+    }
+    .splash-ring-inner {
+      inset: 12px;
+      border-bottom-color: #60a5fa;
+      border-left-color: rgba(14, 165, 233, 0.6);
+      animation: splashSpinReverse 2.4s linear infinite;
+    }
+    @keyframes splashSpin {
+      from { transform: rotate(0deg); }
+      to { transform: rotate(360deg); }
+    }
+    @keyframes splashSpinReverse {
+      from { transform: rotate(360deg); }
+      to { transform: rotate(0deg); }
+    }
+    .splash-shield {
+      width: 72px;
+      height: 72px;
+      border-radius: 22px;
+      background: linear-gradient(145deg, #0ea5e9 0%, #2563eb 52%, #1d4ed8 100%);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      box-shadow:
+        0 14px 36px rgba(37, 99, 235, 0.6),
+        0 0 28px rgba(56, 189, 248, 0.5),
+        inset 0 1px 1px rgba(255, 255, 255, 0.45);
+      animation: splashPulse 2.2s ease-in-out infinite;
+    }
+    @keyframes splashPulse {
+      0%, 100% { transform: scale(1); }
+      50% { transform: scale(1.06); }
+    }
+    .splash-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 12px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: #7dd3fc;
+      background: rgba(14, 165, 233, 0.14);
+      border: 1px solid rgba(56, 189, 248, 0.34);
+    }
+    .splash-badge-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: #38bdf8;
+      box-shadow: 0 0 10px #38bdf8;
+    }
+    .splash-title {
+      font-size: 29px;
+      font-weight: 800;
+      letter-spacing: 0.06em;
+      background: linear-gradient(90deg, #f8fafc 0%, #bae6fd 48%, #60a5fa 100%);
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+      line-height: 1.1;
+    }
+    .splash-subtitle {
+      font-size: 13px;
+      color: #93b4d8;
+      max-width: 340px;
+      line-height: 1.5;
+      margin-top: -6px;
+    }
+    .splash-progress-wrap {
+      width: 100%;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      margin-top: 6px;
+    }
+    .splash-progress-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      color: #bae6fd;
+      font-weight: 600;
+    }
+    .splash-progress-track {
+      width: 100%;
+      height: 9px;
+      border-radius: 999px;
+      background: rgba(15, 23, 42, 0.9);
+      border: 1px solid rgba(59, 130, 246, 0.3);
+      overflow: hidden;
+      position: relative;
+    }
+    .splash-progress-bar {
+      height: 100%;
+      width: 0%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, #1d4ed8 0%, #2563eb 45%, #38bdf8 100%);
+      box-shadow: 0 0 18px rgba(56, 189, 248, 0.75);
+      transition: width 0.25s ease;
+    }
+    .splash-chips {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 6px;
+      margin-top: 2px;
+    }
+    .splash-chip {
+      font-size: 10.5px;
+      font-weight: 600;
+      color: #93c5fd;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: rgba(30, 64, 175, 0.28);
+      border: 1px solid rgba(96, 165, 250, 0.25);
+    }
+    .splash-skip-btn {
+      margin-top: 4px;
+      background: rgba(59, 130, 246, 0.14);
+      border: 1px solid rgba(96, 165, 250, 0.35);
+      color: #dbeafe;
+      font-size: 12px;
+      font-weight: 600;
+      padding: 8px 18px;
+      border-radius: 10px;
+      cursor: pointer;
+      transition: all 0.2s ease;
+    }
+    .splash-skip-btn:hover {
+      background: rgba(37, 99, 235, 0.42);
+      border-color: #38bdf8;
+      color: #fff;
+    }
+    /* ====== VM v6 Protection Matrix & Strength Meter ====== */
+    .obf-matrix {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 8px;
+    }
+    @media (max-width: 720px) { .obf-matrix { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    .obf-feature-chip {
+      padding: 9px 11px;
+      border-radius: 10px;
+      background: linear-gradient(160deg, rgba(14, 165, 233, 0.1), rgba(37, 99, 235, 0.08));
+      border: 1px solid rgba(56, 189, 248, 0.26);
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .obf-feature-chip strong {
+      font-size: 12px;
+      color: #e0f2fe;
+    }
+    .obf-feature-chip span {
+      font-size: 11px;
+      color: #93b4d8;
+    }
+    .obf-strength-bar-wrap {
+      padding: 11px 13px;
+      border-radius: 12px;
+      background: rgba(15, 29, 58, 0.72);
+      border: 1px solid rgba(56, 189, 248, 0.28);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .obf-strength-track {
+      width: 100%;
+      height: 7px;
+      border-radius: 999px;
+      background: rgba(2, 6, 23, 0.8);
+      overflow: hidden;
+    }
+    .obf-strength-fill {
+      height: 100%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, #2563eb, #38bdf8);
+      transition: width 0.25s ease, background 0.25s ease;
+    }
+    .obf-stats-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 2px;
+    }
+    .obf-stat-pill {
+      padding: 5px 10px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      font-weight: 600;
+      color: #bae6fd;
+      background: rgba(14, 165, 233, 0.12);
+      border: 1px solid rgba(56, 189, 248, 0.28);
+    }
   </style>
 </head>
 <body>
+  <div id="sadoSplashScreen" role="dialog" aria-label="SADO PROTECT Loading Screen">
+    <div class="splash-grid"></div>
+    <div class="splash-orb splash-orb-1"></div>
+    <div class="splash-orb splash-orb-2"></div>
+    <div class="splash-card">
+      <div class="splash-emblem-wrap">
+        <div class="splash-ring splash-ring-outer"></div>
+        <div class="splash-ring splash-ring-inner"></div>
+        <div class="splash-shield">
+          <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 2L4 5v6.09c0 5.05 3.41 9.76 8 10.91 4.59-1.15 8-5.86 8-10.91V5l-8-3z" fill="rgba(255,255,255,0.16)"/>
+            <path d="M9 12l2 2 4-4"/>
+          </svg>
+        </div>
+      </div>
+      <div class="splash-badge"><span class="splash-badge-dot"></span> VM v6 • MAXIMUM SHIELD</div>
+      <div class="splash-title">SADO PROTECT</div>
+      <div class="splash-subtitle">Next-gen Roblox script licensing, anti-hook guard &amp; triple-layer VM v6 obfuscation.</div>
+      <div class="splash-chips">
+        <span class="splash-chip">Dual S-Box</span>
+        <span class="splash-chip">2-Pass ARX/CBC</span>
+        <span class="splash-chip">Per-String Salt</span>
+        <span class="splash-chip">3-Layer VM</span>
+      </div>
+      <div class="splash-progress-wrap">
+        <div class="splash-progress-meta">
+          <span id="splashStatusText">Initializing VM v6 Engine...</span>
+          <span id="splashPercentText">0%</span>
+        </div>
+        <div class="splash-progress-track">
+          <div id="splashProgressBar" class="splash-progress-bar"></div>
+        </div>
+      </div>
+      <button id="splashSkipBtn" type="button" class="splash-skip-btn">Open Dashboard →</button>
+    </div>
+  </div>
   <aside class="sidebar">
     <div class="sidebar-top-row">
       <div class="brand-box">
@@ -4509,6 +5176,7 @@ const renderDashboardHtml = () => {
         <a id="topJoinDiscordLink" class="btn btn-primary btn-sm" href="https://discord.com/oauth2/authorize?client_id=1562080654282199121&permissions=8&scope=bot%20applications.commands" target="_blank" rel="noopener noreferrer">
           ➕ Invite Bot
         </a>
+        <button id="replaySplashBtn" type="button" class="btn btn-ghost btn-sm" title="Preview Opening Screen">✨ Splash</button>
         <button id="refreshSnapshotBtn" class="btn btn-ghost btn-sm">🔄 Refresh</button>
       </div>
     </header>
@@ -4722,14 +5390,25 @@ const renderDashboardHtml = () => {
             <div class="field-group" id="scriptObfPresetRow">
               <label for="scriptObfPresetSelect">Obfuscation Level</label>
               <select id="scriptObfPresetSelect">
-                <option value="Light">Light (Fast)</option>
-                <option value="Strong" selected>Strong (Recommended)</option>
-                <option value="Maximum">Maximum (Heavy VM)</option>
+                <option value="Low">Low (1-Layer VM v6 • Fast)</option>
+                <option value="Medium">Medium (1-Layer VM v6 • CFF + Anti-Hook)</option>
+                <option value="Maximum" selected>Maximum (3-Layer VM v6 • Anti-Deobf)</option>
               </select>
             </div>
           </div>
-          <div>
+          <div id="scriptObfStrengthBox" class="obf-strength-bar-wrap">
+            <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;">
+              <strong id="scriptObfStrengthTitle" style="color:#7dd3fc;">🛡️ VM v6 Maximum — 3-Layer Nested Protection</strong>
+              <span id="scriptObfStrengthScore" style="color:#38bdf8;font-weight:700;">100%</span>
+            </div>
+            <div class="obf-strength-track">
+              <div id="scriptObfStrengthFill" class="obf-strength-fill" style="width:100%;background:linear-gradient(90deg,#0284c7,#2563eb,#38bdf8);"></div>
+            </div>
+            <div id="scriptObfStrengthDesc" style="font-size:11.5px;color:#93b4d8;">Dual S-Box • 2-Pass ARX/CBC • Per-String Unique Salts • Heavy CFF + Dead States • Multi-API Anti-Hook • Memory Wipe</div>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
             <button id="createScriptBtn" class="btn btn-primary">Create Script</button>
+            <button id="quickObfNewScriptBtn" type="button" class="btn btn-success">⚡ Preview Obfuscated Code</button>
           </div>
         </div>
 
@@ -4774,9 +5453,9 @@ const renderDashboardHtml = () => {
               <div class="field-group" id="editScriptObfPresetRow">
                 <label for="editScriptObfPresetSelect">Obfuscation Level</label>
                 <select id="editScriptObfPresetSelect">
-                  <option value="Light">Light (Fast)</option>
-                  <option value="Strong" selected>Strong (Recommended)</option>
-                  <option value="Maximum">Maximum (Heavy VM)</option>
+                  <option value="Low">Low (1-Layer VM v6 • Fast)</option>
+                  <option value="Medium">Medium (1-Layer VM v6 • CFF + Anti-Hook)</option>
+                  <option value="Maximum" selected>Maximum (3-Layer VM v6 • Anti-Deobf)</option>
                 </select>
               </div>
             </div>
@@ -4798,15 +5477,28 @@ const renderDashboardHtml = () => {
 
       <section id="tab-obfuscation" class="tab-pane">
         <div class="card">
-          <div class="card-title">🛡️ Lua Script Obfuscator</div>
-          <div class="stat-label">Protect any Lua script with multi-layer bytecode encryption, variable randomization, and anti-loadstring hook guards.</div>
+          <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;">
+            <div>
+              <div class="card-title">🛡️ SADO VM v6 Lua Obfuscator</div>
+              <div class="stat-label">Multi-layer virtualized protection with dual polymorphic S-boxes, 2-pass ARX/CBC chaining, per-string unique salts, shuffled decoy pools, and anti-hook guards.</div>
+            </div>
+            <span class="pill pill-ok">⚡ Engine: VM v6 Maximum</span>
+          </div>
+          <div class="obf-matrix">
+            <div class="obf-feature-chip"><strong>Dual Polymorphic S-Box</strong><span>2 independent 256-byte boxes</span></div>
+            <div class="obf-feature-chip"><strong>2-Pass ARX + CBC</strong><span>PRNG stream + bit-rotation</span></div>
+            <div class="obf-feature-chip"><strong>Per-String Unique Salts</strong><span>No shared decryption key</span></div>
+            <div class="obf-feature-chip"><strong>CFF + Dead States</strong><span>Flattened shuffled dispatcher</span></div>
+            <div class="obf-feature-chip"><strong>Multi-API Anti-Hook</strong><span>iscclosure + debug.info guards</span></div>
+            <div class="obf-feature-chip"><strong>Wipe-After-Load</strong><span>Clears tables + GC before run</span></div>
+          </div>
           <div class="grid-2">
             <div class="field-group">
               <label for="obfPresetSelect">Protection Preset</label>
               <select id="obfPresetSelect">
-                <option value="Light">Light (Fast Execution)</option>
-                <option value="Strong" selected>Strong (VM + Rolling XOR + Anti-Hook)</option>
-                <option value="Maximum">Maximum (Polymorphic VM + Heavy Layers)</option>
+                <option value="Low">Low (1-Layer VM v6 • Fast)</option>
+                <option value="Medium">Medium (1-Layer VM v6 • CFF + Anti-Hook)</option>
+                <option value="Maximum" selected>Maximum (3-Layer VM v6 • Anti-Deobf)</option>
               </select>
             </div>
             <div class="field-group">
@@ -4816,16 +5508,23 @@ const renderDashboardHtml = () => {
           </div>
           <div class="field-group">
             <label for="obfSourceInput">Raw Lua Source Code</label>
-            <textarea id="obfSourceInput" style="min-height:150px;" placeholder="print('Hello from SADO PROTECT!')"></textarea>
+            <textarea id="obfSourceInput" style="min-height:145px;font-family:monospace;" placeholder="-- Paste Lua source here or click ⚡ Obfuscate on any script in Scripts tab"></textarea>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
-            <button id="runObfuscateBtn" type="button" class="btn btn-primary">⚡ Obfuscate Script</button>
+            <button id="runObfuscateBtn" type="button" class="btn btn-primary">⚡ Obfuscate with VM v6</button>
             <button id="copyObfuscatedBtn" type="button" class="btn btn-success">📋 Copy Result</button>
             <button id="downloadObfuscatedBtn" type="button" class="btn btn-ghost">⬇️ Download .lua</button>
+            <button id="clearObfuscatedBtn" type="button" class="btn btn-danger">🗑️ Clear</button>
+          </div>
+          <div id="obfStatsRow" class="obf-stats-row" style="display:none;">
+            <span class="obf-stat-pill" id="obfStatLayers">Layers: 3</span>
+            <span class="obf-stat-pill" id="obfStatInput">Input: 0 B</span>
+            <span class="obf-stat-pill" id="obfStatOutput">Output: 0 B</span>
+            <span class="obf-stat-pill" id="obfStatRatio">Expansion: 0x</span>
           </div>
           <div class="field-group">
-            <label for="obfOutputCode">Obfuscated Output <span id="obfEngineBadge" style="color:#6ee7b7;"></span></label>
-            <textarea id="obfOutputCode" readonly style="min-height:160px;font-family:monospace;" placeholder="Obfuscated Lua output will appear here..."></textarea>
+            <label for="obfOutputCode">Obfuscated Output <span id="obfEngineBadge" style="color:#38bdf8;font-weight:700;"></span></label>
+            <textarea id="obfOutputCode" readonly style="min-height:165px;font-family:monospace;" placeholder="Obfuscated VM v6 Lua output will appear here..."></textarea>
           </div>
         </div>
       </section>
@@ -5377,7 +6076,8 @@ const renderDashboardHtml = () => {
         .map(function (s) {
           const modeLabel = s.mode === "url" ? "URL" : s.mode === "file" ? "File" : "Code";
           const obfEnabled = s.obfuscationEnabled !== false;
-          const obfLabel = obfEnabled ? "ON (" + (s.obfuscationPreset || "Strong") + ")" : "OFF";
+          const _normP = (v) => (v === "Light" || v === "Low") ? "Low" : (v === "Strong" || v === "Medium") ? "Medium" : "Maximum";
+          const obfLabel = obfEnabled ? "ON (" + _normP(s.obfuscationPreset) + ")" : "OFF";
           return (
             "<tr>" +
             "<td>" +
@@ -5392,6 +6092,9 @@ const renderDashboardHtml = () => {
             escapeHtmlClient(obfLabel) +
             "</span></td>" +
             "<td style='display:flex;gap:6px;flex-wrap:wrap;'>" +
+            "<button type='button' class='btn btn-success btn-sm' data-obf-script='" +
+            escapeHtmlClient(s.id) +
+            "'>⚡ Obfuscate</button>" +
             "<button type='button' class='btn btn-primary btn-sm' data-edit-script='" +
             escapeHtmlClient(s.id) +
             "'>Update</button>" +
@@ -5425,7 +6128,7 @@ const renderDashboardHtml = () => {
               if (editObfRow) editObfRow.style.display = editObfChk.checked ? "flex" : "none";
             }
             if (editObfPreset) {
-              editObfPreset.value = foundScript.obfuscationPreset || "Strong";
+              editObfPreset.value = (foundScript.obfuscationPreset === "Light" || foundScript.obfuscationPreset === "Low") ? "Low" : (foundScript.obfuscationPreset === "Strong" || foundScript.obfuscationPreset === "Medium") ? "Medium" : "Maximum";
             }
             const editFileInp = document.getElementById("editScriptFileInput");
             if (editFileInp) editFileInp.value = "";
@@ -5435,7 +6138,30 @@ const renderDashboardHtml = () => {
         });
       });
 
-      document.querySelectorAll("[data-del-script]").forEach((btn) => {
+      document.querySelectorAll("[data-obf-script]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const targetId = btn.getAttribute("data-obf-script");
+          const foundScript = ((clientState.snapshot && clientState.snapshot.scripts) || []).find(
+            (item) => item.id === targetId
+          );
+          if (!foundScript) return;
+          const source = foundScript.code || (foundScript.url ? 'loadstring(game:HttpGet("' + foundScript.url + '"))()' : "");
+          if (!source.trim()) {
+            showToast("This script has no Lua source code to obfuscate.");
+            return;
+          }
+          const preset = (foundScript.obfuscationPreset === "Light" || foundScript.obfuscationPreset === "Low") ? "Low" : (foundScript.obfuscationPreset === "Strong" || foundScript.obfuscationPreset === "Medium") ? "Medium" : "Maximum";
+          switchTab("obfuscation");
+          const srcEl = document.getElementById("obfSourceInput");
+          const preEl = document.getElementById("obfPresetSelect");
+          if (srcEl) srcEl.value = source;
+          if (preEl) preEl.value = preset;
+          const runBtn = document.getElementById("runObfuscateBtn");
+          if (runBtn) runBtn.click();
+        });
+      });
+
+            document.querySelectorAll("[data-del-script]").forEach((btn) => {
         btn.addEventListener("click", async () => {
           try {
             await apiRequest(
@@ -5924,9 +6650,7 @@ const renderDashboardHtml = () => {
             const url = document.getElementById("scriptUrlInput").value.trim();
             const code = document.getElementById("scriptCodeInput").value;
             const obfuscationEnabled = scriptObfToggle ? scriptObfToggle.checked : true;
-            const obfuscationPreset = document.getElementById("scriptObfPresetSelect")
-              ? document.getElementById("scriptObfPresetSelect").value
-              : "Strong";
+            const obfuscationPreset = document.getElementById("scriptObfPresetSelect") ? document.getElementById("scriptObfPresetSelect").value : "Maximum";
             const fileName =
               scriptFileInput && scriptFileInput.files && scriptFileInput.files[0]
                 ? scriptFileInput.files[0].name
@@ -5985,9 +6709,7 @@ const renderDashboardHtml = () => {
             const url = document.getElementById("editScriptUrlInput").value.trim();
             const code = document.getElementById("editScriptCodeInput").value;
             const obfuscationEnabled = editScriptObfToggle ? editScriptObfToggle.checked : true;
-            const obfuscationPreset = document.getElementById("editScriptObfPresetSelect")
-              ? document.getElementById("editScriptObfPresetSelect").value
-              : "Strong";
+            const obfuscationPreset = document.getElementById("editScriptObfPresetSelect") ? document.getElementById("editScriptObfPresetSelect").value : "Maximum";
             const fileName =
               editScriptFileInput && editScriptFileInput.files && editScriptFileInput.files[0]
                 ? editScriptFileInput.files[0].name
@@ -6036,7 +6758,18 @@ const renderDashboardHtml = () => {
             document.getElementById("obfOutputCode").value = res.obfuscatedCode || "";
             const badge = document.getElementById("obfEngineBadge");
             if (badge && res.engine) badge.textContent = "(" + res.engine + ")";
-            showToast("Script obfuscated successfully!");
+            const statsRow = document.getElementById("obfStatsRow");
+            if (statsRow) {
+              const inB = res.inputBytes || code.length;
+              const outB = res.outputBytes || (res.obfuscatedCode || "").length;
+              const ratio = inB > 0 ? (outB / inB).toFixed(1) : "0";
+              document.getElementById("obfStatLayers").textContent = "Layers: " + (res.layers || 1);
+              document.getElementById("obfStatInput").textContent = "Input: " + inB.toLocaleString() + " B";
+              document.getElementById("obfStatOutput").textContent = "Output: " + outB.toLocaleString() + " B";
+              document.getElementById("obfStatRatio").textContent = "Ratio: " + ratio + "x";
+              statsRow.style.display = "flex";
+            }
+            showToast("Script obfuscated with " + (res.engine || "VM v6") + "!");
           } catch (err) {
             showToast(err.message);
           }
@@ -6191,9 +6924,138 @@ const renderDashboardHtml = () => {
       }
     };
 
+    const updateScriptStrengthUi = () => {
+      const sel = document.getElementById("scriptObfPresetSelect");
+      const toggle = document.getElementById("scriptObfuscationToggle");
+      const box = document.getElementById("scriptObfStrengthBox");
+      const title = document.getElementById("scriptObfStrengthTitle");
+      const score = document.getElementById("scriptObfStrengthScore");
+      const fill = document.getElementById("scriptObfStrengthFill");
+      const desc = document.getElementById("scriptObfStrengthDesc");
+      if (!sel || !box || !title || !score || !fill || !desc) return;
+      if (toggle && !toggle.checked) {
+        title.textContent = "⚠️ Obfuscation Disabled";
+        score.textContent = "0%";
+        fill.style.width = "4%";
+        fill.style.background = "#ef4444";
+        desc.textContent = "Raw Lua code will be served without VM v6 protection.";
+        return;
+      }
+      const meta = {
+        Low: { p: "40%", w: "40%", t: "VM v6 Low — 1-Layer Fast Shield", d: "Dual S-Box • Per-String Unique Salts • Fast Startup", c: "linear-gradient(90deg,#0369a1,#38bdf8)" },
+        Medium: { p: "75%", w: "75%", t: "VM v6 Medium — 1-Layer CFF + Anti-Hook", d: "2-Pass ARX/CBC • Shuffled Chunks • iscclosure & debug.info Guard", c: "linear-gradient(90deg,#1d4ed8,#38bdf8)" },
+        Maximum: { p: "100%", w: "100%", t: "🛡️ VM v6 Maximum — 3-Layer Nested Protection", d: "3 Independent VM Layers • 64-Byte Keys • Dual S-Box • 2-Pass ARX/CBC • 6 Decoy Pools • Heavy CFF + Dead States • Anti-Hook Gate • Memory Wipe", c: "linear-gradient(90deg,#0284c7,#2563eb,#38bdf8)" }
+      };
+      const m = meta[sel.value] || meta.Maximum;
+      title.textContent = m.t;
+      score.textContent = m.p;
+      fill.style.width = m.w;
+      fill.style.background = m.c;
+      desc.textContent = m.d;
+    };
+
+    let splashTimerId = null;
+    const runSadoSplash = (forceReplay = false) => {
+      const splash = document.getElementById("sadoSplashScreen");
+      const bar = document.getElementById("splashProgressBar");
+      const pct = document.getElementById("splashPercentText");
+      const status = document.getElementById("splashStatusText");
+      if (!splash || !bar || !pct || !status) return;
+      if (splashTimerId) {
+        clearInterval(splashTimerId);
+        splashTimerId = null;
+      }
+      if (forceReplay) splash.classList.remove("splash-hide");
+      const steps = [
+        { at: 0, text: "Initializing VM v6 Engine..." },
+        { at: 28, text: "Generating Dual Polymorphic S-Boxes..." },
+        { at: 58, text: "Verifying Anti-Hook & iscclosure Guards..." },
+        { at: 84, text: "Loading License & Scripts Dashboard..." },
+        { at: 100, text: "Ready • Protected by SADO VM v6" }
+      ];
+      let progress = 0;
+      bar.style.width = "0%";
+      pct.textContent = "0%";
+      status.textContent = steps[0].text;
+      const closeSplash = () => {
+        if (splashTimerId) { clearInterval(splashTimerId); splashTimerId = null; }
+        bar.style.width = "100%";
+        pct.textContent = "100%";
+        status.textContent = steps[steps.length - 1].text;
+        splash.classList.add("splash-hide");
+      };
+      const skipBtn = document.getElementById("splashSkipBtn");
+      if (skipBtn) skipBtn.onclick = closeSplash;
+      splashTimerId = setInterval(() => {
+        progress += Math.floor(Math.random() * 9) + 6;
+        if (progress >= 100) {
+          progress = 100;
+          bar.style.width = "100%";
+          pct.textContent = "100%";
+          status.textContent = steps[steps.length - 1].text;
+          clearInterval(splashTimerId);
+          splashTimerId = null;
+          setTimeout(() => splash.classList.add("splash-hide"), 320);
+          return;
+        }
+        bar.style.width = progress + "%";
+        pct.textContent = progress + "%";
+        for (let i = steps.length - 1; i >= 0; i--) {
+          if (progress >= steps[i].at) {
+            status.textContent = steps[i].text;
+            break;
+          }
+        }
+      }, 95);
+    };
+
     document.addEventListener("DOMContentLoaded", () => {
       bindDashboardEvents();
       refreshDashboardSnapshot();
+      updateScriptStrengthUi();
+      runSadoSplash(false);
+
+      const sel = document.getElementById("scriptObfPresetSelect");
+      if (sel) sel.addEventListener("change", updateScriptStrengthUi);
+      const tog = document.getElementById("scriptObfuscationToggle");
+      if (tog) tog.addEventListener("change", updateScriptStrengthUi);
+
+      const quickObfBtn = document.getElementById("quickObfNewScriptBtn");
+      if (quickObfBtn) {
+        quickObfBtn.onclick = () => {
+          const code = (document.getElementById("scriptCodeInput") && document.getElementById("scriptCodeInput").value) || "";
+          const url = (document.getElementById("scriptUrlInput") && document.getElementById("scriptUrlInput").value.trim()) || "";
+          const srcCode = code.trim() ? code : (url ? 'loadstring(game:HttpGet("' + url + '"))()' : "");
+          if (!srcCode.trim()) {
+            showToast("Enter Lua code or a URL first.");
+            return;
+          }
+          const preset = (document.getElementById("scriptObfPresetSelect") && document.getElementById("scriptObfPresetSelect").value) || "Maximum";
+          switchTab("obfuscation");
+          document.getElementById("obfSourceInput").value = srcCode;
+          document.getElementById("obfPresetSelect").value = preset;
+          const runBtn = document.getElementById("runObfuscateBtn");
+          if (runBtn) runBtn.click();
+        };
+      }
+
+      const clearObfBtn = document.getElementById("clearObfuscatedBtn");
+      if (clearObfBtn) {
+        clearObfBtn.onclick = () => {
+          const oIn = document.getElementById("obfSourceInput");
+          const oOut = document.getElementById("obfOutputCode");
+          const badge = document.getElementById("obfEngineBadge");
+          const sr = document.getElementById("obfStatsRow");
+          if (oIn) oIn.value = "";
+          if (oOut) oOut.value = "";
+          if (badge) badge.textContent = "";
+          if (sr) sr.style.display = "none";
+          showToast("Cleared obfuscator");
+        };
+      }
+
+      const replayBtn = document.getElementById("replaySplashBtn");
+      if (replayBtn) replayBtn.onclick = () => runSadoSplash(true);
     });
   </script>
 </body>
@@ -6811,7 +7673,7 @@ const createHttpServer = () => {
           matchedGuildId,
           {
             enabled: targetScript.obfuscationEnabled !== false,
-            preset: targetScript.obfuscationPreset || "Strong"
+            preset: normalizeObfPreset(targetScript.obfuscationPreset)
           }
         );
 
@@ -7071,9 +7933,7 @@ const createHttpServer = () => {
           sendJsonResponse(res, 400, { error: "Please enter Lua code to obfuscate." });
           return;
         }
-        const preset = ["Light", "Strong", "Maximum"].includes(body.preset)
-          ? body.preset
-          : "Strong";
+        const preset = normalizeObfPreset(body.preset);
         const result = obfuscateStandaloneLuaScript(sourceCode, preset);
         appendAuditLog(
           "OBFUSCATE_SCRIPT",
@@ -7084,7 +7944,11 @@ const createHttpServer = () => {
         sendJsonResponse(res, 200, {
           ok: true,
           obfuscatedCode: result.code,
-          engine: result.engine
+          engine: result.engine,
+          layers: result.layers || 1,
+          preset: result.preset || preset,
+          inputBytes: Buffer.byteLength(sourceCode, "utf8"),
+          outputBytes: Buffer.byteLength(result.code || "", "utf8")
         });
         return;
       }
@@ -7118,9 +7982,7 @@ const createHttpServer = () => {
         const code = typeof body.code === "string" ? body.code : "";
         const fileName = sanitizeText(body.fileName, "");
         const obfuscationEnabled = body.obfuscationEnabled !== false;
-        const obfuscationPreset = ["Light", "Strong", "Maximum"].includes(body.obfuscationPreset)
-          ? body.obfuscationPreset
-          : "Strong";
+        const obfuscationPreset = normalizeObfPreset(body.obfuscationPreset);
 
         const newScript = {
           id: `scr_${crypto.randomBytes(5).toString("hex")}`,
@@ -7190,9 +8052,9 @@ const createHttpServer = () => {
           body.obfuscationEnabled !== undefined
             ? Boolean(body.obfuscationEnabled)
             : current.obfuscationEnabled !== false;
-        const nextObfPreset = ["Light", "Strong", "Maximum"].includes(body.obfuscationPreset)
-          ? body.obfuscationPreset
-          : current.obfuscationPreset || "Strong";
+        const nextObfPreset = body.obfuscationPreset !== undefined
+          ? normalizeObfPreset(body.obfuscationPreset)
+          : normalizeObfPreset(current.obfuscationPreset);
         const updatedScript = {
           ...current,
           name: nextName,
