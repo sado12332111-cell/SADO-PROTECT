@@ -377,7 +377,7 @@ const buildSingleV6Layer = (
     checksum = (checksum + finalByte * ((i % 251) + 1)) % 1000000007;
   }
 
-  const canary = (checksum ^ wmA ^ wmB ^ wmC) % 2147483647;
+  const canary = (((checksum ^ wmA ^ wmB ^ wmC) >>> 0) % 2147483647);
 
   // Per-layer randomized Base64 alphabet (keeps 3-layer Maximum compact & executor-fast!)
   const base64Chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_".split("");
@@ -555,7 +555,7 @@ const buildSingleV6Layer = (
     ],
     [
       ST_VERIFY,
-      `local _cc=${vXor}(${vXor}(${vXor}(${vCs},${obfNum(wmA)}),${obfNum(wmB)}),${obfNum(wmC)})%2147483647;` +
+      `local _cc=(${vXor}(${vXor}(${vXor}(${vCs},${obfNum(wmA)}),${obfNum(wmB)}),${obfNum(wmC)})%4294967296)%2147483647;` +
         `if _cc~=${obfNum(canary)} then ${vOut}=nil;local _w=warn or print;if _w then pcall(_w,${encStr("[SADO PROTECT] Payload integrity mismatch.")}) end;${vSt}=0 else ${vSt}=${obfNum(ST_EXEC)} end`
     ],
     [
@@ -593,7 +593,7 @@ const buildSingleV6Layer = (
 
   const stub =
     `return(function() ` +
-    `local function ${vXor}(a,b) if bit32 and bit32.bxor then return bit32.bxor(a,b) end;local r,p=0,1;while a>0 or b>0 do local x,y=a%2,b%2;if x~=y then r=r+p end;a=(a-x)/2;b=(b-y)/2;p=p*2 end;return r end;` +
+    `local function ${vXor}(a,b) local res;if bit32 and bit32.bxor then res=bit32.bxor(a,b) else local r,p=0,1;while a>0 or b>0 do local x,y=a%2,b%2;if x~=y then r=r+p end;a=(a-x)/2;b=(b-y)/2;p=p*2 end;res=r end;return ((res%4294967296)+4294967296)%4294967296 end;` +
     `local function ${vRor}(x,s) local p=2^s;local q=2^(8-s);return ((x%p)*q+math.floor(x/p))%256 end;` +
     `local function ${vMod}(x) return ((x%256)+256)%256 end;` +
     `local function ${vStr}(t,k,st) local o={};for i=1,#t do o[i]=string.char(${vXor}(t[i],(k+(i-1)*st)%256)) end;return table.concat(o) end;` +
