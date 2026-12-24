@@ -6117,8 +6117,24 @@ const renderDashboardHtml = () => {
 
       const botPill = document.getElementById("botStatusPill");
       if (botPill) {
-        botPill.className = "pill pill-ok";
-        botPill.textContent = "● Bot: Online";
+        fetch("/health", { cache: "no-store" })
+          .then((r) => r.json())
+          .then((h) => {
+            if (h && h.gatewayReady) {
+              botPill.className = "pill pill-ok";
+              botPill.textContent = "● Bot: Online";
+            } else if (h && h.botConnected) {
+              botPill.className = "pill";
+              botPill.textContent = "● Bot: Connecting";
+            } else {
+              botPill.className = "pill pill-err";
+              botPill.textContent = "● Bot: Offline";
+            }
+          })
+          .catch(() => {
+            botPill.className = "pill pill-err";
+            botPill.textContent = "● Bot: Offline";
+          });
       }
 
       if (document.getElementById("headerGuildName")) {
