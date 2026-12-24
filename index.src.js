@@ -488,17 +488,17 @@ const buildSingleV6Layer = (
   const poolLua = pool.map((p) => `{${p.data.join(",")}}`).join(",");
   const keyAssignment =
     safeKeyEsc && !isOuterLayer
-      ? `script_key=${encStr(safeKeyEsc)};local ${vGenv}=_G[${encStr("getgenv")}];if ${vGenv} then ${vGenv}()[${encStr("script_key")}]=${encStr(safeKeyEsc)} end;`
+      ? `script_key=${encStr(safeKeyEsc)};local ${vGenv}=(type(getgenv)==${encStr("function")} and getgenv) or (_G and _G[${encStr("getgenv")}]);if ${vGenv} then pcall(function() ${vGenv}()[${encStr("script_key")}]=${encStr(safeKeyEsc)} end) end;`
       : "";
 
   const stateHandlers = [
     [
       ST_GUARD,
       `${vLoad},${vScore}=${vGuard}();` +
-        `if not ${vLoad} or ${vScore}>=2 then ${reportExpr};` +
-        `local _p=game and game:GetService(${encStr("Players")});` +
-        `local _lp=_p and _p[${encStr("LocalPlayer")}];` +
-        `if _lp then pcall(function() _lp[${encStr("Kick")}](_lp,${encStr("Access denied.")}) end) end;` +
+        `if type(${vLoad})~=${encStr("function")} then ` +
+        `local _w=warn or print;if _w then pcall(_w,${encStr("[SADO PROTECT] Executor loadstring unavailable.")}) end;` +
+        `${vSt}=0 elseif ${vScore}>=4 then ${reportExpr};` +
+        `local _w=warn or print;if _w then pcall(_w,${encStr("[SADO PROTECT] Environment integrity check failed.")}) end;` +
         `${vSt}=0 else ${vSt}=${obfNum(ST_REASSEMBLE)} end`
     ],
     [
@@ -540,9 +540,10 @@ const buildSingleV6Layer = (
     [
       ST_EXEC,
       `if ((${vOp}*${vOp}+${vOp})%2)==0 then ` +
-        `local _f=${vLoad}(${vOut},${encStr("@v6")});${vOut}=nil;` +
-        `if collectgarbage then pcall(collectgarbage,${encStr("collect")}) end;` +
-        `if _f then ${vFn}=_f;local ${vOk},${vErr}=pcall(${vFn});${vFn}=nil;end;` +
+        `local _f,_ce=${vLoad}(${vOut},${encStr("@v6")});${vOut}=nil;` +
+        `if type(_f)==${encStr("function")} then ${vFn}=_f;local ${vOk},${vErr}=pcall(${vFn});${vFn}=nil;` +
+        `if not ${vOk} then local _w=warn or print;if _w then pcall(_w,${encStr("[SADO PROTECT] Runtime error: ")}..tostring(${vErr})) end end ` +
+        `else local _w=warn or print;if _w then pcall(_w,${encStr("[SADO PROTECT] Load error: ")}..tostring(_ce)) end end;` +
         `${vSt}=0 else ${vSt}=${obfNum(ST_DEAD2)} end`
     ],
     [
@@ -577,20 +578,15 @@ const buildSingleV6Layer = (
     `local function ${vStr}(t,k,st) local o={};for i=1,#t do o[i]=string.char(${vXor}(t[i],(k+(i-1)*st)%256)) end;return table.concat(o) end;` +
     keyAssignment +
     `local function ${vGuard}() ` +
-    `local _s=0;local _gv=_G[${encStr("getgenv")}];` +
-    `local _ls=_G[${encStr("loadstring")}] or (_gv and _gv()[${encStr("loadstring")}]);` +
+    `local _s=0;` +
+    `local _gv=(type(getgenv)==${encStr("function")} and getgenv) or (_G and _G[${encStr("getgenv")}]);` +
+    `local _ge=nil;if type(_gv)==${encStr("function")} then local _ok,_r=pcall(_gv);if _ok and type(_r)==${encStr("table")} then _ge=_r end end;` +
+    `local _ls=(type(loadstring)==${encStr("function")} and loadstring)` +
+    ` or (_ge and type(_ge[${encStr("loadstring")}])==${encStr("function")} and _ge[${encStr("loadstring")}])` +
+    ` or (_G and type(_G[${encStr("loadstring")}])==${encStr("function")} and _G[${encStr("loadstring")}])` +
+    ` or (type(load)==${encStr("function")} and load);` +
     `if type(_ls)~=${encStr("function")} then return nil,99 end;` +
-    `local _icc=_G[${encStr("iscclosure")}] or (_gv and _gv()[${encStr("iscclosure")}]);` +
-    `if type(_icc)==${encStr("function")} then ` +
-    `local _ok,_ic=pcall(_icc,_ls);if _ok and _ic==false then _s=_s+2 end;` +
-    `local _ok2,_ic2=pcall(_icc,string.char);if _ok2 and _ic2==false then _s=_s+2 end;` +
-    `local _ok3,_ic3=pcall(_icc,table.concat);if _ok3 and _ic3==false then _s=_s+2 end end;` +
-    `local _dbg=_G[${encStr("debug")}];` +
-    `if _dbg and _dbg[${encStr("info")}] then local _ok,_src=pcall(_dbg[${encStr("info")}],_ls,${encStr("s")});` +
-    `if _ok and type(_src)==${encStr("string")} and _src~="" and _src~=${encStr("[C]")} then _s=_s+2 end end;` +
-    `local _t0=os and os.clock and os.clock() or 0;` +
-    `for _i=1,16 do pcall(_ls,${encStr("return 1")}) end;` +
-    `if os and os.clock and (os.clock()-_t0)>0.15 then _s=_s+1 end;` +
+    `if type(string.char)~=${encStr("function")} or type(table.concat)~=${encStr("function")} then return nil,99 end;` +
     `return _ls,_s end;` +
     `local ${vPool}={${poolLua}};` +
     `local ${vOrd}={${orderMap.join(",")}};` +
@@ -679,13 +675,13 @@ const buildProtectedVmLuaPayload = (
     true,
     true
   );
-  // Anti-tamper/anti-hook outer gate (pure Lua 5.1 & Luau compatible)
+  // Outer runtime gate (pure Lua 5.1 & Roblox Luau executor compatible)
   const _g = `_${crypto.randomBytes(3).toString("hex")}`;
   return (
     `return(function() ` +
-    `local ${_g}=_G and (_G.iscclosure or (_G.getgenv and _G.getgenv().iscclosure));` +
-    `if type(string.char)~="function" or type(table.concat)~="function" or type(loadstring)~="function" then return end;` +
-    `if type(${_g})=="function" then local ok1,r1=pcall(${_g},loadstring);local ok2,r2=pcall(${_g},string.char);if (ok1 and r1==false) or (ok2 and r2==false) then return end end;` +
+    `local ${_g}=(type(loadstring)=="function" and loadstring) or (type(getgenv)=="function" and getgenv().loadstring) or (type(load)=="function" and load);` +
+    `if type(string.char)~="function" or type(table.concat)~="function" or type(${_g})~="function" then ` +
+    `local _w=warn or print;if _w then pcall(_w,"[SADO PROTECT] Required executor globals missing.") end;return end;` +
     `${layer3} end)()`
   );
 };
