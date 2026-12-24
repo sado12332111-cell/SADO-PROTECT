@@ -379,29 +379,38 @@ const buildSingleV6Layer = (
 
   const canary = (checksum ^ wmA ^ wmB ^ wmC) % 2147483647;
 
-  // Split encrypted stream into shuffled chunks with decoy junk chunks
-  const chunkMin = compactEnvelope
-    ? 56
-    : presetLevel === "Maximum"
-      ? 24
-      : presetLevel === "Medium"
-        ? 36
-        : 52;
-  const chunkSpan = compactEnvelope
-    ? 28
-    : presetLevel === "Maximum"
-      ? 18
-      : 26;
-  const realChunks = [];
-  for (let offset = 0; offset < encBytes.length; ) {
-    const size = Math.min(
-      encBytes.length - offset,
-      chunkMin + (crypto.randomBytes(1)[0] % chunkSpan)
-    );
-    realChunks.push(encBytes.slice(offset, offset + size));
-    offset += size;
+  // Per-layer randomized Base64 alphabet (keeps 3-layer Maximum compact & executor-fast!)
+  const base64Chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_".split("");
+  for (let i = base64Chars.length - 1; i > 0; i--) {
+    const j = crypto.randomBytes(2).readUInt16BE(0) % (i + 1);
+    const tmp = base64Chars[i];
+    base64Chars[i] = base64Chars[j];
+    base64Chars[j] = tmp;
   }
-  if (realChunks.length === 0) realChunks.push([]);
+  const b64Alphabet = base64Chars.join("");
+  const encodeB64Custom = (bytes) => {
+    let out = "";
+    for (let i = 0; i < bytes.length; i += 3) {
+      const a = bytes[i];
+      const b = i + 1 < bytes.length ? bytes[i + 1] : 0;
+      const c = i + 2 < bytes.length ? bytes[i + 2] : 0;
+      out += base64Chars[a >> 2];
+      out += base64Chars[((a & 3) << 4) | (b >> 4)];
+      if (i + 1 < bytes.length) out += base64Chars[((b & 15) << 2) | (c >> 6)];
+      if (i + 2 < bytes.length) out += base64Chars[c & 63];
+    }
+    return out;
+  };
+
+  // Split encrypted stream into shuffled string chunks with decoy junk chunks
+  const chunkCountTarget = compactEnvelope ? 4 : presetLevel === "Maximum" ? 12 : presetLevel === "Medium" ? 8 : 5;
+  const rawChunkSize = Math.max(24, Math.ceil(encBytes.length / chunkCountTarget));
+  const alignedChunkSize = Math.ceil(rawChunkSize / 3) * 3;
+  const realChunks = [];
+  for (let offset = 0; offset < encBytes.length; offset += alignedChunkSize) {
+    realChunks.push(encodeB64Custom(encBytes.slice(offset, offset + alignedChunkSize)));
+  }
+  if (realChunks.length === 0) realChunks.push("");
 
   const pool = realChunks.map((data, realIdx) => ({ data, realIdx }));
   const decoyCount = compactEnvelope
@@ -409,12 +418,12 @@ const buildSingleV6Layer = (
     : presetLevel === "Low"
       ? 1
       : presetLevel === "Maximum"
-        ? 6
-        : 3;
+        ? 4
+        : 2;
   for (let d = 0; d < decoyCount; d++) {
-    const dLen = 14 + (crypto.randomBytes(1)[0] % 26);
+    const dLen = 24 + (crypto.randomBytes(1)[0] % 36);
     const dData = Array.from({ length: dLen }, () => crypto.randomBytes(1)[0]);
-    pool.push({ data: dData, realIdx: -1 });
+    pool.push({ data: encodeB64Custom(dData), realIdx: -1 });
   }
   // Fisher-Yates shuffle
   for (let i = pool.length - 1; i > 0; i--) {
@@ -485,7 +494,8 @@ const buildSingleV6Layer = (
       ? `pcall(function() game:HttpGet(${encStr(`${safeReportUrl}/loader-report?uid=${safeUid}&gid=${safeGid}&reason=HOOK`)}) end)`
       : `local _=${obfNum(opSeed)}`;
 
-  const poolLua = pool.map((p) => `{${p.data.join(",")}}`).join(",");
+  const vB64 = v();
+  const poolLua = pool.map((p) => `"${p.data}"`).join(",");
   const keyAssignment =
     safeKeyEsc && !isOuterLayer
       ? `script_key=${encStr(safeKeyEsc)};local ${vGenv}=(type(getgenv)==${encStr("function")} and getgenv) or (_G and _G[${encStr("getgenv")}]);if ${vGenv} then pcall(function() ${vGenv}()[${encStr("script_key")}]=${encStr(safeKeyEsc)} end) end;`
@@ -504,9 +514,20 @@ const buildSingleV6Layer = (
     [
       ST_REASSEMBLE,
       `if ((${vOp}*${vOp}+${vOp})%2)==1 then ${vSt}=${obfNum(ST_DEAD1)} else ` +
-        `local _j=1;for _a=1,#${vOrd} do local _c=${vPool}[${vOrd}[_a]];` +
-        `for _b=1,#_c do ${vBuf}[_j]=_c[_b];_j=_j+1 end end;` +
-        `${vPool}=nil;${vOrd}=nil;${vSt}=${obfNum(ST_DECODE)} end`
+        `local _bm={};for _i=1,#${vB64} do _bm[string.byte(${vB64},_i)]=_i-1 end;` +
+        `local _parts={};for _a=1,#${vOrd} do _parts[_a]=${vPool}[${vOrd}[_a]] end;` +
+        `local _raw=table.concat(_parts);_parts=nil;${vPool}=nil;${vOrd}=nil;` +
+        `local _j=1;local _rl=#_raw;local _p=1;` +
+        `while _p<=_rl do ` +
+        `local _c1=_bm[string.byte(_raw,_p)] or 0;` +
+        `local _c2=_bm[string.byte(_raw,_p+1)] or 0;` +
+        `local _b3=_p+2<=_rl and string.byte(_raw,_p+2) or nil;` +
+        `local _b4=_p+3<=_rl and string.byte(_raw,_p+3) or nil;` +
+        `${vBuf}[_j]=_c1*4+math.floor(_c2/16);_j=_j+1;` +
+        `if _b3 then local _c3=_bm[_b3] or 0;${vBuf}[_j]=(_c2%16)*16+math.floor(_c3/4);_j=_j+1;` +
+        `if _b4 then local _c4=_bm[_b4] or 0;${vBuf}[_j]=(_c3%4)*64+_c4;_j=_j+1 end end;` +
+        `_p=_p+4 end;_raw=nil;_bm=nil;${vB64}=nil;` +
+        `${vSt}=${obfNum(ST_DECODE)} end`
     ],
     [
       ST_DECODE,
@@ -535,7 +556,7 @@ const buildSingleV6Layer = (
     [
       ST_VERIFY,
       `local _cc=${vXor}(${vXor}(${vXor}(${vCs},${obfNum(wmA)}),${obfNum(wmB)}),${obfNum(wmC)})%2147483647;` +
-        `if _cc~=${obfNum(canary)} then ${vOut}=nil;${vSt}=0 else ${vSt}=${obfNum(ST_EXEC)} end`
+        `if _cc~=${obfNum(canary)} then ${vOut}=nil;local _w=warn or print;if _w then pcall(_w,${encStr("[SADO PROTECT] Payload integrity mismatch.")}) end;${vSt}=0 else ${vSt}=${obfNum(ST_EXEC)} end`
     ],
     [
       ST_EXEC,
@@ -588,7 +609,7 @@ const buildSingleV6Layer = (
     `if type(_ls)~=${encStr("function")} then return nil,99 end;` +
     `if type(string.char)~=${encStr("function")} or type(table.concat)~=${encStr("function")} then return nil,99 end;` +
     `return _ls,_s end;` +
-    `local ${vPool}={${poolLua}};` +
+    `local ${vB64}="${b64Alphabet}";local ${vPool}={${poolLua}};` +
     `local ${vOrd}={${orderMap.join(",")}};` +
     `local ${vK1}={${K1.join(",")}};local ${vK2}={${K2.join(",")}};local ${vK3}={${K3.join(",")}};` +
     `local ${vSb1}={${sbox1.join(",")}};local ${vSb2}={${sbox2.join(",")}};local ${vInv1}={};local ${vInv2}={};local ${vBuf}={};` +
@@ -7454,10 +7475,21 @@ const createHttpServer = () => {
         // executor API (isfolder/makefolder), which is also one less thing
         // that can be missing on a given executor. Same client-id behavior.
         const stubCode = [
-          'local k=(getgenv and getgenv().script_key)or script_key or""',
-          'local c="" pcall(function() if isfile("sp_id.txt")then c=readfile("sp_id.txt")else ' +
-            'c=game:GetService("HttpService"):GenerateGUID(false) writefile("sp_id.txt",c)end end)',
-          `loadstring(game:HttpGet("${runUrl}?key="..k.."&clientid="..c))()`
+          'local _w=warn or print',
+          'local function _tr(s) return tostring(s or ""):gsub("^%s+",""):gsub("%s+$","") end',
+          'local function _ue(s) return _tr(s):gsub("([^%w%-_%.~])",function(ch) return string.format("%%%02X",string.byte(ch)) end) end',
+          'local k=_tr((type(getgenv)=="function" and getgenv().script_key) or script_key or "")',
+          'local c="" pcall(function() if type(isfile)=="function" and isfile("sp_id.txt") then c=_tr(readfile("sp_id.txt")) end end)',
+          'if c=="" then pcall(function() c=game:GetService("HttpService"):GenerateGUID(false) if type(writefile)=="function" then writefile("sp_id.txt",c) end end) end',
+          `local _url="${runUrl}?key=".._ue(k).."&clientid=".._ue(c)`,
+          'local _ok,_body=pcall(function() return game:HttpGet(_url) end)',
+          'if not _ok or type(_body)~="string" or #_body==0 then if _w then pcall(_w,"[SADO PROTECT] Failed to fetch script: "..tostring(_body)) end return end',
+          'local _ls=(type(loadstring)=="function" and loadstring) or (type(getgenv)=="function" and getgenv().loadstring) or (type(load)=="function" and load)',
+          'if type(_ls)~="function" then if _w then pcall(_w,"[SADO PROTECT] Executor loadstring unavailable.") end return end',
+          'local _fn,_err=_ls(_body)',
+          'if type(_fn)~="function" then if _w then pcall(_w,"[SADO PROTECT] Compile error: "..tostring(_err)) end return end',
+          'local _rok,_rerr=pcall(_fn)',
+          'if not _rok and _w then pcall(_w,"[SADO PROTECT] Runtime error: "..tostring(_rerr)) end'
         ].join("\n");
         res.end(stubCode);
         return;
