@@ -36,7 +36,8 @@ const BACKUP_STATE_FILE = path.join(DATA_DIR, "arx_auth_state.backup.json");
 // inert: no network calls, behavior is identical to before.
 const UPSTASH_URL = String(process.env.UPSTASH_REDIS_REST_URL || "").trim().replace(/\/$/, "");
 const UPSTASH_TOKEN = String(process.env.UPSTASH_REDIS_REST_TOKEN || "").trim();
-const UPSTASH_STATE_KEY = "sado_protect_state_v1";
+const STATE_SCHEMA_VERSION = "v12-clean-1";
+const UPSTASH_STATE_KEY = "sado_protect_state_v2";
 const remoteStateConfigured = () => Boolean(UPSTASH_URL && UPSTASH_TOKEN);
 
 const fetchRemoteState = async () => {
@@ -495,7 +496,7 @@ const buildSingleV6Layer = (
       : `local _=${obfNum(opSeed)}`;
 
   const vB64 = v();
-  const poolLua = pool.map((p) => `"${p.data}"`).join(",");
+  const poolLua = pool.map((p) => `"${p.data}"`).join(",\n");
   const keyAssignment =
     safeKeyEsc && !isOuterLayer
       ? `script_key=${encStr(safeKeyEsc)};local ${vGenv}=(type(getgenv)==${encStr("function")} and getgenv) or (_G and _G[${encStr("getgenv")}]);if ${vGenv} then pcall(function() ${vGenv}()[${encStr("script_key")}]=${encStr(safeKeyEsc)} end) end;`
@@ -514,17 +515,17 @@ const buildSingleV6Layer = (
     [
       ST_REASSEMBLE,
       `if ((${vOp}*${vOp}+${vOp})%2)==1 then ${vSt}=${obfNum(ST_DEAD1)} else ` +
-        `local _bm={};for _i=1,#${vB64} do _bm[string.byte(${vB64},_i)]=_i-1 end;` +
+        `local _bm={};for _i=1,#${vB64} do _bm[_sb(${vB64},_i)]=_i-1 end;` +
         `local _parts={};for _a=1,#${vOrd} do _parts[_a]=${vPool}[${vOrd}[_a]] end;` +
-        `local _raw=table.concat(_parts);_parts=nil;${vPool}=nil;${vOrd}=nil;` +
+        `local _raw=_tc(_parts);_parts=nil;${vPool}=nil;${vOrd}=nil;` +
         `local _j=1;local _rl=#_raw;local _p=1;` +
         `while _p<=_rl do ` +
-        `local _c1=_bm[string.byte(_raw,_p)] or 0;` +
-        `local _c2=_bm[string.byte(_raw,_p+1)] or 0;` +
-        `local _b3=_p+2<=_rl and string.byte(_raw,_p+2) or nil;` +
-        `local _b4=_p+3<=_rl and string.byte(_raw,_p+3) or nil;` +
-        `${vBuf}[_j]=_c1*4+math.floor(_c2/16);_j=_j+1;` +
-        `if _b3 then local _c3=_bm[_b3] or 0;${vBuf}[_j]=(_c2%16)*16+math.floor(_c3/4);_j=_j+1;` +
+        `local _c1=_bm[_sb(_raw,_p)] or 0;` +
+        `local _c2=_bm[_sb(_raw,_p+1)] or 0;` +
+        `local _b3=_p+2<=_rl and _sb(_raw,_p+2) or nil;` +
+        `local _b4=_p+3<=_rl and _sb(_raw,_p+3) or nil;` +
+        `${vBuf}[_j]=_c1*4+_mf(_c2/16);_j=_j+1;` +
+        `if _b3 then local _c3=_bm[_b3] or 0;${vBuf}[_j]=(_c2%16)*16+_mf(_c3/4);_j=_j+1;` +
         `if _b4 then local _c4=_bm[_b4] or 0;${vBuf}[_j]=(_c3%4)*64+_c4;_j=_j+1 end end;` +
         `_p=_p+4 end;_raw=nil;_bm=nil;${vB64}=nil;` +
         `${vSt}=${obfNum(ST_DECODE)} end`
@@ -533,8 +534,8 @@ const buildSingleV6Layer = (
       ST_DECODE,
       `for _i=1,#${vSb1} do ${vInv1}[${vSb1}[_i]]=_i-1 end;${vSb1}=nil;` +
         `for _i=1,#${vSb2} do ${vInv2}[${vSb2}[_i]]=_i-1 end;${vSb2}=nil;` +
-        `local _kl=${obfNum(keyLen)};local _o={};` +
-        `for _i=1,#${vBuf} do local _e=${vBuf}[_i];` +
+        `local _kl=${obfNum(keyLen)};local _bl=#${vBuf};local _o=(_tcr and _tcr(_bl)) or {};` +
+        `for _i=1,_bl do local _e=${vBuf}[_i];` +
         `${vCs}=(${vCs}+_e*(((_i-1)%251)+1))%1000000007;` +
         `local _n=_i-1;` +
         `local _sh=((_n+${obfNum(rotSeed)})%7)+1;` +
@@ -549,22 +550,22 @@ const buildSingleV6Layer = (
         `elseif _br==1 then _r=${vMod}(${vXor}(${vXor}(_m,_rl),_pk)-_kb) ` +
         `elseif _br==2 then _r=${vXor}(${vMod}(${vXor}(_m,_pk)-_rl),_kb) ` +
         `else _r=${vXor}(_m,(_kb+_rl+_pk)%256) end;` +
-        `_o[_i]=string.char(_r) end;` +
-        `${vOut}=table.concat(_o);_o=nil;${vBuf}=nil;${vInv1}=nil;${vInv2}=nil;${vK1}=nil;${vK2}=nil;${vK3}=nil;` +
+        `_o[_i]=_sc(_r) end;` +
+        `${vOut}=_tc(_o);_o=nil;${vBuf}=nil;${vInv1}=nil;${vInv2}=nil;${vK1}=nil;${vK2}=nil;${vK3}=nil;` +
         `${vSt}=${obfNum(ST_VERIFY)}`
     ],
     [
       ST_VERIFY,
       `local _cc=${vXor}(${vXor}(${vXor}(${vCs},${obfNum(wmA)}),${obfNum(wmB)}),${obfNum(wmC)})%2147483647;` +
-        `if _cc~=${obfNum(canary)} then ${vOut}=nil;local _w=warn or print;if _w then pcall(_w,${encStr("[SADO PROTECT] Payload integrity mismatch.")}) end;${vSt}=0 else ${vSt}=${obfNum(ST_EXEC)} end`
+        `if _cc~=${obfNum(canary)} then ${vOut}=nil;local _w=warn or print;if _w then pcall(_w,${encStr("[SADO PROTECT v12] Payload integrity mismatch.")}) end;${vSt}=0 else ${vSt}=${obfNum(ST_EXEC)} end`
     ],
     [
       ST_EXEC,
       `if ((${vOp}*${vOp}+${vOp})%2)==0 then ` +
         `local _f,_ce=${vLoad}(${vOut});${vOut}=nil;` +
         `if type(_f)==${encStr("function")} then ${vFn}=_f;local ${vOk},${vErr}=pcall(${vFn});${vFn}=nil;` +
-        `if not ${vOk} then local _w=warn or print;if _w then pcall(_w,${encStr("[SADO PROTECT] Runtime error: ")}..tostring(${vErr})) end end ` +
-        `else local _w=warn or print;if _w then pcall(_w,${encStr("[SADO PROTECT] Load error: ")}..tostring(_ce)) end end;` +
+        `if not ${vOk} then local _w=warn or print;if _w then pcall(_w,${encStr("[SADO PROTECT v12] Runtime error: ")}..tostring(${vErr})) end end ` +
+        `else local _w=warn or print;if _w then pcall(_w,${encStr("[SADO PROTECT v12] Load error: ")}..tostring(_ce)) end end;` +
         `${vSt}=0 else ${vSt}=${obfNum(ST_DEAD2)} end`
     ],
     [
@@ -592,31 +593,32 @@ const buildSingleV6Layer = (
     .join(" ");
 
   const stub =
-    `return(function() ` +
-    `local function ${vXor}(a,b) if bit32 and bit32.bxor then return bit32.bxor(a,b) end;local r,p=0,1;while a>0 or b>0 do local x,y=a%2,b%2;if x~=y then r=r+p end;a=(a-x)/2;b=(b-y)/2;p=p*2 end;return r end;` +
-    `local function ${vRor}(x,s) local p=2^s;local q=2^(8-s);return ((x%p)*q+math.floor(x/p))%256 end;` +
-    `local function ${vMod}(x) return ((x%256)+256)%256 end;` +
-    `local function ${vStr}(t,k,st) local o={};for i=1,#t do o[i]=string.char(${vXor}(t[i],(k+(i-1)*st)%256)) end;return table.concat(o) end;` +
-    keyAssignment +
+    `return(function()\n` +
+    `local _bx=(bit32 and bit32.bxor) or nil;local _sb=string.byte;local _sc=string.char;local _mf=math.floor;local _tc=table.concat;local _tcr=table.create;\n` +
+    `local function ${vXor}(a,b) if _bx then return _bx(a,b) end;local r,p=0,1;while a>0 or b>0 do local x,y=a%2,b%2;if x~=y then r=r+p end;a=(a-x)/2;b=(b-y)/2;p=p*2 end;return r end;\n` +
+    `local function ${vRor}(x,s) local p=2^s;local q=2^(8-s);return ((x%p)*q+_mf(x/p))%256 end;\n` +
+    `local function ${vMod}(x) return ((x%256)+256)%256 end;\n` +
+    `local function ${vStr}(t,k,st) local o={};for i=1,#t do o[i]=_sc(${vXor}(t[i],(k+(i-1)*st)%256)) end;return _tc(o) end;\n` +
+    keyAssignment + `\n` +
     `local function ${vGuard}() ` +
     `local _s=0;` +
-    `local _gv=(type(getgenv)==${encStr("function")} and getgenv) or (_G and _G[${encStr("getgenv")}]);` +
-    `local _ge=nil;if type(_gv)==${encStr("function")} then local _ok,_r=pcall(_gv);if _ok and type(_r)==${encStr("table")} then _ge=_r end end;` +
+    `local _okg,_ge=pcall(function() return type(getgenv)==${encStr("function")} and getgenv() or nil end);` +
+    `if not _okg or type(_ge)~=${encStr("table")} then _ge=nil end;` +
     `local _ls=(type(loadstring)==${encStr("function")} and loadstring)` +
     ` or (_ge and type(_ge[${encStr("loadstring")}])==${encStr("function")} and _ge[${encStr("loadstring")}])` +
     ` or (_G and type(_G[${encStr("loadstring")}])==${encStr("function")} and _G[${encStr("loadstring")}])` +
     ` or (type(load)==${encStr("function")} and load);` +
     `if type(_ls)~=${encStr("function")} then return nil,99 end;` +
-    `if type(string.char)~=${encStr("function")} or type(table.concat)~=${encStr("function")} then return nil,99 end;` +
-    `return _ls,_s end;` +
-    `local ${vB64}="${b64Alphabet}";local ${vPool}={${poolLua}};` +
-    `local ${vOrd}={${orderMap.join(",")}};` +
-    `local ${vK1}={${K1.join(",")}};local ${vK2}={${K2.join(",")}};local ${vK3}={${K3.join(",")}};` +
-    `local ${vSb1}={${sbox1.join(",")}};local ${vSb2}={${sbox2.join(",")}};local ${vInv1}={};local ${vInv2}={};local ${vBuf}={};` +
-    `local ${vCs}=0;local ${vPrev}=${obfNum(iv)};local ${vPrng}=${obfNum(prngSeed)};` +
-    `local ${vOut}=nil;local ${vLoad}=nil;local ${vScore}=0;local ${vFn}=nil;` +
-    `local ${vOp}=${obfNum(opSeed)};local ${vSt}=${obfNum(ST_GUARD)};` +
-    `while ${vSt}~=0 do ${dispatchBody} end end;` +
+    `if type(_sc)~=${encStr("function")} or type(_tc)~=${encStr("function")} then return nil,99 end;` +
+    `return _ls,_s end;\n` +
+    `local ${vB64}="${b64Alphabet}";\nlocal ${vPool}={\n${poolLua}\n};\n` +
+    `local ${vOrd}={${orderMap.join(",")}};\n` +
+    `local ${vK1}={${K1.join(",")}};local ${vK2}={${K2.join(",")}};local ${vK3}={${K3.join(",")}};\n` +
+    `local ${vSb1}={${sbox1.join(",")}};local ${vSb2}={${sbox2.join(",")}};local ${vInv1}={};local ${vInv2}={};local ${vBuf}={};\n` +
+    `local ${vCs}=0;local ${vPrev}=${obfNum(iv)};local ${vPrng}=${obfNum(prngSeed)};\n` +
+    `local ${vOut}=nil;local ${vLoad}=nil;local ${vScore}=0;local ${vFn}=nil;\n` +
+    `local ${vOp}=${obfNum(opSeed)};local ${vSt}=${obfNum(ST_GUARD)};\n` +
+    `while ${vSt}~=0 do ${dispatchBody} end end;\n` +
     `end)()`;
 
   return stub;
@@ -700,7 +702,8 @@ const buildProtectedVmLuaPayload = (
   const _g = `_${crypto.randomBytes(3).toString("hex")}`;
   return (
     `return(function() ` +
-    `local ${_g}=(type(loadstring)=="function" and loadstring) or (type(getgenv)=="function" and getgenv().loadstring) or (type(load)=="function" and load);` +
+    `local _okg,_ge=pcall(function() return type(getgenv)=="function" and getgenv() or nil end);` +
+    `local ${_g}=(type(loadstring)=="function" and loadstring) or (_okg and type(_ge)=="table" and type(_ge.loadstring)=="function" and _ge.loadstring) or (type(load)=="function" and load);` +
     `if type(string.char)~="function" or type(table.concat)~="function" or type(${_g})~="function" then ` +
     `local _w=warn or print;if _w then pcall(_w,"[SADO PROTECT] Required executor globals missing.") end;return end;` +
     `${layer3} end)()`
@@ -787,11 +790,21 @@ const loadInitialAppState = () => {
     blacklist: [],
     tenants: {},
     apiKeys: [],
+    stateSchemaVersion: STATE_SCHEMA_VERSION,
     panelDesign: normalizePanelDesign(DEFAULT_PANEL_DESIGN),
     auditLogs: []
   };
 
   const parsed = readStateFileSafe(STATE_FILE) || readStateFileSafe(BACKUP_STATE_FILE);
+  if (parsed && parsed.stateSchemaVersion !== STATE_SCHEMA_VERSION) {
+    console.log(`[state-reset] stale disk state schema (${parsed.stateSchemaVersion || "none"}) != ${STATE_SCHEMA_VERSION}; starting fresh`);
+    try {
+      const clean = JSON.stringify(baseState, null, 2);
+      fs.writeFileSync(STATE_FILE, clean, "utf8");
+      fs.writeFileSync(BACKUP_STATE_FILE, clean, "utf8");
+    } catch (_e) {}
+    return baseState;
+  }
   if (parsed) {
     const merged = {
       ...baseState,
@@ -2058,7 +2071,7 @@ const getScriptContentForUser = (
   const stubUrl = `${baseUrl}/files/v4/loaders/${stubHash}.lua`;
   const safeStubUrl = stubUrl.replace(/"/g, '\\"');
 
-  const brandedLoaderCode = `script_key="${safeKey}";\nif getgenv then getgenv().script_key="${safeKey}" end\nloadstring(game:HttpGet("${safeStubUrl}"))()`;
+  const brandedLoaderCode = `script_key="${safeKey}";\npcall(function() getgenv().script_key="${safeKey}" end);\nloadstring(game:HttpGet("${safeStubUrl}"))()`;
 
   return {
     scriptId: scriptIdForUrl,
@@ -4512,7 +4525,7 @@ const startDiscordGatewayListener = () => {
 };
 
 const getBaseUrlFromRequest = (req) => {
-  const proto = sanitizeText(req.headers["x-forwarded-proto"], "https");
+  const proto = sanitizeText(req.headers["x-forwarded-proto"], "https").split(",")[0].trim() || "https";
   const host = sanitizeText(
     req.headers["x-forwarded-host"] || req.headers.host,
     `localhost:${PORT}`
@@ -5907,6 +5920,15 @@ const renderDashboardHtml = () => {
             </div>
           </div>
         </div>
+
+        <div class="card" style="margin-top:16px;border-color:rgba(239,68,68,0.35);">
+          <div class="card-title">🧹 Reset / Wipe Data</div>
+          <p style="color:var(--muted);font-size:13px;margin:0 0 12px 0;">Clear stuck whitelist, keys, and HWID locks immediately (saves to disk and Upstash), or wipe everything and start fresh.</p>
+          <div style="display:flex;gap:10px;flex-wrap:wrap;">
+            <button id="clearAccessStateBtn" type="button" class="btn btn-secondary">Clear Whitelist, Keys &amp; HWID</button>
+            <button id="resetAllStateBtn" type="button" class="btn btn-danger">Reset All Data</button>
+          </div>
+        </div>
       </section>
     </main>
   </div>
@@ -7289,6 +7311,32 @@ const renderDashboardHtml = () => {
         };
       }
 
+      const clearAccessStateBtn = document.getElementById("clearAccessStateBtn");
+      if (clearAccessStateBtn) {
+        clearAccessStateBtn.onclick = async () => {
+          if (!confirm("Clear all whitelist entries, keys, blacklist, and HWID locks? Scripts will be kept.")) return;
+          try {
+            await apiRequest("/api/admin/reset-state", "POST", { mode: "access" });
+            showToast("Whitelist, keys & HWID cleared!");
+            await refreshSnapshot();
+          } catch (err) {
+            showToast(err.message || "Failed to clear access data");
+          }
+        };
+      }
+      const resetAllStateBtn = document.getElementById("resetAllStateBtn");
+      if (resetAllStateBtn) {
+        resetAllStateBtn.onclick = async () => {
+          if (!confirm("Reset EVERYTHING (whitelist, keys, blacklist, scripts, HWID locks)?")) return;
+          try {
+            await apiRequest("/api/admin/reset-state", "POST", { mode: "all" });
+            showToast("All data reset to clean state!");
+            await refreshSnapshot();
+          } catch (err) {
+            showToast(err.message || "Failed to reset data");
+          }
+        };
+      }
     });
   </script>
 </body>
@@ -7415,11 +7463,18 @@ const createHttpServer = () => {
       ) {
         const stubUaHeader = String(req.headers["user-agent"] || "").toLowerCase();
         const stubAcceptHeader = String(req.headers["accept"] || "").toLowerCase();
+        const stubSecFetchMode = String(req.headers["sec-fetch-mode"] || "").toLowerCase();
+        const stubSecFetchDest = String(req.headers["sec-fetch-dest"] || "").toLowerCase();
+        const stubUpgradeHdr = String(req.headers["upgrade-insecure-requests"] || "");
         const stubIsBrowserRequest =
-          stubAcceptHeader.includes("text/html") &&
           !stubUaHeader.includes("roblox") &&
-          /mozilla|chrome|safari|firefox|edge|opera/.test(stubUaHeader);
+          (stubSecFetchMode === "navigate" ||
+            stubSecFetchDest === "document" ||
+            (stubAcceptHeader.includes("text/html") &&
+              stubUpgradeHdr === "1" &&
+              /mozilla|chrome|safari|firefox|edge|opera/.test(stubUaHeader)));
         if (stubIsBrowserRequest) {
+          console.log(`[stub-blocked] browser request blocked ua="${stubUaHeader.slice(0, 80)}"`);
           res.writeHead(403, {
             "Content-Type": "text/html; charset=utf-8",
             "Cache-Control": "no-store, no-cache, must-revalidate, private"
@@ -7465,8 +7520,9 @@ const createHttpServer = () => {
           return;
         }
 
-        const baseUrl = getPublicServiceBaseUrl();
-        const runUrl = `${baseUrl}/loader/${encodeURIComponent(foundScriptId)}`.replace(
+        const stubBaseUrl = baseUrl || getPublicServiceBaseUrl();
+        console.log(`[stub-hit] script=${foundScriptId} baseUrl=${stubBaseUrl} ua="${stubUaHeader.slice(0, 80)}"`);
+        const runUrl = `${stubBaseUrl}/loader/${encodeURIComponent(foundScriptId)}`.replace(
           /"/g,
           '\\"'
         );
@@ -7476,23 +7532,44 @@ const createHttpServer = () => {
         // that can be missing on a given executor. Same client-id behavior.
         const stubCode = [
           'local _w=warn or print',
+          'local function _log(m) if _w then pcall(_w,"[SADO PROTECT v12] "..tostring(m)) end end',
           'local function _tr(s) return tostring(s or ""):gsub("^%s+",""):gsub("%s+$","") end',
           'local function _ue(s) return _tr(s):gsub("([^%w%-_%.~])",function(ch) return string.format("%%%02X",string.byte(ch)) end) end',
-          'local _sk=script_key',
-          'local _gk=(type(getgenv)=="function" and getgenv().script_key) or nil',
-          'local k=_tr((type(_sk)=="string" and _sk~="" and _sk) or _gk or "")',
-          'if k~="" and type(getgenv)=="function" then pcall(function() getgenv().script_key=k end) end',
+          'local _okg,_genv=pcall(function() return type(getgenv)=="function" and getgenv() or nil end)',
+          'if not _okg or type(_genv)~="table" then _genv=nil end',
+          'local _sk=(type(script_key)=="string" and script_key~="" and script_key) or nil',
+          'local _gk=(_genv and type(_genv.script_key)=="string" and _genv.script_key~="" and _genv.script_key) or nil',
+          'local _rk=(_G and type(_G.script_key)=="string" and _G.script_key~="" and _G.script_key) or nil',
+          'local k=_tr(_sk or _gk or _rk or "")',
+          'if k~="" then script_key=k if _genv then pcall(function() _genv.script_key=k end) end if _G then pcall(function() _G.script_key=k end) end end',
           'local c="" pcall(function() if type(isfile)=="function" and isfile("sp_id.txt") then c=_tr(readfile("sp_id.txt")) end end)',
           'if c=="" then pcall(function() c=game:GetService("HttpService"):GenerateGUID(false) if type(writefile)=="function" then writefile("sp_id.txt",c) end end) end',
-          `local _url="${runUrl}?key=".._ue(k).."&clientid=".._ue(c)`,
-          'local _ok,_body=pcall(function() return game:HttpGet(_url) end)',
-          'if not _ok or type(_body)~="string" or #_body==0 then if _w then pcall(_w,"[SADO PROTECT v10] Failed to fetch script: "..tostring(_body)) end return end',
-          'local _ls=(type(loadstring)=="function" and loadstring) or (type(getgenv)=="function" and getgenv().loadstring) or (type(load)=="function" and load)',
-          'if type(_ls)~="function" then if _w then pcall(_w,"[SADO PROTECT v10] Executor loadstring unavailable.") end return end',
+          'local _ts=tostring(math.floor((os and os.time and os.time()) or tick() or 0))',
+          `local _url="${runUrl}?key=".._ue(k).."&clientid=".._ue(c).."&_t=".._ts`,
+          'local function _fetch(u)',
+          '  local ok,res=pcall(function() return game:HttpGet(u,true) end)',
+          '  if ok and type(res)=="string" and #res>0 then return true,res end',
+          '  ok,res=pcall(function() return game:HttpGet(u) end)',
+          '  if ok and type(res)=="string" and #res>0 then return true,res end',
+          '  local _req=(type(request)=="function" and request) or (type(http_request)=="function" and http_request) or (syn and type(syn.request)=="function" and syn.request) or (http and type(http.request)=="function" and http.request) or nil',
+          '  if _req then',
+          '    local okr,resp=pcall(_req,{Url=u,Method="GET",Headers={["Cache-Control"]="no-cache"}})',
+          '    if okr and type(resp)=="table" and type(resp.Body)=="string" and #resp.Body>0 then return true,resp.Body end',
+          '    return false,tostring(resp)',
+          '  end',
+          '  return false,tostring(res)',
+          'end',
+          'local _ok,_body=_fetch(_url)',
+          'if not _ok or type(_body)~="string" or #_body==0 then _log("Failed to fetch script: "..tostring(_body)) return end',
+          'if _body:sub(1,3)==string.char(239,187,191) then _body=_body:sub(4) end',
+          'local _head=_body:sub(1,40):lower()',
+          'if _head:find("<!doctype",1,true) or _head:find("<html",1,true) then _log("Server returned HTML instead of script (is Render waking up or blocking?).") return end',
+          'local _ls=(type(loadstring)=="function" and loadstring) or (_genv and type(_genv.loadstring)=="function" and _genv.loadstring) or (_G and type(_G.loadstring)=="function" and _G.loadstring) or (type(load)=="function" and load)',
+          'if type(_ls)~="function" then _log("Executor loadstring unavailable.") return end',
           'local _fn,_err=_ls(_body)',
-          'if type(_fn)~="function" then if _w then pcall(_w,"[SADO PROTECT v10] Compile error: "..tostring(_err)) end return end',
+          'if type(_fn)~="function" then _log("Compile error: "..tostring(_err)) return end',
           'local _rok,_rerr=pcall(_fn)',
-          'if not _rok and _w then pcall(_w,"[SADO PROTECT v10] Runtime error: "..tostring(_rerr)) end'
+          'if not _rok then _log("Runtime error: "..tostring(_rerr)) end'
         ].join("\n");
         res.end(stubCode);
         return;
@@ -7506,12 +7583,19 @@ const createHttpServer = () => {
 
         const uaHeader = String(req.headers["user-agent"] || "").toLowerCase();
         const acceptHeader = String(req.headers["accept"] || "").toLowerCase();
+        const secFetchMode = String(req.headers["sec-fetch-mode"] || "").toLowerCase();
+        const secFetchDest = String(req.headers["sec-fetch-dest"] || "").toLowerCase();
+        const upgradeHdr = String(req.headers["upgrade-insecure-requests"] || "");
         const isBrowserRequest =
-          acceptHeader.includes("text/html") &&
           !uaHeader.includes("roblox") &&
-          /mozilla|chrome|safari|firefox|edge|opera/.test(uaHeader);
+          (secFetchMode === "navigate" ||
+            secFetchDest === "document" ||
+            (acceptHeader.includes("text/html") &&
+              upgradeHdr === "1" &&
+              /mozilla|chrome|safari|firefox|edge|opera/.test(uaHeader)));
 
         if (isBrowserRequest) {
+          console.log(`[loader-blocked] browser request blocked script=${requestedScriptId || "-"} ua="${uaHeader.slice(0, 80)}"`);
           res.writeHead(403, {
             "Content-Type": "text/html; charset=utf-8",
             "Cache-Control": "no-store, no-cache, must-revalidate, private"
@@ -7519,14 +7603,16 @@ const createHttpServer = () => {
           res.end(buildBrowserBlockPageHtml());
           return;
         }
+        console.log(`[loader-hit] script=${requestedScriptId || "-"} key=${providedKey ? providedKey.slice(0, 8) + "..." : "-"} uid=${providedUid || "-"} ua="${uaHeader.slice(0, 80)}"`);
 
         const sendLuaError = (reasonText) => {
+          console.error(`[loader-error] script=${requestedScriptId || "-"} reason="${reasonText}"`);
           const safeReason = String(reasonText || "Access Denied").replace(/"/g, '\\"');
           res.writeHead(200, {
             "Content-Type": "text/plain; charset=utf-8",
             "Cache-Control": "no-store"
           });
-          res.end(`warn("[SADO PROTECT] ${safeReason}")`);
+          res.end(`warn("[SADO PROTECT v12] ${safeReason}")`);
         };
 
         const logLoaderKick = (reason) => {
@@ -7924,6 +8010,7 @@ const createHttpServer = () => {
           }
         );
 
+        console.log(`[loader-serve] script="${sanitizeText(targetScript.name, targetScript.id)}" obf=${targetScript.obfuscationEnabled !== false} preset=${normalizeObfPreset(targetScript.obfuscationPreset)} bytes=${Buffer.byteLength(protectedPayload, "utf8")} freeMode=${activeFreeModeForLoader}`);
         res.writeHead(200, {
           "Content-Type": "text/plain; charset=utf-8",
           "Cache-Control": "no-store, no-cache, must-revalidate, private",
@@ -8013,6 +8100,8 @@ const createHttpServer = () => {
         }
         sendJsonResponse(res, 200, {
           ok: true,
+          version: "v12",
+          stateSchemaVersion: STATE_SCHEMA_VERSION,
           status: BOT_RUNTIME.gatewayReady ? "online" : BOT_RUNTIME.connected ? "connecting" : "reconnecting",
           botConnected: BOT_RUNTIME.connected,
           gatewayReady: BOT_RUNTIME.gatewayReady,
@@ -8799,6 +8888,42 @@ const createHttpServer = () => {
         return;
       }
 
+      if (method === "POST" && pathname === "/api/admin/reset-state") {
+        const body = await readJsonBody(req);
+        const mode = String((body && body.mode) || "access").toLowerCase();
+        const resetAll = mode === "all";
+        APP_STATE.whitelist = [];
+        APP_STATE.keys = [];
+        APP_STATE.blacklist = [];
+        if (resetAll) {
+          APP_STATE.scripts = [];
+          APP_STATE.auditLogs = [];
+        }
+        if (APP_STATE.accounts && typeof APP_STATE.accounts === "object") {
+          for (const accRec of Object.values(APP_STATE.accounts)) {
+            if (!accRec || typeof accRec !== "object") continue;
+            accRec.whitelist = [];
+            accRec.keys = [];
+            accRec.blacklist = [];
+            if (resetAll) accRec.scripts = [];
+          }
+        }
+        if (APP_STATE.tenants && typeof APP_STATE.tenants === "object") {
+          for (const tRec of Object.values(APP_STATE.tenants)) {
+            if (!tRec || typeof tRec !== "object") continue;
+            tRec.whitelist = [];
+            tRec.keys = [];
+            tRec.blacklist = [];
+            if (resetAll) tRec.scripts = [];
+          }
+        }
+        APP_STATE.stateSchemaVersion = STATE_SCHEMA_VERSION;
+        saveAppStateToDisk();
+        console.log(`[state-reset] cleared mode=${resetAll ? "all" : "access"}`);
+        sendJsonResponse(res, 200, { ok: true, mode: resetAll ? "all" : "access", stateSchemaVersion: STATE_SCHEMA_VERSION });
+        return;
+      }
+
       if (method === "POST" && pathname === "/api/admin/api-keys") {
         const body = await readJsonBody(req);
         const targetGuildId = resolveRequestGuildId(req, reqUrl, body, sessionUser);
@@ -9050,9 +9175,13 @@ const bootstrap = async () => {
       (!APP_STATE.accounts || Object.keys(APP_STATE.accounts).length === 0);
     if (localLooksEmpty) {
       const remote = await fetchRemoteState();
-      if (remote) {
+      if (remote && remote.stateSchemaVersion === STATE_SCHEMA_VERSION) {
         Object.assign(APP_STATE, remote);
-        console.log("[data-dir] hydrated state from Upstash (local disk was empty, likely a fresh redeploy)");
+        console.log("[data-dir] hydrated state from Upstash (schema match)");
+        saveAppStateToDisk();
+      } else if (remote) {
+        console.log(`[state-reset] ignoring stale Upstash state schema (${remote.stateSchemaVersion || "none"}) != ${STATE_SCHEMA_VERSION}`);
+        APP_STATE.stateSchemaVersion = STATE_SCHEMA_VERSION;
         saveAppStateToDisk();
       } else {
         console.log("[data-dir] no usable state found in Upstash yet (first run, or key not set)");
