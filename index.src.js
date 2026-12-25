@@ -377,7 +377,7 @@ const buildSingleV6Layer = (
     checksum = (checksum + finalByte * ((i % 251) + 1)) % 1000000007;
   }
 
-  const canary = (((checksum ^ wmA ^ wmB ^ wmC) >>> 0) % 2147483647);
+  const canary = (checksum ^ wmA ^ wmB ^ wmC) % 2147483647;
 
   // Per-layer randomized Base64 alphabet (keeps 3-layer Maximum compact & executor-fast!)
   const base64Chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_".split("");
@@ -555,13 +555,13 @@ const buildSingleV6Layer = (
     ],
     [
       ST_VERIFY,
-      `local _cc=(${vXor}(${vXor}(${vXor}(${vCs},${obfNum(wmA)}),${obfNum(wmB)}),${obfNum(wmC)})%4294967296)%2147483647;` +
+      `local _cc=${vXor}(${vXor}(${vXor}(${vCs},${obfNum(wmA)}),${obfNum(wmB)}),${obfNum(wmC)})%2147483647;` +
         `if _cc~=${obfNum(canary)} then ${vOut}=nil;local _w=warn or print;if _w then pcall(_w,${encStr("[SADO PROTECT] Payload integrity mismatch.")}) end;${vSt}=0 else ${vSt}=${obfNum(ST_EXEC)} end`
     ],
     [
       ST_EXEC,
       `if ((${vOp}*${vOp}+${vOp})%2)==0 then ` +
-        `local _f,_ce=${vLoad}(${vOut},${encStr("@v6")});${vOut}=nil;` +
+        `local _f,_ce=${vLoad}(${vOut});${vOut}=nil;` +
         `if type(_f)==${encStr("function")} then ${vFn}=_f;local ${vOk},${vErr}=pcall(${vFn});${vFn}=nil;` +
         `if not ${vOk} then local _w=warn or print;if _w then pcall(_w,${encStr("[SADO PROTECT] Runtime error: ")}..tostring(${vErr})) end end ` +
         `else local _w=warn or print;if _w then pcall(_w,${encStr("[SADO PROTECT] Load error: ")}..tostring(_ce)) end end;` +
@@ -593,7 +593,7 @@ const buildSingleV6Layer = (
 
   const stub =
     `return(function() ` +
-    `local function ${vXor}(a,b) local res;if bit32 and bit32.bxor then res=bit32.bxor(a,b) else local r,p=0,1;while a>0 or b>0 do local x,y=a%2,b%2;if x~=y then r=r+p end;a=(a-x)/2;b=(b-y)/2;p=p*2 end;res=r end;return ((res%4294967296)+4294967296)%4294967296 end;` +
+    `local function ${vXor}(a,b) if bit32 and bit32.bxor then return bit32.bxor(a,b) end;local r,p=0,1;while a>0 or b>0 do local x,y=a%2,b%2;if x~=y then r=r+p end;a=(a-x)/2;b=(b-y)/2;p=p*2 end;return r end;` +
     `local function ${vRor}(x,s) local p=2^s;local q=2^(8-s);return ((x%p)*q+math.floor(x/p))%256 end;` +
     `local function ${vMod}(x) return ((x%256)+256)%256 end;` +
     `local function ${vStr}(t,k,st) local o={};for i=1,#t do o[i]=string.char(${vXor}(t[i],(k+(i-1)*st)%256)) end;return table.concat(o) end;` +
@@ -2058,7 +2058,7 @@ const getScriptContentForUser = (
   const stubUrl = `${baseUrl}/files/v4/loaders/${stubHash}.lua`;
   const safeStubUrl = stubUrl.replace(/"/g, '\\"');
 
-  const brandedLoaderCode = `script_key="${safeKey}";\nloadstring(game:HttpGet("${safeStubUrl}"))()`;
+  const brandedLoaderCode = `script_key="${safeKey}";\nif getgenv then getgenv().script_key="${safeKey}" end\nloadstring(game:HttpGet("${safeStubUrl}"))()`;
 
   return {
     scriptId: scriptIdForUrl,
@@ -7478,18 +7478,21 @@ const createHttpServer = () => {
           'local _w=warn or print',
           'local function _tr(s) return tostring(s or ""):gsub("^%s+",""):gsub("%s+$","") end',
           'local function _ue(s) return _tr(s):gsub("([^%w%-_%.~])",function(ch) return string.format("%%%02X",string.byte(ch)) end) end',
-          'local k=_tr((type(getgenv)=="function" and getgenv().script_key) or script_key or "")',
+          'local _sk=script_key',
+          'local _gk=(type(getgenv)=="function" and getgenv().script_key) or nil',
+          'local k=_tr((type(_sk)=="string" and _sk~="" and _sk) or _gk or "")',
+          'if k~="" and type(getgenv)=="function" then pcall(function() getgenv().script_key=k end) end',
           'local c="" pcall(function() if type(isfile)=="function" and isfile("sp_id.txt") then c=_tr(readfile("sp_id.txt")) end end)',
           'if c=="" then pcall(function() c=game:GetService("HttpService"):GenerateGUID(false) if type(writefile)=="function" then writefile("sp_id.txt",c) end end) end',
           `local _url="${runUrl}?key=".._ue(k).."&clientid=".._ue(c)`,
           'local _ok,_body=pcall(function() return game:HttpGet(_url) end)',
-          'if not _ok or type(_body)~="string" or #_body==0 then if _w then pcall(_w,"[SADO PROTECT] Failed to fetch script: "..tostring(_body)) end return end',
+          'if not _ok or type(_body)~="string" or #_body==0 then if _w then pcall(_w,"[SADO PROTECT v10] Failed to fetch script: "..tostring(_body)) end return end',
           'local _ls=(type(loadstring)=="function" and loadstring) or (type(getgenv)=="function" and getgenv().loadstring) or (type(load)=="function" and load)',
-          'if type(_ls)~="function" then if _w then pcall(_w,"[SADO PROTECT] Executor loadstring unavailable.") end return end',
+          'if type(_ls)~="function" then if _w then pcall(_w,"[SADO PROTECT v10] Executor loadstring unavailable.") end return end',
           'local _fn,_err=_ls(_body)',
-          'if type(_fn)~="function" then if _w then pcall(_w,"[SADO PROTECT] Compile error: "..tostring(_err)) end return end',
+          'if type(_fn)~="function" then if _w then pcall(_w,"[SADO PROTECT v10] Compile error: "..tostring(_err)) end return end',
           'local _rok,_rerr=pcall(_fn)',
-          'if not _rok and _w then pcall(_w,"[SADO PROTECT] Runtime error: "..tostring(_rerr)) end'
+          'if not _rok and _w then pcall(_w,"[SADO PROTECT v10] Runtime error: "..tostring(_rerr)) end'
         ].join("\n");
         res.end(stubCode);
         return;
