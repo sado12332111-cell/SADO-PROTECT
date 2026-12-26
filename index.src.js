@@ -265,7 +265,13 @@ const buildSadoProtectLayer = (
   compactEnvelope = false
 ) => {
   const usedNames = new Set([
-    "a", "u", "z", "n",
+    "a", "u", "z", "n", "i", "k", "t", "o", "r", "p", "x", "y", "s", "b", "d", "q",
+    "st", "ok", "fn", "_G",
+    "_i", "_j", "_p", "_v", "_c0", "_c1", "_c2", "_c3", "_c4",
+    "_b0", "_b1", "_b2", "_b3", "_rl", "_ol", "_bf", "_r8",
+    "_kl", "_bl", "_o", "_cs", "_pv", "_pg", "_e", "_n", "_sh",
+    "_m2", "_c", "_m", "_pk", "_kb", "_br", "_r", "_cc", "_og",
+    "_up", "_q", "_bx",
     "if", "in", "or", "do", "to", "by", "of"
   ]);
   const reserved = new Set([
@@ -274,7 +280,7 @@ const buildSadoProtectLayer = (
     "then", "true", "until", "while", "self"
   ]);
   const genId = (minLen = 2, maxLen = 3) => {
-    const first = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_";
+    const first = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
     const rest = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_";
     for (let attempt = 0; attempt < 200; attempt++) {
       const len = minLen + (crypto.randomBytes(1)[0] % (maxLen - minLen + 1));
@@ -698,7 +704,7 @@ const buildSadoProtectLayer = (
     `[${kLrot}]=bit32 and bit32.lrotate,` +
     `[${kRrot}]=bit32 and bit32.rrotate,` +
     `[${kRep}]=bit32 and bit32.replace,` +
-    `[${kBufLen}]=buffer and buffer.length,` +
+    `[${kBufLen}]=buffer and (buffer.len or buffer.length),` +
     `z=[[${payloadBlob}]],` +
     `u=function(${vSelf},...) ` +
     `local ${vArgs}={n=select("#",...),...};` +
@@ -8123,7 +8129,7 @@ const createHttpServer = () => {
         }
         sendJsonResponse(res, 200, {
           ok: true,
-          version: "v13-sado-protect",
+          version: "v14-sado-protect",
           stateSchemaVersion: STATE_SCHEMA_VERSION,
           status: BOT_RUNTIME.gatewayReady ? "online" : BOT_RUNTIME.connected ? "connecting" : "reconnecting",
           botConnected: BOT_RUNTIME.connected,
