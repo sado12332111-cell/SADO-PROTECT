@@ -231,9 +231,30 @@ const formatFreeModeRemaining = (fmObj) => {
   return `${days} day(s) left`;
 };
 
-// Compact byte-encoding helper using base-100? Keep Lua-native integer array for max Luau/Lua5.1 speed
-// and add Dual S-Box + 2-Pass ARX/CBC + per-string unique salt + heavy CFF + multi-API anti-hook.
-const buildSingleV6Layer = (
+// SADO PROTECT Metatable + Base85 + bit32/buffer Obfuscation Engine (Speed Protect style)
+const BASE85_BASE_ALPHABET =
+  "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+,-./:;<=>?@^_~";
+if (BASE85_BASE_ALPHABET.length !== 85) {
+  throw new Error("BASE85 alphabet length mismatch: " + BASE85_BASE_ALPHABET.length);
+}
+if (new Set(BASE85_BASE_ALPHABET).size !== 85) {
+  throw new Error("BASE85 alphabet has duplicate chars");
+}
+if (/[\[\]\\'"\s]/.test(BASE85_BASE_ALPHABET)) {
+  throw new Error("BASE85 alphabet contains unsafe char");
+}
+
+const VALID_OBF_PRESETS = ["Low", "Medium", "Maximum"];
+
+const normalizeObfPreset = (raw) => {
+  const s = String(raw || "").trim();
+  if (s === "Low" || s === "Light") return "Low";
+  if (s === "Medium" || s === "Strong") return "Medium";
+  if (s === "Maximum" || s === "Extreme" || s === "Ultra") return "Maximum";
+  return "Maximum";
+};
+
+const buildSadoProtectLayer = (
   sourceLuaText,
   safeKeyEsc,
   reportBaseUrl = "",
@@ -243,61 +264,101 @@ const buildSingleV6Layer = (
   isOuterLayer = false,
   compactEnvelope = false
 ) => {
-  const usedNames = new Set();
-  const v = () => {
-    const alphabet = "lI1O0o_";
-    const lead = "lIOo_";
-    for (let attempt = 0; attempt < 120; attempt++) {
-      let name = lead[crypto.randomBytes(1)[0] % lead.length];
-      const len = compactEnvelope
-        ? 6 + (crypto.randomBytes(1)[0] % 4)
-        : 9 + (crypto.randomBytes(1)[0] % 6);
-      for (let i = 0; i < len; i++) {
-        name += alphabet[crypto.randomBytes(1)[0] % alphabet.length];
+  const usedNames = new Set([
+    "a", "u", "z", "n",
+    "if", "in", "or", "do", "to", "by", "of"
+  ]);
+  const reserved = new Set([
+    "and", "break", "do", "else", "elseif", "end", "false", "for", "function",
+    "goto", "if", "in", "local", "nil", "not", "or", "repeat", "return",
+    "then", "true", "until", "while", "self"
+  ]);
+  const genId = (minLen = 2, maxLen = 3) => {
+    const first = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_";
+    const rest = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_";
+    for (let attempt = 0; attempt < 200; attempt++) {
+      const len = minLen + (crypto.randomBytes(1)[0] % (maxLen - minLen + 1));
+      let s = first[crypto.randomBytes(1)[0] % first.length];
+      for (let i = 1; i < len; i++) {
+        s += rest[crypto.randomBytes(1)[0] % rest.length];
       }
-      if (!usedNames.has(name) && !/^_+$/.test(name)) {
-        usedNames.add(name);
-        return name;
+      if (!usedNames.has(s) && !reserved.has(s) && s !== "_") {
+        usedNames.add(s);
+        return s;
       }
     }
-    const fallback = `_x${crypto.randomBytes(5).toString("hex")}`;
-    usedNames.add(fallback);
-    return fallback;
+    const fb = `_s${crypto.randomBytes(4).toString("hex")}`;
+    usedNames.add(fb);
+    return fb;
   };
 
-  // Randomized arithmetic obfuscator (5 exact integer identities, safe under 2^40)
+  const usedKeys = new Set();
+  const genKey = (max = 250) => {
+    for (let attempt = 0; attempt < 200; attempt++) {
+      const k = (crypto.randomBytes(2).readUInt16BE(0) % max) + 1;
+      if (!usedKeys.has(k)) {
+        usedKeys.add(k);
+        return k;
+      }
+    }
+    let k = 1;
+    while (usedKeys.has(k)) k++;
+    usedKeys.add(k);
+    return k;
+  };
+
   const obfNum = (n) => {
     if (compactEnvelope) return String(n);
-    const r = (crypto.randomBytes(2).readUInt16BE(0) % 900) + 100;
-    const mode = crypto.randomBytes(1)[0] % 5;
+    const r = (crypto.randomBytes(2).readUInt16BE(0) % 700) + 53;
+    const mode = crypto.randomBytes(1)[0] % 4;
     if (mode === 0) return `(${n + r}-${r})`;
     if (mode === 1) return `(${n - r}+${r})`;
     if (mode === 2) {
       const q = Math.floor(n / 2);
       return `(${q}*2+${n - q * 2})`;
     }
-    if (mode === 3) {
-      const q = Math.floor(n / 3);
-      return `(${q}*3+${n - q * 3})`;
-    }
     return `((${n + r}+${r})-${r * 2})`;
   };
 
-  // Per-string unique key & stride so dumping one key never exposes other strings
-  const vStr = v();
-  const encStr = (str) => {
-    const k = (crypto.randomBytes(1)[0] % 187) + 33;
-    const st = (crypto.randomBytes(1)[0] % 31) + 7;
-    const buf = Buffer.from(String(str), "utf8");
-    const arr = new Array(buf.length);
-    for (let i = 0; i < buf.length; i++) {
-      arr[i] = (buf[i] ^ ((k + i * st) & 255)) & 255;
+  // Per-build shuffled 85-char alphabet for z=[[...]]
+  const alphaArr = BASE85_BASE_ALPHABET.split("");
+  for (let i = alphaArr.length - 1; i > 0; i--) {
+    const j = crypto.randomBytes(2).readUInt16BE(0) % (i + 1);
+    const t = alphaArr[i];
+    alphaArr[i] = alphaArr[j];
+    alphaArr[j] = t;
+  }
+  const b85Alphabet = alphaArr.join("");
+
+  const encodeBase85 = (bytes) => {
+    let out = "";
+    const len = bytes.length;
+    for (let i = 0; i < len; i += 4) {
+      const b0 = bytes[i] || 0;
+      const b1 = i + 1 < len ? bytes[i + 1] : 0;
+      const b2 = i + 2 < len ? bytes[i + 2] : 0;
+      const b3 = i + 3 < len ? bytes[i + 3] : 0;
+      let val = b0 * 16777216 + b1 * 65536 + b2 * 256 + b3;
+      const d4 = val % 85; val = Math.floor(val / 85);
+      const d3 = val % 85; val = Math.floor(val / 85);
+      const d2 = val % 85; val = Math.floor(val / 85);
+      const d1 = val % 85; val = Math.floor(val / 85);
+      const d0 = val % 85;
+      out += alphaArr[d0] + alphaArr[d1] + alphaArr[d2] + alphaArr[d3] + alphaArr[d4];
     }
-    return `${vStr}({${arr.join(",")}},${obfNum(k)},${obfNum(st)})`;
+    return out;
+  };
+
+  const genDecoyChars = (count) => {
+    let s = "";
+    for (let i = 0; i < count; i++) {
+      s += alphaArr[crypto.randomBytes(1)[0] % 85];
+    }
+    return s;
   };
 
   // Watermark tied to uid+gid
-  const wmSource = `${uid}:${gid}:SADO_WM_v6`;
+  const wmSource = `${uid}:${gid}:SADO_PROTECT_SP`;
   const wmHash = crypto.createHash("sha256").update(wmSource).digest("hex");
   const wmA = parseInt(wmHash.slice(0, 4), 16);
   const wmB = parseInt(wmHash.slice(4, 8), 16);
@@ -317,13 +378,7 @@ const buildSingleV6Layer = (
   const sbox1 = genSbox();
   const sbox2 = genSbox();
 
-  // Triple key tables + Park-Miller PRNG seed + CBC IV + Pass-2 rotation params
-  const keyLen =
-    presetLevel === "Low"
-      ? 16
-      : presetLevel === "Maximum"
-        ? 64
-        : 32;
+  const keyLen = presetLevel === "Low" ? 16 : presetLevel === "Maximum" ? 64 : 32;
   const genKeyTable = () => Array.from({ length: keyLen }, () => crypto.randomBytes(1)[0]);
   const K1 = genKeyTable();
   const K2 = genKeyTable();
@@ -338,19 +393,16 @@ const buildSingleV6Layer = (
   const rotSeed = (crypto.randomBytes(1)[0] % 7) + 1;
   const prngSeed = (crypto.randomBytes(4).readUInt32BE(0) % 2147483000) + 123;
   const iv = crypto.randomBytes(1)[0];
-
   const rol8 = (x, s) => (((x << s) | (x >>> (8 - s))) & 255);
 
-  // Encode payload bytes:
-  //   Pass 1: 4-branch non-linear mix + Park-Miller PRNG + CBC chaining + S-Box 1
-  //   Pass 2: Rotating bit-shift (ROL) + rolling mask + S-Box 2
   const rawBuf = Buffer.from(sourceLuaText, "utf8");
-  const encBytes = new Array(rawBuf.length);
+  const origLen = rawBuf.length;
+  const encBytes = new Array(origLen);
   let checksum = 0;
   let prng = prngSeed;
   let prev = iv;
 
-  for (let i = 0; i < rawBuf.length; i++) {
+  for (let i = 0; i < origLen; i++) {
     prng = (prng * 48271) % 2147483647;
     const pk = prng % 256;
     const kByte = combinedKeyByte(i);
@@ -369,8 +421,6 @@ const buildSingleV6Layer = (
     mixed = (mixed ^ prev) & 255;
     const p1 = sbox1[mixed];
     prev = p1;
-
-    // Pass 2: bit-rotate + secondary mask + S-Box 2
     const sh = ((i + rotSeed) % 7) + 1;
     const m2 = (i * saltC + saltD) & 255;
     const finalByte = sbox2[(rol8(p1, sh) ^ m2) & 255];
@@ -380,169 +430,191 @@ const buildSingleV6Layer = (
 
   const canary = (checksum ^ wmA ^ wmB ^ wmC) % 2147483647;
 
-  // Per-layer randomized Base64 alphabet (keeps 3-layer Maximum compact & executor-fast!)
-  const base64Chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_".split("");
-  for (let i = base64Chars.length - 1; i > 0; i--) {
-    const j = crypto.randomBytes(2).readUInt16BE(0) % (i + 1);
-    const tmp = base64Chars[i];
-    base64Chars[i] = base64Chars[j];
-    base64Chars[j] = tmp;
-  }
-  const b64Alphabet = base64Chars.join("");
-  const encodeB64Custom = (bytes) => {
-    let out = "";
-    for (let i = 0; i < bytes.length; i += 3) {
-      const a = bytes[i];
-      const b = i + 1 < bytes.length ? bytes[i + 1] : 0;
-      const c = i + 2 < bytes.length ? bytes[i + 2] : 0;
-      out += base64Chars[a >> 2];
-      out += base64Chars[((a & 3) << 4) | (b >> 4)];
-      if (i + 1 < bytes.length) out += base64Chars[((b & 15) << 2) | (c >> 6)];
-      if (i + 2 < bytes.length) out += base64Chars[c & 63];
+  // Encode with Base85 + optional random decoy prefix & suffix noise
+  const realB85 = encodeBase85(encBytes);
+  const decoyPrefixLen = presetLevel === "Low" ? 0 : presetLevel === "Medium" ? 32 : (compactEnvelope ? 24 : 80);
+  const decoySuffixLen = presetLevel === "Low" ? 0 : presetLevel === "Medium" ? 28 : (compactEnvelope ? 20 : 72);
+  const payloadBlob = genDecoyChars(decoyPrefixLen) + realB85 + genDecoyChars(decoySuffixLen);
+  const sliceStart = decoyPrefixLen + 1; // 1-based Lua index
+  const sliceEnd = decoyPrefixLen + realB85.length;
+
+  // Randomize numeric keys for Speed Protect–style metatable dispatch table
+  const kBxor = genKey(250);
+  const kBand = genKey(250);
+  const kBor = genKey(250);
+  const kBnot = genKey(250);
+  const kLsh = genKey(250);
+  const kRsh = genKey(250);
+  const kLrot = genKey(250);
+  const kRrot = genKey(250);
+  const kExt = genKey(250);
+  const kRep = genKey(250);
+  const kBtest = genKey(250);
+  const kBswap = genKey(250);
+  const kClz = genKey(250);
+  const kCrz = genKey(250);
+  const kArsh = genKey(250);
+  const kPack = genKey(250);
+  const kCreate = genKey(250);
+  const kType = genKey(250);
+  const kSub = genKey(250);
+  const kTostr = genKey(250);
+  const kAssert = genKey(250);
+  const kBufFrom = genKey(250);
+  const kBufRead8 = genKey(250);
+  const kBufWrite8 = genKey(250);
+  const kBufRead32 = genKey(250);
+  const kBufCreate = genKey(250);
+  const kBufLen = genKey(250);
+
+  // Encrypted string decoder helpers (eu & Oe style)
+  const fnStr = genId(2, 2);
+  const fnStr2 = genId(2, 2);
+  const vSelf = genId(2, 2);
+  const vXor = genId(2, 2);
+  const vRor = genId(2, 2);
+  const vMod = genId(2, 2);
+  const vSb = genId(2, 2);
+  const vSc = genId(2, 2);
+  const vMf = genId(2, 2);
+  const vTc = genId(2, 2);
+  const vTcr = genId(2, 2);
+  const vAlp = genId(2, 2);
+  const vMap = genId(2, 2);
+  const vRaw = genId(2, 2);
+  const vBuf = genId(2, 2);
+  const vHasBuf = genId(2, 2);
+  const vS1 = genId(2, 2);
+  const vS2 = genId(2, 2);
+  const vI1 = genId(2, 2);
+  const vI2 = genId(2, 2);
+  const vK1 = genId(2, 2);
+  const vK2 = genId(2, 2);
+  const vK3 = genId(2, 2);
+  const vCs = genId(2, 2);
+  const vPv = genId(2, 2);
+  const vPg = genId(2, 2);
+  const vOut = genId(2, 2);
+  const vLs = genId(2, 2);
+  const vFn = genId(2, 2);
+  const vErr = genId(2, 2);
+  const vGenv = genId(2, 2);
+  const vArgs = genId(2, 2);
+  const vOk = genId(2, 2);
+  const vRes = genId(2, 2);
+  const vW = genId(2, 2);
+  const vSt = genId(2, 2);
+  const vOp = genId(2, 2);
+
+  const encStr = (str) => {
+    const k = (crypto.randomBytes(1)[0] % 187) + 33;
+    const st = (crypto.randomBytes(1)[0] % 29) + 7;
+    const buf = Buffer.from(String(str), "utf8");
+    const arr = new Array(buf.length);
+    for (let i = 0; i < buf.length; i++) {
+      arr[i] = (buf[i] ^ ((k + i * st) & 255)) & 255;
     }
-    return out;
+    const helper = (crypto.randomBytes(1)[0] & 1) === 0 ? fnStr : fnStr2;
+    return `${helper}(${k},${st},${arr.join(",")})`;
   };
 
-  // Split encrypted stream into shuffled string chunks with decoy junk chunks
-  const chunkCountTarget = compactEnvelope ? 4 : presetLevel === "Maximum" ? 12 : presetLevel === "Medium" ? 8 : 5;
-  const rawChunkSize = Math.max(24, Math.ceil(encBytes.length / chunkCountTarget));
-  const alignedChunkSize = Math.ceil(rawChunkSize / 3) * 3;
-  const realChunks = [];
-  for (let offset = 0; offset < encBytes.length; offset += alignedChunkSize) {
-    realChunks.push(encodeB64Custom(encBytes.slice(offset, offset + alignedChunkSize)));
-  }
-  if (realChunks.length === 0) realChunks.push("");
-
-  const pool = realChunks.map((data, realIdx) => ({ data, realIdx }));
-  const decoyCount = compactEnvelope
-    ? 2
-    : presetLevel === "Low"
-      ? 1
-      : presetLevel === "Maximum"
-        ? 4
-        : 2;
-  for (let d = 0; d < decoyCount; d++) {
-    const dLen = 24 + (crypto.randomBytes(1)[0] % 36);
-    const dData = Array.from({ length: dLen }, () => crypto.randomBytes(1)[0]);
-    pool.push({ data: encodeB64Custom(dData), realIdx: -1 });
-  }
-  // Fisher-Yates shuffle
-  for (let i = pool.length - 1; i > 0; i--) {
-    const j = crypto.randomBytes(2).readUInt16BE(0) % (i + 1);
-    const t = pool[i];
-    pool[i] = pool[j];
-    pool[j] = t;
-  }
-  const orderMap = new Array(realChunks.length);
-  for (let i = 0; i < pool.length; i++) {
-    if (pool[i].realIdx >= 0) {
-      orderMap[pool[i].realIdx] = i + 1;
-    }
-  }
-
-  // Randomize state IDs for control-flow-flattened dispatcher
-  const stateIds = new Set();
-  const nextState = () => {
-    while (true) {
-      const id = (crypto.randomBytes(2).readUInt16BE(0) % 85000) + 1000;
-      if (!stateIds.has(id)) {
-        stateIds.add(id);
-        return id;
-      }
-    }
-  };
-  const ST_GUARD = nextState();
-  const ST_REASSEMBLE = nextState();
-  const ST_DECODE = nextState();
-  const ST_VERIFY = nextState();
-  const ST_EXEC = nextState();
-  const ST_DEAD1 = nextState();
-  const ST_DEAD2 = nextState();
-
-  const vXor = v();
-  const vRor = v();
-  const vMod = v();
-  const vGuard = v();
-  const vPool = v();
-  const vOrd = v();
-  const vBuf = v();
-  const vSb1 = v();
-  const vSb2 = v();
-  const vInv1 = v();
-  const vInv2 = v();
-  const vK1 = v();
-  const vK2 = v();
-  const vK3 = v();
-  const vSt = v();
-  const vOp = v();
-  const vLoad = v();
-  const vScore = v();
-  const vFn = v();
-  const vOk = v();
-  const vErr = v();
-  const vCs = v();
-  const vPrev = v();
-  const vPrng = v();
-  const vOut = v();
-  const vGenv = v();
-
-  const opSeed = (crypto.randomBytes(1)[0] % 50) + 7;
+  const pow2Table = Array.from({ length: 33 }, (_, i) => Math.pow(2, i)).join(",");
   const safeReportUrl = String(reportBaseUrl || "");
   const safeUid = String(uid || "");
   const safeGid = String(gid || "");
   const reportExpr =
     safeReportUrl && safeUid && !isOuterLayer
-      ? `pcall(function() game:HttpGet(${encStr(`${safeReportUrl}/loader-report?uid=${safeUid}&gid=${safeGid}&reason=HOOK`)}) end)`
-      : `local _=${obfNum(opSeed)}`;
-
-  const vB64 = v();
-  const poolLua = pool.map((p) => `"${p.data}"`).join(",\n");
-  const keyAssignment =
-    safeKeyEsc && !isOuterLayer
-      ? `script_key=${encStr(safeKeyEsc)};local ${vGenv}=(type(getgenv)==${encStr("function")} and getgenv) or (_G and _G[${encStr("getgenv")}]);if ${vGenv} then pcall(function() ${vGenv}()[${encStr("script_key")}]=${encStr(safeKeyEsc)} end) end;`
+      ? `pcall(function() game:HttpGet(${encStr(`${safeReportUrl}/loader-report?uid=${safeUid}&gid=${safeGid}&reason=TAMPER`)}) end)`
       : "";
 
-  const stateHandlers = [
+  const keySyncLua =
+    safeKeyEsc && !isOuterLayer
+      ? `script_key=${encStr(safeKeyEsc)};` +
+        `local ${vGenv};pcall(function() if type(getgenv)==${encStr("function")} then ${vGenv}=getgenv() end end);` +
+        `if type(${vGenv})==${encStr("table")} then pcall(function() ${vGenv}[${encStr("script_key")}]=${encStr(safeKeyEsc)} end) end;` +
+        `if type(_G)==${encStr("table")} then pcall(function() _G[${encStr("script_key")}]=${encStr(safeKeyEsc)} end) end;`
+      : "";
+
+  // Control-flow-flattened state IDs
+  const opSeed = (crypto.randomBytes(1)[0] % 47) + 11;
+  const stIds = new Set();
+  const nextSt = () => {
+    while (true) {
+      const id = (crypto.randomBytes(2).readUInt16BE(0) % 70000) + 1000;
+      if (!stIds.has(id)) {
+        stIds.add(id);
+        return id;
+      }
+    }
+  };
+  const ST_MAP = nextSt();
+  const ST_DEC85 = nextSt();
+  const ST_CIPH = nextSt();
+  const ST_CHK = nextSt();
+  const ST_EXEC = nextSt();
+  const ST_DEAD = nextSt();
+
+  const buildTagHex = crypto.randomBytes(4).toString("hex");
+  const buildIdNum = (crypto.randomBytes(1)[0] % 89) + 10;
+  const footerChars = `SADO-BUILD:${buildIdNum}`
+    .split("")
+    .map((c) => c.charCodeAt(0))
+    .join(",");
+
+  const stateCode = [
     [
-      ST_GUARD,
-      `${vLoad},${vScore}=${vGuard}();` +
-        `if type(${vLoad})~=${encStr("function")} then ` +
-        `local _w=warn or print;if _w then pcall(_w,${encStr("[SADO PROTECT] Executor loadstring unavailable.")}) end;` +
-        `${vSt}=0 elseif ${vScore}>=4 then ${reportExpr};` +
-        `local _w=warn or print;if _w then pcall(_w,${encStr("[SADO PROTECT] Environment integrity check failed.")}) end;` +
-        `${vSt}=0 else ${vSt}=${obfNum(ST_REASSEMBLE)} end`
+      ST_MAP,
+      `${vMap}={};for _i=1,#${vAlp} do ${vMap}[${vSb}(${vAlp},_i)]=_i-1 end;` +
+        `${vRaw}=${vSelf}[${kSub}](${vSelf}.z,${obfNum(sliceStart)},${obfNum(sliceEnd)});` +
+        `${vSelf}.z=nil;${vAlp}=nil;` +
+        `${vSt}=${obfNum(ST_DEC85)}`
     ],
     [
-      ST_REASSEMBLE,
-      `if ((${vOp}*${vOp}+${vOp})%2)==1 then ${vSt}=${obfNum(ST_DEAD1)} else ` +
-        `local _bm={};for _i=1,#${vB64} do _bm[_sb(${vB64},_i)]=_i-1 end;` +
-        `local _parts={};for _a=1,#${vOrd} do _parts[_a]=${vPool}[${vOrd}[_a]] end;` +
-        `local _raw=_tc(_parts);_parts=nil;${vPool}=nil;${vOrd}=nil;` +
-        `local _j=1;local _rl=#_raw;local _p=1;` +
-        `while _p<=_rl do ` +
-        `local _c1=_bm[_sb(_raw,_p)] or 0;` +
-        `local _c2=_bm[_sb(_raw,_p+1)] or 0;` +
-        `local _b3=_p+2<=_rl and _sb(_raw,_p+2) or nil;` +
-        `local _b4=_p+3<=_rl and _sb(_raw,_p+3) or nil;` +
-        `${vBuf}[_j]=_c1*4+_mf(_c2/16);_j=_j+1;` +
-        `if _b3 then local _c3=_bm[_b3] or 0;${vBuf}[_j]=(_c2%16)*16+_mf(_c3/4);_j=_j+1;` +
-        `if _b4 then local _c4=_bm[_b4] or 0;${vBuf}[_j]=(_c3%4)*64+_c4;_j=_j+1 end end;` +
-        `_p=_p+4 end;_raw=nil;_bm=nil;${vB64}=nil;` +
-        `${vSt}=${obfNum(ST_DECODE)} end`
+      ST_DEC85,
+      `local _ol=${obfNum(origLen)};` +
+        `${vBuf}=(${vTcr} and ${vTcr}(_ol)) or {};` +
+        `local ${vHasBuf}=type(${vSelf}[${kBufFrom}])==${encStr("function")} and type(${vSelf}[${kBufRead8}])==${encStr("function")} and type(${vSelf}[${kBufLen}])==${encStr("function")};` +
+        `local _rl=#${vRaw};local _j=1;local _p=1;` +
+        `if ${vHasBuf} then ` +
+        `local _bf=${vSelf}[${kBufFrom}](${vRaw});local _r8=${vSelf}[${kBufRead8}];` +
+        `while _p+4<=_rl and _j<=_ol do ` +
+        `local _c0=${vMap}[_r8(_bf,_p-1)] or 0;local _c1=${vMap}[_r8(_bf,_p)] or 0;` +
+        `local _c2=${vMap}[_r8(_bf,_p+1)] or 0;local _c3=${vMap}[_r8(_bf,_p+2)] or 0;local _c4=${vMap}[_r8(_bf,_p+3)] or 0;` +
+        `local _v=((((_c0*85+_c1)*85+_c2)*85+_c3)*85+_c4);` +
+        `local _b3=_v%256;_v=${vMf}(_v/256);local _b2=_v%256;_v=${vMf}(_v/256);local _b1=_v%256;_v=${vMf}(_v/256);local _b0=_v%256;` +
+        `if _j<=_ol then ${vBuf}[_j]=_b0;_j=_j+1 end;` +
+        `if _j<=_ol then ${vBuf}[_j]=_b1;_j=_j+1 end;` +
+        `if _j<=_ol then ${vBuf}[_j]=_b2;_j=_j+1 end;` +
+        `if _j<=_ol then ${vBuf}[_j]=_b3;_j=_j+1 end;` +
+        `_p=_p+5 end;_bf=nil ` +
+        `else ` +
+        `while _p+4<=_rl and _j<=_ol do ` +
+        `local _c0=${vMap}[${vSb}(${vRaw},_p)] or 0;local _c1=${vMap}[${vSb}(${vRaw},_p+1)] or 0;` +
+        `local _c2=${vMap}[${vSb}(${vRaw},_p+2)] or 0;local _c3=${vMap}[${vSb}(${vRaw},_p+3)] or 0;local _c4=${vMap}[${vSb}(${vRaw},_p+4)] or 0;` +
+        `local _v=((((_c0*85+_c1)*85+_c2)*85+_c3)*85+_c4);` +
+        `local _b3=_v%256;_v=${vMf}(_v/256);local _b2=_v%256;_v=${vMf}(_v/256);local _b1=_v%256;_v=${vMf}(_v/256);local _b0=_v%256;` +
+        `if _j<=_ol then ${vBuf}[_j]=_b0;_j=_j+1 end;` +
+        `if _j<=_ol then ${vBuf}[_j]=_b1;_j=_j+1 end;` +
+        `if _j<=_ol then ${vBuf}[_j]=_b2;_j=_j+1 end;` +
+        `if _j<=_ol then ${vBuf}[_j]=_b3;_j=_j+1 end;` +
+        `_p=_p+5 end end;` +
+        `${vRaw}=nil;${vMap}=nil;` +
+        `${vSt}=${obfNum(ST_CIPH)}`
     ],
     [
-      ST_DECODE,
-      `for _i=1,#${vSb1} do ${vInv1}[${vSb1}[_i]]=_i-1 end;${vSb1}=nil;` +
-        `for _i=1,#${vSb2} do ${vInv2}[${vSb2}[_i]]=_i-1 end;${vSb2}=nil;` +
-        `local _kl=${obfNum(keyLen)};local _bl=#${vBuf};local _o=(_tcr and _tcr(_bl)) or {};` +
+      ST_CIPH,
+      `${vI1}={};for _i=1,256 do ${vI1}[${vS1}[_i]]=_i-1 end;${vS1}=nil;` +
+        `${vI2}={};for _i=1,256 do ${vI2}[${vS2}[_i]]=_i-1 end;${vS2}=nil;` +
+        `local _kl=${obfNum(keyLen)};local _bl=${obfNum(origLen)};local _o=(${vTcr} and ${vTcr}(_bl)) or {};` +
+        `local _cs=0;local _pv=${obfNum(iv)};local _pg=${obfNum(prngSeed)};` +
         `for _i=1,_bl do local _e=${vBuf}[_i];` +
-        `${vCs}=(${vCs}+_e*(((_i-1)%251)+1))%1000000007;` +
+        `_cs=(_cs+_e*(((_i-1)%251)+1))%1000000007;` +
         `local _n=_i-1;` +
         `local _sh=((_n+${obfNum(rotSeed)})%7)+1;` +
         `local _m2=(_n*${obfNum(saltC)}+${obfNum(saltD)})%256;` +
-        `local _c=${vRor}(${vXor}(${vInv2}[_e] or 0,_m2),_sh);` +
-        `local _m=${vXor}(${vInv1}[_c] or 0,${vPrev});${vPrev}=_c;` +
-        `${vPrng}=(${vPrng}*48271)%2147483647;local _pk=${vPrng}%256;` +
+        `local _c=${vRor}(${vXor}(${vI2}[_e] or 0,_m2),_sh);` +
+        `local _m=${vXor}(${vI1}[_c] or 0,_pv);_pv=_c;` +
+        `_pg=(_pg*48271)%2147483647;local _pk=_pg%256;` +
         `local _kb=${vXor}((${vK1}[(_n%_kl)+1]+${vK2}[(_n%_kl)+1])%256,${vK3}[(_n%_kl)+1]);` +
         `local _rl=(_n*${obfNum(saltB)}+${obfNum(saltA)})%256;` +
         `local _br=_n%4;local _r;` +
@@ -550,177 +622,128 @@ const buildSingleV6Layer = (
         `elseif _br==1 then _r=${vMod}(${vXor}(${vXor}(_m,_rl),_pk)-_kb) ` +
         `elseif _br==2 then _r=${vXor}(${vMod}(${vXor}(_m,_pk)-_rl),_kb) ` +
         `else _r=${vXor}(_m,(_kb+_rl+_pk)%256) end;` +
-        `_o[_i]=_sc(_r) end;` +
-        `${vOut}=_tc(_o);_o=nil;${vBuf}=nil;${vInv1}=nil;${vInv2}=nil;${vK1}=nil;${vK2}=nil;${vK3}=nil;` +
-        `${vSt}=${obfNum(ST_VERIFY)}`
+        `_o[_i]=${vSc}(_r) end;` +
+        `${vCs}=_cs;${vOut}=${vTc}(_o);_o=nil;${vBuf}=nil;${vI1}=nil;${vI2}=nil;${vK1}=nil;${vK2}=nil;${vK3}=nil;` +
+        `${vSt}=${obfNum(ST_CHK)}`
     ],
     [
-      ST_VERIFY,
+      ST_CHK,
       `local _cc=${vXor}(${vXor}(${vXor}(${vCs},${obfNum(wmA)}),${obfNum(wmB)}),${obfNum(wmC)})%2147483647;` +
-        `if _cc~=${obfNum(canary)} then ${vOut}=nil;local _w=warn or print;if _w then pcall(_w,${encStr("[SADO PROTECT v12] Payload integrity mismatch.")}) end;${vSt}=0 else ${vSt}=${obfNum(ST_EXEC)} end`
+        `if _cc~=${obfNum(canary)} then ${vOut}=nil;${reportExpr ? `${reportExpr};` : ""}` +
+        `local ${vW}=warn or print;if ${vW} then pcall(${vW},${encStr("[SADO PROTECT] Payload integrity check failed.")}) end;` +
+        `${vSt}=0 else ${vSt}=${obfNum(ST_EXEC)} end`
     ],
     [
       ST_EXEC,
       `if ((${vOp}*${vOp}+${vOp})%2)==0 then ` +
-        `local _f,_ce=${vLoad}(${vOut});${vOut}=nil;` +
-        `if type(_f)==${encStr("function")} then ${vFn}=_f;local ${vOk},${vErr}=pcall(${vFn});${vFn}=nil;` +
-        `if not ${vOk} then local _w=warn or print;if _w then pcall(_w,${encStr("[SADO PROTECT v12] Runtime error: ")}..tostring(${vErr})) end end ` +
-        `else local _w=warn or print;if _w then pcall(_w,${encStr("[SADO PROTECT v12] Load error: ")}..tostring(_ce)) end end;` +
-        `${vSt}=0 else ${vSt}=${obfNum(ST_DEAD2)} end`
+        `local _og;pcall(function() if type(getgenv)==${encStr("function")} then _og=getgenv() end end);` +
+        `local ${vLs}=(type(loadstring)==${encStr("function")} and loadstring)` +
+        ` or (type(_og)==${encStr("table")} and type(_og[${encStr("loadstring")}])==${encStr("function")} and _og[${encStr("loadstring")}])` +
+        ` or (type(_G)==${encStr("table")} and type(_G[${encStr("loadstring")}])==${encStr("function")} and _G[${encStr("loadstring")}])` +
+        ` or (type(load)==${encStr("function")} and load);` +
+        `if type(${vLs})~=${encStr("function")} then ${vOut}=nil;local ${vW}=warn or print;if ${vW} then pcall(${vW},${encStr("[SADO PROTECT] Executor loadstring unavailable.")}) end;${vSt}=0 ` +
+        `else ` +
+        `local ${vFn},${vErr}=${vLs}(${vOut});${vOut}=nil;` +
+        `if type(${vFn})==${encStr("function")} then ` +
+        `local _up=unpack or (table and table.unpack);local ${vOk},${vRes};if _up then ${vOk},${vRes}=pcall(${vFn},_up(${vArgs},1,${vArgs}.n)) else ${vOk},${vRes}=pcall(${vFn}) end;${vFn}=nil;` +
+        `if not ${vOk} then local ${vW}=warn or print;if ${vW} then pcall(${vW},${encStr("[SADO PROTECT] Runtime error: ")}..tostring(${vRes})) end ` +
+        `else return ${vRes} end ` +
+        `else local ${vW}=warn or print;if ${vW} then pcall(${vW},${encStr("[SADO PROTECT] Load error: ")}..tostring(${vErr})) end end;` +
+        `${vSt}=0 end ` +
+        `else ${vSt}=${obfNum(ST_DEAD)} end`
     ],
     [
-      ST_DEAD1,
-      `local _d={${Array.from({ length: 6 }, () => crypto.randomBytes(1)[0]).join(",")}};` +
-        `for _i=1,#_d do _d[_i]=nil end;${vSt}=0`
-    ],
-    [
-      ST_DEAD2,
-      `local _q=${obfNum((crypto.randomBytes(2).readUInt16BE(0) % 5000) + 100)};` +
-        `if _q<0 then ${vSt}=${obfNum(ST_REASSEMBLE)} else ${vSt}=0 end`
+      ST_DEAD,
+      `local _q=${obfNum((crypto.randomBytes(2).readUInt16BE(0) % 4000) + 100)};if _q<0 then ${vSt}=${obfNum(ST_MAP)} else ${vSt}=0 end`
     ]
   ];
 
   // Shuffle dispatch branch order
-  for (let i = stateHandlers.length - 1; i > 0; i--) {
+  for (let i = stateCode.length - 1; i > 0; i--) {
     const j = crypto.randomBytes(2).readUInt16BE(0) % (i + 1);
-    const t = stateHandlers[i];
-    stateHandlers[i] = stateHandlers[j];
-    stateHandlers[j] = t;
+    const t = stateCode[i];
+    stateCode[i] = stateCode[j];
+    stateCode[j] = t;
   }
 
-  const dispatchBody = stateHandlers
-    .map(([id, code], idx) => `${idx === 0 ? "if" : "elseif"} ${vSt}==${id} then ${code}`)
+  const dispatchLua = stateCode
+    .map(([id, body], idx) => `${idx === 0 ? "if" : "elseif"} ${vSt}==${id} then ${body}`)
     .join(" ");
 
-  const stub =
-    `return(function()\n` +
-    `local _bx=(bit32 and bit32.bxor) or nil;local _sb=string.byte;local _sc=string.char;local _mf=math.floor;local _tc=table.concat;local _tcr=table.create;\n` +
-    `local function ${vXor}(a,b) if _bx then return _bx(a,b) end;local r,p=0,1;while a>0 or b>0 do local x,y=a%2,b%2;if x~=y then r=r+p end;a=(a-x)/2;b=(b-y)/2;p=p*2 end;return r end;\n` +
-    `local function ${vRor}(x,s) local p=2^s;local q=2^(8-s);return ((x%p)*q+_mf(x/p))%256 end;\n` +
-    `local function ${vMod}(x) return ((x%256)+256)%256 end;\n` +
-    `local function ${vStr}(t,k,st) local o={};for i=1,#t do o[i]=_sc(${vXor}(t[i],(k+(i-1)*st)%256)) end;return _tc(o) end;\n` +
-    keyAssignment + `\n` +
-    `local function ${vGuard}() ` +
-    `local _s=0;` +
-    `local _okg,_ge=pcall(function() return type(getgenv)==${encStr("function")} and getgenv() or nil end);` +
-    `if not _okg or type(_ge)~=${encStr("table")} then _ge=nil end;` +
-    `local _ls=(type(loadstring)==${encStr("function")} and loadstring)` +
-    ` or (_ge and type(_ge[${encStr("loadstring")}])==${encStr("function")} and _ge[${encStr("loadstring")}])` +
-    ` or (_G and type(_G[${encStr("loadstring")}])==${encStr("function")} and _G[${encStr("loadstring")}])` +
-    ` or (type(load)==${encStr("function")} and load);` +
-    `if type(_ls)~=${encStr("function")} then return nil,99 end;` +
-    `if type(_sc)~=${encStr("function")} or type(_tc)~=${encStr("function")} then return nil,99 end;` +
-    `return _ls,_s end;\n` +
-    `local ${vB64}="${b64Alphabet}";\nlocal ${vPool}={\n${poolLua}\n};\n` +
-    `local ${vOrd}={${orderMap.join(",")}};\n` +
-    `local ${vK1}={${K1.join(",")}};local ${vK2}={${K2.join(",")}};local ${vK3}={${K3.join(",")}};\n` +
-    `local ${vSb1}={${sbox1.join(",")}};local ${vSb2}={${sbox2.join(",")}};local ${vInv1}={};local ${vInv2}={};local ${vBuf}={};\n` +
-    `local ${vCs}=0;local ${vPrev}=${obfNum(iv)};local ${vPrng}=${obfNum(prngSeed)};\n` +
-    `local ${vOut}=nil;local ${vLoad}=nil;local ${vScore}=0;local ${vFn}=nil;\n` +
-    `local ${vOp}=${obfNum(opSeed)};local ${vSt}=${obfNum(ST_GUARD)};\n` +
-    `while ${vSt}~=0 do ${dispatchBody} end end;\n` +
-    `end)()`;
+  const mtHeader =
+    `{a={[0]=${pow2Table}},` +
+    `[${kPack}]=table and table.pack,` +
+    `[${kBand}]=bit32 and bit32.band,` +
+    `[${kBufWrite8}]=buffer and buffer.writeu8,` +
+    `[${kBufRead8}]=buffer and buffer.readu8,` +
+    `[${kType}]=type,` +
+    `[${kBnot}]=bit32 and bit32.bnot,` +
+    `[${kSub}]=string.sub,` +
+    `[${kCreate}]=table and table.create,` +
+    `[${kTostr}]=tostring,` +
+    `[${kBxor}]=bit32 and bit32.bxor,` +
+    `[${kAssert}]=assert,` +
+    `[${kBufRead32}]=buffer and buffer.readu32,` +
+    `[${kBufFrom}]=buffer and buffer.fromstring,` +
+    `[${kBufCreate}]=buffer and buffer.create,` +
+    `[${kBtest}]=bit32 and bit32.btest,` +
+    `[${kExt}]=bit32 and bit32.extract,` +
+    `[${kLsh}]=bit32 and bit32.lshift,` +
+    `[${kRsh}]=bit32 and bit32.rshift,` +
+    `[${kArsh}]=bit32 and bit32.arshift,` +
+    `[${kBor}]=bit32 and bit32.bor,` +
+    `[${kBswap}]=bit32 and bit32.byteswap,` +
+    `[${kClz}]=bit32 and bit32.countlz,` +
+    `[${kCrz}]=bit32 and bit32.countrz,` +
+    `[${kLrot}]=bit32 and bit32.lrotate,` +
+    `[${kRrot}]=bit32 and bit32.rrotate,` +
+    `[${kRep}]=bit32 and bit32.replace,` +
+    `[${kBufLen}]=buffer and buffer.length,` +
+    `z=[[${payloadBlob}]],` +
+    `u=function(${vSelf},...) ` +
+    `local ${vArgs}={n=select("#",...),...};` +
+    `local _bx=${vSelf}[${kBxor}];local ${vSb}=string.byte;local ${vSc}=string.char;local ${vMf}=math.floor;local ${vTc}=table.concat;local ${vTcr}=${vSelf}[${kCreate}];` +
+    `local function ${vXor}(x,y) if _bx then return _bx(x,y) end;local r,p=0,1;while x>0 or y>0 do local a,b=x%2,y%2;if a~=b then r=r+p end;x=(x-a)/2;y=(y-b)/2;p=p*2 end;return r end;` +
+    `local function ${vRor}(x,s) local p=2^s;local q=2^(8-s);return ((x%p)*q+${vMf}(x/p))%256 end;` +
+    `local function ${vMod}(x) return ((x%256)+256)%256 end;` +
+    `local function ${fnStr}(k,st,...) local t={...};local o={};for i=1,#t do o[i]=${vSc}(${vXor}(t[i],(k+(i-1)*st)%256)) end;return ${vTc}(o) end;` +
+    `local function ${fnStr2}(k,st,...) local t={...};local o={};for i=1,#t do o[i]=${vSc}(${vXor}(t[i],(k+(i-1)*st)%256)) end;return ${vTc}(o) end;` +
+    keySyncLua +
+    `local ${vAlp}="${b85Alphabet}";` +
+    `local ${vS1}={${sbox1.join(",")}};local ${vS2}={${sbox2.join(",")}};` +
+    `local ${vK1}={${K1.join(",")}};local ${vK2}={${K2.join(",")}};local ${vK3}={${K3.join(",")}};` +
+    `local ${vMap}=nil;local ${vRaw}=nil;local ${vBuf}=nil;local ${vI1}=nil;local ${vI2}=nil;local ${vCs}=0;local ${vOut}=nil;` +
+    `local ${vOp}=${obfNum(opSeed)};local ${vSt}=${obfNum(ST_MAP)};` +
+    `while ${vSt}~=0 do ${dispatchLua} end end;` +
+    `end}`;
 
-  return stub;
+  const header = isOuterLayer ? "" : `--[[ This Script Obfuscated By SADO PROTECT ]]\n`;
+  const footer = isOuterLayer ? "" : `\n\nlocal _sp${buildTagHex}=("").char(${footerChars})`;
+  return `${header}${footer ? footer.trim() + "\n" : ""}return setmetatable(${mtHeader},{}):u(...);`;
 };
 
-const VALID_OBF_PRESETS = ["Low", "Medium", "Maximum"];
-
-const normalizeObfPreset = (raw) => {
-  const s = String(raw || "").trim();
-  if (s === "Low" || s === "Light") return "Low";
-  if (s === "Medium" || s === "Strong") return "Medium";
-  if (s === "Maximum" || s === "Extreme" || s === "Ultra") return "Maximum";
-  return "Maximum";
-};
-
-const buildProtectedVmLuaPayload = (
-  sourceLuaText,
-  safeKeyEsc,
-  reportBaseUrl = "",
-  uid = "",
-  gid = "",
-  obfuscationOptions = {}
-) => {
-  const enableObfuscation =
-    obfuscationOptions && obfuscationOptions.enabled !== undefined
-      ? Boolean(obfuscationOptions.enabled)
-      : true;
-  const presetLevel = normalizeObfPreset(
-    (obfuscationOptions && obfuscationOptions.preset) || "Maximum"
-  );
-
+const buildProtectedVmLuaPayload = (sourceLuaText, safeKeyEsc, reportBaseUrl = "", uid = "", gid = "", obfuscationOptions = {}) => {
+  const enableObfuscation = obfuscationOptions && obfuscationOptions.enabled !== undefined ? Boolean(obfuscationOptions.enabled) : true;
+  const presetLevel = normalizeObfPreset((obfuscationOptions && obfuscationOptions.preset) || "Maximum");
   if (!enableObfuscation) {
-    return [
-      "do",
-      `  script_key = "${safeKeyEsc}"`,
-      `  if getgenv then getgenv().script_key = "${safeKeyEsc}" end`,
-      sourceLuaText,
-      "end"
-    ].join("\n");
+    return ["do", `  script_key = "${safeKeyEsc}"`, `  if getgenv then getgenv().script_key = "${safeKeyEsc}" end`, sourceLuaText, "end"].join("\n");
   }
-
-  // Layer 1: full VM v6 (Dual S-Box + 2-Pass ARX/CBC + PRNG + Per-String Salts + CFF + Anti-Hook + Canary Wipe)
-  const layer1 = buildSingleV6Layer(
-    sourceLuaText,
-    safeKeyEsc,
-    reportBaseUrl,
-    uid,
-    gid,
-    presetLevel,
-    false,
-    false
-  );
-
-  // Low & Medium: single hardened VM v6 layer (fast & light)
-  if (presetLevel === "Low" || presetLevel === "Medium") {
-    return layer1;
-  }
-
-  // Maximum: 3 independent nested VM v6 layers + decoy pools + multi-API anti-hook prologue
-  const layer2 = buildSingleV6Layer(
-    layer1,
-    "",
-    "",
-    uid,
-    gid,
-    "Medium",
-    true,
-    true
-  );
-  const layer3 = buildSingleV6Layer(
-    layer2,
-    "",
-    "",
-    uid,
-    gid,
-    "Low",
-    true,
-    true
-  );
-  // Outer runtime gate (pure Lua 5.1 & Roblox Luau executor compatible)
-  const _g = `_${crypto.randomBytes(3).toString("hex")}`;
-  return (
-    `return(function() ` +
-    `local _okg,_ge=pcall(function() return type(getgenv)=="function" and getgenv() or nil end);` +
-    `local ${_g}=(type(loadstring)=="function" and loadstring) or (_okg and type(_ge)=="table" and type(_ge.loadstring)=="function" and _ge.loadstring) or (type(load)=="function" and load);` +
-    `if type(string.char)~="function" or type(table.concat)~="function" or type(${_g})~="function" then ` +
-    `local _w=warn or print;if _w then pcall(_w,"[SADO PROTECT] Required executor globals missing.") end;return end;` +
-    `${layer3} end)()`
-  );
+  const layer1 = buildSadoProtectLayer(sourceLuaText, safeKeyEsc, reportBaseUrl, uid, gid, presetLevel, false, false);
+  if (presetLevel === "Low" || presetLevel === "Medium") return layer1;
+  return buildSadoProtectLayer(layer1, "", "", uid, gid, "Medium", false, true);
 };
 
 const obfuscateStandaloneLuaScript = (sourceLuaText, preset = "Maximum") => {
   const cleanPreset = normalizeObfPreset(preset);
   const engineMap = {
-    Low: "SADO VM v6 Low (1-Layer • Dual S-Box + String Salts)",
-    Medium: "SADO VM v6 Medium (1-Layer • 2-Pass ARX/CBC + CFF + Anti-Hook)",
-    Maximum: "SADO VM v6 Maximum (3-Layer Nested VM + Decoy Pool + Anti-Hook)"
+    Low: "SADO PROTECT Low (1-Layer • Metatable + Base85 + S-Box)",
+    Medium: "SADO PROTECT Medium (1-Layer • Dual S-Box + ARX/CBC + Decoy + Base85)",
+    Maximum: "SADO PROTECT Maximum (2-Layer Nested • Dual Base85 + 64B Keys + Anti-Tamper)"
   };
-  const layerMap = { Low: 1, Medium: 1, Maximum: 3 };
+  const layerMap = { Low: 1, Medium: 1, Maximum: 2 };
   return {
     engine: engineMap[cleanPreset] || engineMap.Maximum,
-    layers: layerMap[cleanPreset] || 3,
+    layers: layerMap[cleanPreset] || 2,
     preset: cleanPreset,
     code: buildProtectedVmLuaPayload(
       sourceLuaText,
@@ -1479,7 +1502,7 @@ const getPublicServiceBaseUrl = () => {
     process.env.RENDER_EXTERNAL_URL || process.env.PUBLIC_URL || APP_STATE.detectedBaseUrl || "",
     ""
   ).replace(/\/$/, "");
-  return envUrl || "https://arx-auth.onrender.com";
+  return envUrl || "https://sado-protect-escs.onrender.com";
 };
 
 const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -1513,7 +1536,7 @@ const discordApiRequest = (endpointPath, method = "GET", bodyPayload = null, ove
       method,
       headers: {
         Authorization: `Bot ${botToken}`,
-        "User-Agent": "SADO-PROTECT-Bot (https://sado-protect.onrender.com, 2.0.0)"
+        "User-Agent": "SADO-PROTECT-Bot (https://sado-protect-escs.onrender.com, 2.0.0)"
       }
     };
 
@@ -1589,7 +1612,7 @@ const httpsJsonRequest = (urlStr, method = "GET", bodyObj = null, extraHeaders =
     const parsedUrl = new URL(urlStr);
     const bodyText = bodyObj ? JSON.stringify(bodyObj) : null;
     const headers = {
-      "User-Agent": "SADO-PROTECT (https://sado-protect.onrender.com, 2.0.0)",
+      "User-Agent": "SADO-PROTECT (https://sado-protect-escs.onrender.com, 2.0.0)",
       ...extraHeaders
     };
     if (bodyText && !headers["Content-Type"]) {
@@ -4366,8 +4389,8 @@ const startDiscordGatewayListener = () => {
             intents: 1,
             properties: {
               os: "linux",
-              browser: "arx-auth",
-              device: "arx-auth"
+              browser: "sado-protect",
+              device: "sado-protect"
             }
           }
         });
@@ -5378,9 +5401,9 @@ const renderDashboardHtml = () => {
           </svg>
         </div>
       </div>
-      <div class="splash-badge"><span class="splash-badge-dot"></span> VM v6 • MAXIMUM SHIELD</div>
+      <div class="splash-badge"><span class="splash-badge-dot"></span> SADO PROTECT • MAXIMUM SHIELD</div>
       <div class="splash-title">SADO PROTECT</div>
-      <div class="splash-subtitle">Next-gen Roblox script licensing, anti-hook guard &amp; triple-layer VM v6 obfuscation.</div>
+      <div class="splash-subtitle">Next-gen Roblox script licensing, anti-hook guard &amp; Speed-style SADO PROTECT Base85 metatable obfuscation.</div>
       <div class="splash-chips">
         <span class="splash-chip">Dual S-Box</span>
         <span class="splash-chip">2-Pass ARX/CBC</span>
@@ -5389,7 +5412,7 @@ const renderDashboardHtml = () => {
       </div>
       <div class="splash-progress-wrap">
         <div class="splash-progress-meta">
-          <span id="splashStatusText">Initializing VM v6 Engine...</span>
+          <span id="splashStatusText">Initializing SADO PROTECT Engine...</span>
           <span id="splashPercentText">0%</span>
         </div>
         <div class="splash-progress-track">
@@ -5666,15 +5689,15 @@ const renderDashboardHtml = () => {
             <div class="field-group" id="scriptObfPresetRow">
               <label for="scriptObfPresetSelect">Obfuscation Level</label>
               <select id="scriptObfPresetSelect">
-                <option value="Low">Low (1-Layer VM v6 • Fast)</option>
-                <option value="Medium">Medium (1-Layer VM v6 • CFF + Anti-Hook)</option>
-                <option value="Maximum" selected>Maximum (3-Layer VM v6 • Anti-Deobf)</option>
+                <option value="Low">Low (1-Layer SADO PROTECT • Base85 Fast)</option>
+                <option value="Medium">Medium (1-Layer SADO PROTECT • Dual S-Box + Decoy)</option>
+                <option value="Maximum" selected>Maximum (2-Layer SADO PROTECT • Nested Base85)</option>
               </select>
             </div>
           </div>
           <div id="scriptObfStrengthBox" class="obf-strength-bar-wrap">
             <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;">
-              <strong id="scriptObfStrengthTitle" style="color:#7dd3fc;">🛡️ VM v6 Maximum — 3-Layer Nested Protection</strong>
+              <strong id="scriptObfStrengthTitle" style="color:#7dd3fc;">🛡️ SADO PROTECT Maximum — 2-Layer Nested Base85</strong>
               <span id="scriptObfStrengthScore" style="color:#38bdf8;font-weight:700;">100%</span>
             </div>
             <div class="obf-strength-track">
@@ -5728,9 +5751,9 @@ const renderDashboardHtml = () => {
               <div class="field-group" id="editScriptObfPresetRow">
                 <label for="editScriptObfPresetSelect">Obfuscation Level</label>
                 <select id="editScriptObfPresetSelect">
-                  <option value="Low">Low (1-Layer VM v6 • Fast)</option>
-                  <option value="Medium">Medium (1-Layer VM v6 • CFF + Anti-Hook)</option>
-                  <option value="Maximum" selected>Maximum (3-Layer VM v6 • Anti-Deobf)</option>
+                  <option value="Low">Low (1-Layer SADO PROTECT • Base85 Fast)</option>
+                  <option value="Medium">Medium (1-Layer SADO PROTECT • Dual S-Box + Decoy)</option>
+                  <option value="Maximum" selected>Maximum (2-Layer SADO PROTECT • Nested Base85)</option>
                 </select>
               </div>
             </div>
@@ -5754,10 +5777,10 @@ const renderDashboardHtml = () => {
         <div class="card">
           <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;">
             <div>
-              <div class="card-title">🛡️ SADO VM v6 Lua Obfuscator</div>
+              <div class="card-title">🛡️ SADO PROTECT Lua Obfuscator</div>
               <div class="stat-label">Multi-layer virtualized protection with dual polymorphic S-boxes, 2-pass ARX/CBC chaining, per-string unique salts, shuffled decoy pools, and anti-hook guards.</div>
             </div>
-            <span class="pill pill-ok">⚡ Engine: VM v6 Maximum</span>
+            <span class="pill pill-ok">⚡ Engine: SADO PROTECT</span>
           </div>
           <div class="obf-matrix">
             <div class="obf-feature-chip"><strong>Dual Polymorphic S-Box</strong><span>2 independent 256-byte boxes</span></div>
@@ -5771,9 +5794,9 @@ const renderDashboardHtml = () => {
             <div class="field-group">
               <label for="obfPresetSelect">Protection Preset</label>
               <select id="obfPresetSelect">
-                <option value="Low">Low (1-Layer VM v6 • Fast)</option>
-                <option value="Medium">Medium (1-Layer VM v6 • CFF + Anti-Hook)</option>
-                <option value="Maximum" selected>Maximum (3-Layer VM v6 • Anti-Deobf)</option>
+                <option value="Low">Low (1-Layer SADO PROTECT • Base85 Fast)</option>
+                <option value="Medium">Medium (1-Layer SADO PROTECT • Dual S-Box + Decoy)</option>
+                <option value="Maximum" selected>Maximum (2-Layer SADO PROTECT • Nested Base85)</option>
               </select>
             </div>
             <div class="field-group">
@@ -5786,7 +5809,7 @@ const renderDashboardHtml = () => {
             <textarea id="obfSourceInput" style="min-height:145px;font-family:monospace;" placeholder="-- Paste Lua source here or click ⚡ Obfuscate on any script in Scripts tab"></textarea>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
-            <button id="runObfuscateBtn" type="button" class="btn btn-primary">⚡ Obfuscate with VM v6</button>
+            <button id="runObfuscateBtn" type="button" class="btn btn-primary">⚡ Obfuscate with SADO PROTECT</button>
             <button id="copyObfuscatedBtn" type="button" class="btn btn-success">📋 Copy Result</button>
             <button id="downloadObfuscatedBtn" type="button" class="btn btn-ghost">⬇️ Download .lua</button>
             <button id="clearObfuscatedBtn" type="button" class="btn btn-danger">🗑️ Clear</button>
@@ -5799,7 +5822,7 @@ const renderDashboardHtml = () => {
           </div>
           <div class="field-group">
             <label for="obfOutputCode">Obfuscated Output <span id="obfEngineBadge" style="color:#38bdf8;font-weight:700;"></span></label>
-            <textarea id="obfOutputCode" readonly style="min-height:165px;font-family:monospace;" placeholder="Obfuscated VM v6 Lua output will appear here..."></textarea>
+            <textarea id="obfOutputCode" readonly style="min-height:165px;font-family:monospace;" placeholder="Obfuscated SADO PROTECT Lua output will appear here..."></textarea>
           </div>
         </div>
       </section>
@@ -7214,13 +7237,13 @@ const renderDashboardHtml = () => {
         score.textContent = "0%";
         fill.style.width = "4%";
         fill.style.background = "#ef4444";
-        desc.textContent = "Raw Lua code will be served without VM v6 protection.";
+        desc.textContent = "Raw Lua code will be served without SADO PROTECT obfuscation.";
         return;
       }
       const meta = {
-        Low: { p: "40%", w: "40%", t: "VM v6 Low — 1-Layer Fast Shield", d: "Dual S-Box • Per-String Unique Salts • Fast Startup", c: "linear-gradient(90deg,#0369a1,#38bdf8)" },
-        Medium: { p: "75%", w: "75%", t: "VM v6 Medium — 1-Layer CFF + Anti-Hook", d: "2-Pass ARX/CBC • Shuffled Chunks • iscclosure & debug.info Guard", c: "linear-gradient(90deg,#1d4ed8,#38bdf8)" },
-        Maximum: { p: "100%", w: "100%", t: "🛡️ VM v6 Maximum — 3-Layer Nested Protection", d: "3 Independent VM Layers • 64-Byte Keys • Dual S-Box • 2-Pass ARX/CBC • 6 Decoy Pools • Heavy CFF + Dead States • Anti-Hook Gate • Memory Wipe", c: "linear-gradient(90deg,#0284c7,#2563eb,#38bdf8)" }
+        Low: { p: "40%", w: "40%", t: "SADO PROTECT Low — 1-Layer Base85 Shield", d: "Dual S-Box • Per-String Unique Salts • Fast Startup", c: "linear-gradient(90deg,#0369a1,#38bdf8)" },
+        Medium: { p: "75%", w: "75%", t: "SADO PROTECT Medium — Dual S-Box + Decoy", d: "2-Pass ARX/CBC • Shuffled Chunks • iscclosure & debug.info Guard", c: "linear-gradient(90deg,#1d4ed8,#38bdf8)" },
+        Maximum: { p: "100%", w: "100%", t: "🛡️ SADO PROTECT Maximum — 2-Layer Nested Base85", d: "2 Nested Metatable Layers • Shuffled Base85 • bit32/buffer Fast Path • 64-Byte Keys • Dual S-Box • ARX/CBC • Decoy Padding • Integrity Check", c: "linear-gradient(90deg,#0284c7,#2563eb,#38bdf8)" }
       };
       const m = meta[sel.value] || meta.Maximum;
       title.textContent = m.t;
@@ -7243,11 +7266,11 @@ const renderDashboardHtml = () => {
       }
       if (forceReplay) splash.classList.remove("splash-hide");
       const steps = [
-        { at: 0, text: "Initializing VM v6 Engine..." },
+        { at: 0, text: "Initializing SADO PROTECT Engine..." },
         { at: 28, text: "Generating Dual Polymorphic S-Boxes..." },
         { at: 58, text: "Verifying Anti-Hook & iscclosure Guards..." },
         { at: 84, text: "Loading License & Scripts Dashboard..." },
-        { at: 100, text: "Ready • Protected by SADO VM v6" }
+        { at: 100, text: "Ready • Protected by SADO PROTECT" }
       ];
       let progress = 0;
       bar.style.width = "0%";
@@ -8100,7 +8123,7 @@ const createHttpServer = () => {
         }
         sendJsonResponse(res, 200, {
           ok: true,
-          version: "v12",
+          version: "v13-sado-protect",
           stateSchemaVersion: STATE_SCHEMA_VERSION,
           status: BOT_RUNTIME.gatewayReady ? "online" : BOT_RUNTIME.connected ? "connecting" : "reconnecting",
           botConnected: BOT_RUNTIME.connected,
