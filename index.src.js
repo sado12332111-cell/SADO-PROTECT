@@ -271,7 +271,7 @@ const buildSadoProtectLayer = (
     "_b0", "_b1", "_b2", "_b3", "_rl", "_ol", "_bf", "_r8",
     "_kl", "_bl", "_o", "_cs", "_pv", "_pg", "_e", "_n", "_sh",
     "_m2", "_c", "_m", "_pk", "_kb", "_br", "_r", "_cc", "_og",
-    "_up", "_q", "_bx",
+    "_up", "_q", "_bx", "_okb", "_okd", "_tj", "_tp",
     "if", "in", "or", "do", "to", "by", "of"
   ]);
   const reserved = new Set([
@@ -401,7 +401,8 @@ const buildSadoProtectLayer = (
   const iv = crypto.randomBytes(1)[0];
   const rol8 = (x, s) => (((x << s) | (x >>> (8 - s))) & 255);
 
-  const rawBuf = Buffer.from(sourceLuaText, "utf8");
+  const cleanSourceText = String(sourceLuaText || "").replace(/^\uFEFF/, "");
+  const rawBuf = Buffer.from(cleanSourceText, "utf8");
   const origLen = rawBuf.length;
   const encBytes = new Array(origLen);
   let checksum = 0;
@@ -579,21 +580,24 @@ const buildSadoProtectLayer = (
       ST_DEC85,
       `local _ol=${obfNum(origLen)};` +
         `${vBuf}=(${vTcr} and ${vTcr}(_ol)) or {};` +
-        `local ${vHasBuf}=type(${vSelf}[${kBufFrom}])==${encStr("function")} and type(${vSelf}[${kBufRead8}])==${encStr("function")} and type(${vSelf}[${kBufLen}])==${encStr("function")};` +
+        `local ${vHasBuf}=false;` +
         `local _rl=#${vRaw};local _j=1;local _p=1;` +
-        `if ${vHasBuf} then ` +
-        `local _bf=${vSelf}[${kBufFrom}](${vRaw});local _r8=${vSelf}[${kBufRead8}];` +
-        `while _p+4<=_rl and _j<=_ol do ` +
-        `local _c0=${vMap}[_r8(_bf,_p-1)] or 0;local _c1=${vMap}[_r8(_bf,_p)] or 0;` +
-        `local _c2=${vMap}[_r8(_bf,_p+1)] or 0;local _c3=${vMap}[_r8(_bf,_p+2)] or 0;local _c4=${vMap}[_r8(_bf,_p+3)] or 0;` +
+        `if type(${vSelf}[${kBufFrom}])==${encStr("function")} and type(${vSelf}[${kBufRead8}])==${encStr("function")} and type(${vSelf}[${kBufLen}])==${encStr("function")} then ` +
+        `local _okb,_bf=pcall(${vSelf}[${kBufFrom}],${vRaw});` +
+        `if _okb and _bf~=nil then ` +
+        `local _okd=pcall(function() local _r8=${vSelf}[${kBufRead8}];local _tj=1;local _tp=1;` +
+        `while _tp+4<=_rl and _tj<=_ol do ` +
+        `local _c0=${vMap}[_r8(_bf,_tp-1)] or 0;local _c1=${vMap}[_r8(_bf,_tp)] or 0;` +
+        `local _c2=${vMap}[_r8(_bf,_tp+1)] or 0;local _c3=${vMap}[_r8(_bf,_tp+2)] or 0;local _c4=${vMap}[_r8(_bf,_tp+3)] or 0;` +
         `local _v=((((_c0*85+_c1)*85+_c2)*85+_c3)*85+_c4);` +
         `local _b3=_v%256;_v=${vMf}(_v/256);local _b2=_v%256;_v=${vMf}(_v/256);local _b1=_v%256;_v=${vMf}(_v/256);local _b0=_v%256;` +
-        `if _j<=_ol then ${vBuf}[_j]=_b0;_j=_j+1 end;` +
-        `if _j<=_ol then ${vBuf}[_j]=_b1;_j=_j+1 end;` +
-        `if _j<=_ol then ${vBuf}[_j]=_b2;_j=_j+1 end;` +
-        `if _j<=_ol then ${vBuf}[_j]=_b3;_j=_j+1 end;` +
-        `_p=_p+5 end;_bf=nil ` +
-        `else ` +
+        `if _tj<=_ol then ${vBuf}[_tj]=_b0;_tj=_tj+1 end;` +
+        `if _tj<=_ol then ${vBuf}[_tj]=_b1;_tj=_tj+1 end;` +
+        `if _tj<=_ol then ${vBuf}[_tj]=_b2;_tj=_tj+1 end;` +
+        `if _tj<=_ol then ${vBuf}[_tj]=_b3;_tj=_tj+1 end;` +
+        `_tp=_tp+5 end end);` +
+        `if _okd then ${vHasBuf}=true end;_bf=nil end end;` +
+        `if not ${vHasBuf} then ` +
         `while _p+4<=_rl and _j<=_ol do ` +
         `local _c0=${vMap}[${vSb}(${vRaw},_p)] or 0;local _c1=${vMap}[${vSb}(${vRaw},_p+1)] or 0;` +
         `local _c2=${vMap}[${vSb}(${vRaw},_p+2)] or 0;local _c3=${vMap}[${vSb}(${vRaw},_p+3)] or 0;local _c4=${vMap}[${vSb}(${vRaw},_p+4)] or 0;` +
@@ -636,7 +640,7 @@ const buildSadoProtectLayer = (
       ST_CHK,
       `local _cc=${vXor}(${vXor}(${vXor}(${vCs},${obfNum(wmA)}),${obfNum(wmB)}),${obfNum(wmC)})%2147483647;` +
         `if _cc~=${obfNum(canary)} then ${vOut}=nil;${reportExpr ? `${reportExpr};` : ""}` +
-        `local ${vW}=warn or print;if ${vW} then pcall(${vW},${encStr("[SADO PROTECT] Payload integrity check failed.")}) end;` +
+        `local ${vW}=warn or print;if ${vW} then pcall(${vW},${encStr("[SADO PROTECT v15] Payload integrity check failed.")}) end;` +
         `${vSt}=0 else ${vSt}=${obfNum(ST_EXEC)} end`
     ],
     [
@@ -647,14 +651,14 @@ const buildSadoProtectLayer = (
         ` or (type(_og)==${encStr("table")} and type(_og[${encStr("loadstring")}])==${encStr("function")} and _og[${encStr("loadstring")}])` +
         ` or (type(_G)==${encStr("table")} and type(_G[${encStr("loadstring")}])==${encStr("function")} and _G[${encStr("loadstring")}])` +
         ` or (type(load)==${encStr("function")} and load);` +
-        `if type(${vLs})~=${encStr("function")} then ${vOut}=nil;local ${vW}=warn or print;if ${vW} then pcall(${vW},${encStr("[SADO PROTECT] Executor loadstring unavailable.")}) end;${vSt}=0 ` +
+        `if type(${vLs})~=${encStr("function")} then ${vOut}=nil;local ${vW}=warn or print;if ${vW} then pcall(${vW},${encStr("[SADO PROTECT v15] Executor loadstring unavailable.")}) end;${vSt}=0 ` +
         `else ` +
         `local ${vFn},${vErr}=${vLs}(${vOut});${vOut}=nil;` +
         `if type(${vFn})==${encStr("function")} then ` +
-        `local _up=unpack or (table and table.unpack);local ${vOk},${vRes};if _up then ${vOk},${vRes}=pcall(${vFn},_up(${vArgs},1,${vArgs}.n)) else ${vOk},${vRes}=pcall(${vFn}) end;${vFn}=nil;` +
-        `if not ${vOk} then local ${vW}=warn or print;if ${vW} then pcall(${vW},${encStr("[SADO PROTECT] Runtime error: ")}..tostring(${vRes})) end ` +
+        `local _up=unpack or (table and table.unpack);local ${vOk},${vRes};if _up and ${vArgs}.n>0 then ${vOk},${vRes}=pcall(${vFn},_up(${vArgs},1,${vArgs}.n)) else ${vOk},${vRes}=pcall(${vFn}) end;${vFn}=nil;` +
+        `if not ${vOk} then local ${vW}=warn or print;if ${vW} then pcall(${vW},${encStr("[SADO PROTECT v15] Runtime error: ")}..tostring(${vRes})) end ` +
         `else return ${vRes} end ` +
-        `else local ${vW}=warn or print;if ${vW} then pcall(${vW},${encStr("[SADO PROTECT] Load error: ")}..tostring(${vErr})) end end;` +
+        `else local ${vW}=warn or print;if ${vW} then pcall(${vW},${encStr("[SADO PROTECT v15] Load error: ")}..tostring(${vErr})) end end;` +
         `${vSt}=0 end ` +
         `else ${vSt}=${obfNum(ST_DEAD)} end`
     ],
@@ -724,8 +728,7 @@ const buildSadoProtectLayer = (
     `end}`;
 
   const header = isOuterLayer ? "" : `--[[ This Script Obfuscated By SADO PROTECT ]]\n`;
-  const footer = isOuterLayer ? "" : `\n\nlocal _sp${buildTagHex}=("").char(${footerChars})`;
-  return `${header}${footer ? footer.trim() + "\n" : ""}return setmetatable(${mtHeader},{}):u(...);`;
+  return `${header}return setmetatable(${mtHeader},{}):u(...);`;
 };
 
 const buildProtectedVmLuaPayload = (sourceLuaText, safeKeyEsc, reportBaseUrl = "", uid = "", gid = "", obfuscationOptions = {}) => {
@@ -8129,7 +8132,7 @@ const createHttpServer = () => {
         }
         sendJsonResponse(res, 200, {
           ok: true,
-          version: "v14-sado-protect",
+          version: "v15-sado-protect",
           stateSchemaVersion: STATE_SCHEMA_VERSION,
           status: BOT_RUNTIME.gatewayReady ? "online" : BOT_RUNTIME.connected ? "connecting" : "reconnecting",
           botConnected: BOT_RUNTIME.connected,
