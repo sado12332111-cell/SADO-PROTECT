@@ -231,18 +231,14 @@ const formatFreeModeRemaining = (fmObj) => {
   return `${days} day(s) left`;
 };
 
-// SADO PROTECT Metatable + Base85 + bit32/buffer Obfuscation Engine (Speed Protect style)
-const BASE85_BASE_ALPHABET =
-  "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+,-./:;<=>?@^_~";
-if (BASE85_BASE_ALPHABET.length !== 85) {
-  throw new Error("BASE85 alphabet length mismatch: " + BASE85_BASE_ALPHABET.length);
-}
-if (new Set(BASE85_BASE_ALPHABET).size !== 85) {
-  throw new Error("BASE85 alphabet has duplicate chars");
-}
-if (/[\[\]\\'"\s]/.test(BASE85_BASE_ALPHABET)) {
-  throw new Error("BASE85 alphabet contains unsafe char");
-}
+// SADO PROTECT v16 — Clean Safe-B64 Multi-Round Cipher Obfuscator
+// Engineered from scratch for 100% Lua 5.1 & Roblox Luau executor compatibility:
+// - Pure alphanumeric shuffled Base64 alphabet (A-Z, a-z, 0-9, -, _) — zero [[...]] or escape quirks
+// - Pure integer arithmetic mod 256 cipher (zero bit32/buffer/table.create/table.pack dependency)
+// - Unique randomized S-Box(es), key stream, LCG PRNG stream, CBC chaining & chunk order
+// - Integrity checksum with optional tamper report & clear [SADO PROTECT v16] error logging
+const SAFE_B64_BASE_ALPHABET =
+  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
 const VALID_OBF_PRESETS = ["Low", "Medium", "Maximum"];
 
@@ -254,481 +250,274 @@ const normalizeObfPreset = (raw) => {
   return "Maximum";
 };
 
-const buildSadoProtectLayer = (
+const buildSadoShieldLayer = (
   sourceLuaText,
   safeKeyEsc,
   reportBaseUrl = "",
   uid = "",
   gid = "",
   presetLevel = "Maximum",
-  isOuterLayer = false,
-  compactEnvelope = false
+  isOuterLayer = false
 ) => {
-  const usedNames = new Set([
-    "a", "u", "z", "n", "i", "k", "t", "o", "r", "p", "x", "y", "s", "b", "d", "q",
-    "st", "ok", "fn", "_G",
-    "_i", "_j", "_p", "_v", "_c0", "_c1", "_c2", "_c3", "_c4",
-    "_b0", "_b1", "_b2", "_b3", "_rl", "_ol", "_bf", "_r8",
-    "_kl", "_bl", "_o", "_cs", "_pv", "_pg", "_e", "_n", "_sh",
-    "_m2", "_c", "_m", "_pk", "_kb", "_br", "_r", "_cc", "_og",
-    "_up", "_q", "_bx", "_okb", "_okd", "_tj", "_tp",
-    "if", "in", "or", "do", "to", "by", "of"
-  ]);
-  const reserved = new Set([
-    "and", "break", "do", "else", "elseif", "end", "false", "for", "function",
-    "goto", "if", "in", "local", "nil", "not", "or", "repeat", "return",
-    "then", "true", "until", "while", "self"
-  ]);
-  const genId = (minLen = 2, maxLen = 3) => {
-    const first = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
-    const rest = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_";
-    for (let attempt = 0; attempt < 200; attempt++) {
-      const len = minLen + (crypto.randomBytes(1)[0] % (maxLen - minLen + 1));
-      let s = first[crypto.randomBytes(1)[0] % first.length];
-      for (let i = 1; i < len; i++) {
-        s += rest[crypto.randomBytes(1)[0] % rest.length];
-      }
-      if (!usedNames.has(s) && !reserved.has(s) && s !== "_") {
-        usedNames.add(s);
-        return s;
-      }
+  const rngByte = () => crypto.randomBytes(1)[0];
+  const rngInt = (max) => crypto.randomBytes(4).readUInt32BE(0) % max;
+  const shuffle = (arr) => {
+    for (let i = arr.length - 1; i > 0; i--) {
+      const j = rngInt(i + 1);
+      const t = arr[i];
+      arr[i] = arr[j];
+      arr[j] = t;
     }
-    const fb = `_s${crypto.randomBytes(4).toString("hex")}`;
-    usedNames.add(fb);
-    return fb;
+    return arr;
   };
 
-  const usedKeys = new Set();
-  const genKey = (max = 250) => {
-    for (let attempt = 0; attempt < 200; attempt++) {
-      const k = (crypto.randomBytes(2).readUInt16BE(0) % max) + 1;
-      if (!usedKeys.has(k)) {
-        usedKeys.add(k);
-        return k;
-      }
-    }
-    let k = 1;
-    while (usedKeys.has(k)) k++;
-    usedKeys.add(k);
-    return k;
-  };
+  // Guaranteed collision-free identifier generator
+  let idCounter = 0;
+  const idPrefix = (() => {
+    const letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    return letters[rngInt(letters.length)] + letters[rngInt(letters.length)];
+  })();
+  const nextId = () => `_${idPrefix}${(++idCounter).toString(36)}`;
 
-  const obfNum = (n) => {
-    if (compactEnvelope) return String(n);
-    const r = (crypto.randomBytes(2).readUInt16BE(0) % 700) + 53;
-    const mode = crypto.randomBytes(1)[0] % 4;
-    if (mode === 0) return `(${n + r}-${r})`;
-    if (mode === 1) return `(${n - r}+${r})`;
-    if (mode === 2) {
-      const q = Math.floor(n / 2);
-      return `(${q}*2+${n - q * 2})`;
-    }
-    return `((${n + r}+${r})-${r * 2})`;
-  };
+  // Per-build shuffled URL-safe Base64 alphabet (no padding, no quotes/brackets/symbols)
+  const alphaArr = shuffle(SAFE_B64_BASE_ALPHABET.split(""));
+  const b64Alphabet = alphaArr.join("");
 
-  // Per-build shuffled 85-char alphabet for z=[[...]]
-  const alphaArr = BASE85_BASE_ALPHABET.split("");
-  for (let i = alphaArr.length - 1; i > 0; i--) {
-    const j = crypto.randomBytes(2).readUInt16BE(0) % (i + 1);
-    const t = alphaArr[i];
-    alphaArr[i] = alphaArr[j];
-    alphaArr[j] = t;
-  }
-  const b85Alphabet = alphaArr.join("");
-
-  const encodeBase85 = (bytes) => {
+  const encodeSafeB64 = (bytes) => {
     let out = "";
     const len = bytes.length;
-    for (let i = 0; i < len; i += 4) {
-      const b0 = bytes[i] || 0;
+    for (let i = 0; i < len; i += 3) {
+      const b0 = bytes[i];
       const b1 = i + 1 < len ? bytes[i + 1] : 0;
       const b2 = i + 2 < len ? bytes[i + 2] : 0;
-      const b3 = i + 3 < len ? bytes[i + 3] : 0;
-      let val = b0 * 16777216 + b1 * 65536 + b2 * 256 + b3;
-      const d4 = val % 85; val = Math.floor(val / 85);
-      const d3 = val % 85; val = Math.floor(val / 85);
-      const d2 = val % 85; val = Math.floor(val / 85);
-      const d1 = val % 85; val = Math.floor(val / 85);
-      const d0 = val % 85;
-      out += alphaArr[d0] + alphaArr[d1] + alphaArr[d2] + alphaArr[d3] + alphaArr[d4];
+      const n = (b0 << 16) | (b1 << 8) | b2;
+      out += alphaArr[(n >>> 18) & 63];
+      out += alphaArr[(n >>> 12) & 63];
+      if (i + 1 < len) out += alphaArr[(n >>> 6) & 63];
+      if (i + 2 < len) out += alphaArr[n & 63];
     }
     return out;
   };
 
-  const genDecoyChars = (count) => {
-    let s = "";
-    for (let i = 0; i < count; i++) {
-      s += alphaArr[crypto.randomBytes(1)[0] % 85];
-    }
-    return s;
-  };
-
-  // Watermark tied to uid+gid
-  const wmSource = `${uid}:${gid}:SADO_PROTECT_SP`;
-  const wmHash = crypto.createHash("sha256").update(wmSource).digest("hex");
-  const wmA = parseInt(wmHash.slice(0, 4), 16);
-  const wmB = parseInt(wmHash.slice(4, 8), 16);
-  const wmC = parseInt(wmHash.slice(8, 12), 16);
-
-  // Dual independent polymorphic 256-byte S-Boxes
-  const genSbox = () => {
-    const box = Array.from({ length: 256 }, (_, idx) => idx);
-    for (let i = 255; i > 0; i--) {
-      const j = crypto.randomBytes(2).readUInt16BE(0) % (i + 1);
-      const tmp = box[i];
-      box[i] = box[j];
-      box[j] = tmp;
-    }
-    return box;
-  };
-  const sbox1 = genSbox();
-  const sbox2 = genSbox();
-
-  const keyLen = presetLevel === "Low" ? 16 : presetLevel === "Maximum" ? 64 : 32;
-  const genKeyTable = () => Array.from({ length: keyLen }, () => crypto.randomBytes(1)[0]);
-  const K1 = genKeyTable();
-  const K2 = genKeyTable();
-  const K3 = genKeyTable();
-  const combinedKeyByte = (i) =>
-    (((K1[i % keyLen] + K2[i % keyLen]) % 256) ^ K3[i % keyLen]) & 255;
-
-  const saltA = (crypto.randomBytes(1)[0] % 211) + 17;
-  const saltB = (crypto.randomBytes(1)[0] % 29) + 5;
-  const saltC = (crypto.randomBytes(1)[0] % 37) + 11;
-  const saltD = (crypto.randomBytes(1)[0] % 199) + 23;
-  const rotSeed = (crypto.randomBytes(1)[0] % 7) + 1;
-  const prngSeed = (crypto.randomBytes(4).readUInt32BE(0) % 2147483000) + 123;
-  const iv = crypto.randomBytes(1)[0];
-  const rol8 = (x, s) => (((x << s) | (x >>> (8 - s))) & 255);
-
-  const cleanSourceText = String(sourceLuaText || "").replace(/^\uFEFF/, "");
-  const rawBuf = Buffer.from(cleanSourceText, "utf8");
+  // Strip UTF-8 BOM before encrypting
+  const cleanSource = String(sourceLuaText || "").replace(/^\uFEFF/, "");
+  const rawBuf = Buffer.from(cleanSource, "utf8");
   const origLen = rawBuf.length;
+
+  // Per-build key material & S-Boxes
+  const keyLen = presetLevel === "Low" ? 16 : presetLevel === "Maximum" ? 64 : 32;
+  const key1 = Array.from({ length: keyLen }, () => rngByte());
+  const key2 = Array.from({ length: keyLen }, () => rngByte());
+  const sbox1 = shuffle(Array.from({ length: 256 }, (_, i) => i));
+  const sbox2 = presetLevel === "Low" ? null : shuffle(Array.from({ length: 256 }, (_, i) => i));
+  const saltA = (rngByte() % 200) + 17;
+  const saltB = (rngByte() % 31) + 5;
+  const saltC = (rngByte() % 43) + 11;
+  const prngSeed = (rngInt(2147480000)) + 137;
+  const iv = rngByte();
+
+  // Encrypt: pure integer math mod 256 (100% identical in Lua 5.1 & Roblox Luau)
+  // Round 1 (all presets): additive stream + rolling salt + LCG PRNG + CBC + S-Box 1
+  // Round 2 (Medium/Maximum): second key + salt + CBC2 + S-Box 2
   const encBytes = new Array(origLen);
-  let checksum = 0;
   let prng = prngSeed;
-  let prev = iv;
+  let prev1 = iv;
+  let prev2 = (iv + saltC) % 256;
+  let checksum = 0;
 
   for (let i = 0; i < origLen; i++) {
     prng = (prng * 48271) % 2147483647;
     const pk = prng % 256;
-    const kByte = combinedKeyByte(i);
-    const rolling = (i * saltB + saltA) & 255;
-    const branch = i % 4;
-    let mixed;
-    if (branch === 0) {
-      mixed = rawBuf[i] ^ kByte ^ rolling ^ pk;
-    } else if (branch === 1) {
-      mixed = ((rawBuf[i] + kByte) % 256) ^ rolling ^ pk;
-    } else if (branch === 2) {
-      mixed = (((rawBuf[i] ^ kByte) + rolling) % 256) ^ pk;
-    } else {
-      mixed = rawBuf[i] ^ ((kByte + rolling + pk) % 256);
+    const k1 = key1[i % keyLen];
+    const r1 = (i * saltB + saltA) % 256;
+    const m1 = (rawBuf[i] + k1 + r1 + pk + prev1) % 256;
+    let c = sbox1[m1];
+    prev1 = c;
+
+    if (sbox2) {
+      const k2 = key2[i % keyLen];
+      const r2 = (i * saltC + saltA) % 256;
+      const m2 = (c + k2 + r2 + prev2) % 256;
+      c = sbox2[m2];
+      prev2 = c;
     }
-    mixed = (mixed ^ prev) & 255;
-    const p1 = sbox1[mixed];
-    prev = p1;
-    const sh = ((i + rotSeed) % 7) + 1;
-    const m2 = (i * saltC + saltD) & 255;
-    const finalByte = sbox2[(rol8(p1, sh) ^ m2) & 255];
-    encBytes[i] = finalByte;
-    checksum = (checksum + finalByte * ((i % 251) + 1)) % 1000000007;
+
+    encBytes[i] = c;
+    checksum = (checksum + c * ((i % 251) + 1)) % 1000000007;
   }
 
-  const canary = (checksum ^ wmA ^ wmB ^ wmC) % 2147483647;
+  // Watermark salt combined with checksum (pure mod arithmetic, no signed/unsigned mismatch)
+  const wmHash = crypto
+    .createHash("sha256")
+    .update(`${uid}:${gid}:SADO_V16`)
+    .digest("hex");
+  const wmOffset = parseInt(wmHash.slice(0, 6), 16) % 1000000007;
+  const expectedTag = (checksum + wmOffset) % 1000000007;
 
-  // Encode with Base85 + optional random decoy prefix & suffix noise
-  const realB85 = encodeBase85(encBytes);
-  const decoyPrefixLen = presetLevel === "Low" ? 0 : presetLevel === "Medium" ? 32 : (compactEnvelope ? 24 : 80);
-  const decoySuffixLen = presetLevel === "Low" ? 0 : presetLevel === "Medium" ? 28 : (compactEnvelope ? 20 : 72);
-  const payloadBlob = genDecoyChars(decoyPrefixLen) + realB85 + genDecoyChars(decoySuffixLen);
-  const sliceStart = decoyPrefixLen + 1; // 1-based Lua index
-  const sliceEnd = decoyPrefixLen + realB85.length;
+  // Encode & split into clean shuffled chunks for table reconstruction
+  const b64Str = encodeSafeB64(encBytes);
+  const chunkSize = presetLevel === "Low" ? 260 : 180;
+  const chunks = [];
+  for (let i = 0; i < b64Str.length; i += chunkSize) {
+    chunks.push({ idx: chunks.length + 1, data: b64Str.slice(i, i + chunkSize) });
+  }
+  shuffle(chunks);
+  const chunkAssigns = chunks.map((c) => `[${c.idx}]="${c.data}"`).join(",");
 
-  // Randomize numeric keys for Speed Protect–style metatable dispatch table
-  const kBxor = genKey(250);
-  const kBand = genKey(250);
-  const kBor = genKey(250);
-  const kBnot = genKey(250);
-  const kLsh = genKey(250);
-  const kRsh = genKey(250);
-  const kLrot = genKey(250);
-  const kRrot = genKey(250);
-  const kExt = genKey(250);
-  const kRep = genKey(250);
-  const kBtest = genKey(250);
-  const kBswap = genKey(250);
-  const kClz = genKey(250);
-  const kCrz = genKey(250);
-  const kArsh = genKey(250);
-  const kPack = genKey(250);
-  const kCreate = genKey(250);
-  const kType = genKey(250);
-  const kSub = genKey(250);
-  const kTostr = genKey(250);
-  const kAssert = genKey(250);
-  const kBufFrom = genKey(250);
-  const kBufRead8 = genKey(250);
-  const kBufWrite8 = genKey(250);
-  const kBufRead32 = genKey(250);
-  const kBufCreate = genKey(250);
-  const kBufLen = genKey(250);
-
-  // Encrypted string decoder helpers (eu & Oe style)
-  const fnStr = genId(2, 2);
-  const fnStr2 = genId(2, 2);
-  const vSelf = genId(2, 2);
-  const vXor = genId(2, 2);
-  const vRor = genId(2, 2);
-  const vMod = genId(2, 2);
-  const vSb = genId(2, 2);
-  const vSc = genId(2, 2);
-  const vMf = genId(2, 2);
-  const vTc = genId(2, 2);
-  const vTcr = genId(2, 2);
-  const vAlp = genId(2, 2);
-  const vMap = genId(2, 2);
-  const vRaw = genId(2, 2);
-  const vBuf = genId(2, 2);
-  const vHasBuf = genId(2, 2);
-  const vS1 = genId(2, 2);
-  const vS2 = genId(2, 2);
-  const vI1 = genId(2, 2);
-  const vI2 = genId(2, 2);
-  const vK1 = genId(2, 2);
-  const vK2 = genId(2, 2);
-  const vK3 = genId(2, 2);
-  const vCs = genId(2, 2);
-  const vPv = genId(2, 2);
-  const vPg = genId(2, 2);
-  const vOut = genId(2, 2);
-  const vLs = genId(2, 2);
-  const vFn = genId(2, 2);
-  const vErr = genId(2, 2);
-  const vGenv = genId(2, 2);
-  const vArgs = genId(2, 2);
-  const vOk = genId(2, 2);
-  const vRes = genId(2, 2);
-  const vW = genId(2, 2);
-  const vSt = genId(2, 2);
-  const vOp = genId(2, 2);
-
+  // Safe string encoder (pure additive mod 256 — no bit32/XOR needed)
+  const fnStr = nextId();
   const encStr = (str) => {
-    const k = (crypto.randomBytes(1)[0] % 187) + 33;
-    const st = (crypto.randomBytes(1)[0] % 29) + 7;
+    const k = (rngByte() % 180) + 25;
+    const st = (rngByte() % 29) + 7;
     const buf = Buffer.from(String(str), "utf8");
-    const arr = new Array(buf.length);
+    const vals = [];
     for (let i = 0; i < buf.length; i++) {
-      arr[i] = (buf[i] ^ ((k + i * st) & 255)) & 255;
+      vals.push((buf[i] + k + i * st) % 256);
     }
-    const helper = (crypto.randomBytes(1)[0] & 1) === 0 ? fnStr : fnStr2;
-    return `${helper}(${k},${st},${arr.join(",")})`;
+    return `${fnStr}(${k},${st},${vals.join(",")})`;
   };
 
-  const pow2Table = Array.from({ length: 33 }, (_, i) => Math.pow(2, i)).join(",");
+  // All local variables with guaranteed-unique names
+  const vArgs = nextId();
+  const vArgN = nextId();
+  const vSb = nextId();
+  const vSc = nextId();
+  const vMf = nextId();
+  const vTc = nextId();
+  const vAlp = nextId();
+  const vMap = nextId();
+  const vParts = nextId();
+  const vRaw = nextId();
+  const vRLen = nextId();
+  const vBytes = nextId();
+  const vBLen = nextId();
+  const vOLen = nextId();
+  const vS1 = nextId();
+  const vI1 = nextId();
+  const vS2 = nextId();
+  const vI2 = nextId();
+  const vK1 = nextId();
+  const vK2 = nextId();
+  const vOut = nextId();
+  const vOutStr = nextId();
+  const vPg = nextId();
+  const vP1 = nextId();
+  const vP2 = nextId();
+  const vCs = nextId();
+  const vGenv = nextId();
+  const vLs = nextId();
+  const vFn = nextId();
+  const vErr = nextId();
+  const vUp = nextId();
+  const vOk = nextId();
+  const vRes = nextId();
+  const vWarn = nextId();
+  const vKey = nextId();
+  const vOpq = nextId();
+
+  const opaqueSeed = (rngByte() % 41) + 7;
   const safeReportUrl = String(reportBaseUrl || "");
   const safeUid = String(uid || "");
   const safeGid = String(gid || "");
-  const reportExpr =
+  const reportLua =
     safeReportUrl && safeUid && !isOuterLayer
-      ? `pcall(function() game:HttpGet(${encStr(`${safeReportUrl}/loader-report?uid=${safeUid}&gid=${safeGid}&reason=TAMPER`)}) end)`
+      ? `pcall(function() game:HttpGet(${encStr(`${safeReportUrl}/loader-report?uid=${safeUid}&gid=${safeGid}&reason=TAMPER`)}) end);`
       : "";
 
   const keySyncLua =
     safeKeyEsc && !isOuterLayer
-      ? `script_key=${encStr(safeKeyEsc)};` +
+      ? `local ${vKey}=${encStr(safeKeyEsc)};` +
+        `script_key=${vKey};` +
         `local ${vGenv};pcall(function() if type(getgenv)==${encStr("function")} then ${vGenv}=getgenv() end end);` +
-        `if type(${vGenv})==${encStr("table")} then pcall(function() ${vGenv}[${encStr("script_key")}]=${encStr(safeKeyEsc)} end) end;` +
-        `if type(_G)==${encStr("table")} then pcall(function() _G[${encStr("script_key")}]=${encStr(safeKeyEsc)} end) end;`
+        `if type(${vGenv})==${encStr("table")} then pcall(function() ${vGenv}[${encStr("script_key")}]=${vKey} end) end;` +
+        `if type(_G)==${encStr("table")} then pcall(function() _G[${encStr("script_key")}]=${vKey} end) end;`
       : "";
 
-  // Control-flow-flattened state IDs
-  const opSeed = (crypto.randomBytes(1)[0] % 47) + 11;
-  const stIds = new Set();
-  const nextSt = () => {
-    while (true) {
-      const id = (crypto.randomBytes(2).readUInt16BE(0) % 70000) + 1000;
-      if (!stIds.has(id)) {
-        stIds.add(id);
-        return id;
-      }
-    }
-  };
-  const ST_MAP = nextSt();
-  const ST_DEC85 = nextSt();
-  const ST_CIPH = nextSt();
-  const ST_CHK = nextSt();
-  const ST_EXEC = nextSt();
-  const ST_DEAD = nextSt();
+  // Round 2 inverse block only emitted when sbox2 is used (Medium & Maximum)
+  const round2Setup = sbox2
+    ? `local ${vS2}={${sbox2.join(",")}};local ${vI2}={};for _i=1,256 do ${vI2}[${vS2}[_i]]=_i-1 end;${vS2}=nil;` +
+      `local ${vK2}={${key2.join(",")}};local ${vP2}=${(iv + saltC) % 256};`
+    : "";
+  const round2Step = sbox2
+    ? `local _c2=${vI2}[_b];if _c2==nil then _c2=0 end;` +
+      `local _m2=(_c2-${vK2}[((_i-1)%${keyLen})+1]-(((_i-1)*${saltC}+${saltA})%256)-${vP2})%256;` +
+      `if _m2<0 then _m2=_m2+256 end;${vP2}=_b;_b=_m2;`
+    : "";
 
-  const buildTagHex = crypto.randomBytes(4).toString("hex");
-  const buildIdNum = (crypto.randomBytes(1)[0] % 89) + 10;
-  const footerChars = `SADO-BUILD:${buildIdNum}`
-    .split("")
-    .map((c) => c.charCodeAt(0))
-    .join(",");
-
-  const stateCode = [
-    [
-      ST_MAP,
-      `${vMap}={};for _i=1,#${vAlp} do ${vMap}[${vSb}(${vAlp},_i)]=_i-1 end;` +
-        `${vRaw}=${vSelf}[${kSub}](${vSelf}.z,${obfNum(sliceStart)},${obfNum(sliceEnd)});` +
-        `${vSelf}.z=nil;${vAlp}=nil;` +
-        `${vSt}=${obfNum(ST_DEC85)}`
-    ],
-    [
-      ST_DEC85,
-      `local _ol=${obfNum(origLen)};` +
-        `${vBuf}=(${vTcr} and ${vTcr}(_ol)) or {};` +
-        `local ${vHasBuf}=false;` +
-        `local _rl=#${vRaw};local _j=1;local _p=1;` +
-        `if type(${vSelf}[${kBufFrom}])==${encStr("function")} and type(${vSelf}[${kBufRead8}])==${encStr("function")} and type(${vSelf}[${kBufLen}])==${encStr("function")} then ` +
-        `local _okb,_bf=pcall(${vSelf}[${kBufFrom}],${vRaw});` +
-        `if _okb and _bf~=nil then ` +
-        `local _okd=pcall(function() local _r8=${vSelf}[${kBufRead8}];local _tj=1;local _tp=1;` +
-        `while _tp+4<=_rl and _tj<=_ol do ` +
-        `local _c0=${vMap}[_r8(_bf,_tp-1)] or 0;local _c1=${vMap}[_r8(_bf,_tp)] or 0;` +
-        `local _c2=${vMap}[_r8(_bf,_tp+1)] or 0;local _c3=${vMap}[_r8(_bf,_tp+2)] or 0;local _c4=${vMap}[_r8(_bf,_tp+3)] or 0;` +
-        `local _v=((((_c0*85+_c1)*85+_c2)*85+_c3)*85+_c4);` +
-        `local _b3=_v%256;_v=${vMf}(_v/256);local _b2=_v%256;_v=${vMf}(_v/256);local _b1=_v%256;_v=${vMf}(_v/256);local _b0=_v%256;` +
-        `if _tj<=_ol then ${vBuf}[_tj]=_b0;_tj=_tj+1 end;` +
-        `if _tj<=_ol then ${vBuf}[_tj]=_b1;_tj=_tj+1 end;` +
-        `if _tj<=_ol then ${vBuf}[_tj]=_b2;_tj=_tj+1 end;` +
-        `if _tj<=_ol then ${vBuf}[_tj]=_b3;_tj=_tj+1 end;` +
-        `_tp=_tp+5 end end);` +
-        `if _okd then ${vHasBuf}=true end;_bf=nil end end;` +
-        `if not ${vHasBuf} then ` +
-        `while _p+4<=_rl and _j<=_ol do ` +
-        `local _c0=${vMap}[${vSb}(${vRaw},_p)] or 0;local _c1=${vMap}[${vSb}(${vRaw},_p+1)] or 0;` +
-        `local _c2=${vMap}[${vSb}(${vRaw},_p+2)] or 0;local _c3=${vMap}[${vSb}(${vRaw},_p+3)] or 0;local _c4=${vMap}[${vSb}(${vRaw},_p+4)] or 0;` +
-        `local _v=((((_c0*85+_c1)*85+_c2)*85+_c3)*85+_c4);` +
-        `local _b3=_v%256;_v=${vMf}(_v/256);local _b2=_v%256;_v=${vMf}(_v/256);local _b1=_v%256;_v=${vMf}(_v/256);local _b0=_v%256;` +
-        `if _j<=_ol then ${vBuf}[_j]=_b0;_j=_j+1 end;` +
-        `if _j<=_ol then ${vBuf}[_j]=_b1;_j=_j+1 end;` +
-        `if _j<=_ol then ${vBuf}[_j]=_b2;_j=_j+1 end;` +
-        `if _j<=_ol then ${vBuf}[_j]=_b3;_j=_j+1 end;` +
-        `_p=_p+5 end end;` +
-        `${vRaw}=nil;${vMap}=nil;` +
-        `${vSt}=${obfNum(ST_CIPH)}`
-    ],
-    [
-      ST_CIPH,
-      `${vI1}={};for _i=1,256 do ${vI1}[${vS1}[_i]]=_i-1 end;${vS1}=nil;` +
-        `${vI2}={};for _i=1,256 do ${vI2}[${vS2}[_i]]=_i-1 end;${vS2}=nil;` +
-        `local _kl=${obfNum(keyLen)};local _bl=${obfNum(origLen)};local _o=(${vTcr} and ${vTcr}(_bl)) or {};` +
-        `local _cs=0;local _pv=${obfNum(iv)};local _pg=${obfNum(prngSeed)};` +
-        `for _i=1,_bl do local _e=${vBuf}[_i];` +
-        `_cs=(_cs+_e*(((_i-1)%251)+1))%1000000007;` +
-        `local _n=_i-1;` +
-        `local _sh=((_n+${obfNum(rotSeed)})%7)+1;` +
-        `local _m2=(_n*${obfNum(saltC)}+${obfNum(saltD)})%256;` +
-        `local _c=${vRor}(${vXor}(${vI2}[_e] or 0,_m2),_sh);` +
-        `local _m=${vXor}(${vI1}[_c] or 0,_pv);_pv=_c;` +
-        `_pg=(_pg*48271)%2147483647;local _pk=_pg%256;` +
-        `local _kb=${vXor}((${vK1}[(_n%_kl)+1]+${vK2}[(_n%_kl)+1])%256,${vK3}[(_n%_kl)+1]);` +
-        `local _rl=(_n*${obfNum(saltB)}+${obfNum(saltA)})%256;` +
-        `local _br=_n%4;local _r;` +
-        `if _br==0 then _r=${vXor}(${vXor}(${vXor}(_m,_kb),_rl),_pk) ` +
-        `elseif _br==1 then _r=${vMod}(${vXor}(${vXor}(_m,_rl),_pk)-_kb) ` +
-        `elseif _br==2 then _r=${vXor}(${vMod}(${vXor}(_m,_pk)-_rl),_kb) ` +
-        `else _r=${vXor}(_m,(_kb+_rl+_pk)%256) end;` +
-        `_o[_i]=${vSc}(_r) end;` +
-        `${vCs}=_cs;${vOut}=${vTc}(_o);_o=nil;${vBuf}=nil;${vI1}=nil;${vI2}=nil;${vK1}=nil;${vK2}=nil;${vK3}=nil;` +
-        `${vSt}=${obfNum(ST_CHK)}`
-    ],
-    [
-      ST_CHK,
-      `local _cc=${vXor}(${vXor}(${vXor}(${vCs},${obfNum(wmA)}),${obfNum(wmB)}),${obfNum(wmC)})%2147483647;` +
-        `if _cc~=${obfNum(canary)} then ${vOut}=nil;${reportExpr ? `${reportExpr};` : ""}` +
-        `local ${vW}=warn or print;if ${vW} then pcall(${vW},${encStr("[SADO PROTECT v15] Payload integrity check failed.")}) end;` +
-        `${vSt}=0 else ${vSt}=${obfNum(ST_EXEC)} end`
-    ],
-    [
-      ST_EXEC,
-      `if ((${vOp}*${vOp}+${vOp})%2)==0 then ` +
-        `local _og;pcall(function() if type(getgenv)==${encStr("function")} then _og=getgenv() end end);` +
-        `local ${vLs}=(type(loadstring)==${encStr("function")} and loadstring)` +
-        ` or (type(_og)==${encStr("table")} and type(_og[${encStr("loadstring")}])==${encStr("function")} and _og[${encStr("loadstring")}])` +
-        ` or (type(_G)==${encStr("table")} and type(_G[${encStr("loadstring")}])==${encStr("function")} and _G[${encStr("loadstring")}])` +
-        ` or (type(load)==${encStr("function")} and load);` +
-        `if type(${vLs})~=${encStr("function")} then ${vOut}=nil;local ${vW}=warn or print;if ${vW} then pcall(${vW},${encStr("[SADO PROTECT v15] Executor loadstring unavailable.")}) end;${vSt}=0 ` +
-        `else ` +
-        `local ${vFn},${vErr}=${vLs}(${vOut});${vOut}=nil;` +
-        `if type(${vFn})==${encStr("function")} then ` +
-        `local _up=unpack or (table and table.unpack);local ${vOk},${vRes};if _up and ${vArgs}.n>0 then ${vOk},${vRes}=pcall(${vFn},_up(${vArgs},1,${vArgs}.n)) else ${vOk},${vRes}=pcall(${vFn}) end;${vFn}=nil;` +
-        `if not ${vOk} then local ${vW}=warn or print;if ${vW} then pcall(${vW},${encStr("[SADO PROTECT v15] Runtime error: ")}..tostring(${vRes})) end ` +
-        `else return ${vRes} end ` +
-        `else local ${vW}=warn or print;if ${vW} then pcall(${vW},${encStr("[SADO PROTECT v15] Load error: ")}..tostring(${vErr})) end end;` +
-        `${vSt}=0 end ` +
-        `else ${vSt}=${obfNum(ST_DEAD)} end`
-    ],
-    [
-      ST_DEAD,
-      `local _q=${obfNum((crypto.randomBytes(2).readUInt16BE(0) % 4000) + 100)};if _q<0 then ${vSt}=${obfNum(ST_MAP)} else ${vSt}=0 end`
-    ]
-  ];
-
-  // Shuffle dispatch branch order
-  for (let i = stateCode.length - 1; i > 0; i--) {
-    const j = crypto.randomBytes(2).readUInt16BE(0) % (i + 1);
-    const t = stateCode[i];
-    stateCode[i] = stateCode[j];
-    stateCode[j] = t;
-  }
-
-  const dispatchLua = stateCode
-    .map(([id, body], idx) => `${idx === 0 ? "if" : "elseif"} ${vSt}==${id} then ${body}`)
-    .join(" ");
-
-  const mtHeader =
-    `{a={[0]=${pow2Table}},` +
-    `[${kPack}]=table and table.pack,` +
-    `[${kBand}]=bit32 and bit32.band,` +
-    `[${kBufWrite8}]=buffer and buffer.writeu8,` +
-    `[${kBufRead8}]=buffer and buffer.readu8,` +
-    `[${kType}]=type,` +
-    `[${kBnot}]=bit32 and bit32.bnot,` +
-    `[${kSub}]=string.sub,` +
-    `[${kCreate}]=table and table.create,` +
-    `[${kTostr}]=tostring,` +
-    `[${kBxor}]=bit32 and bit32.bxor,` +
-    `[${kAssert}]=assert,` +
-    `[${kBufRead32}]=buffer and buffer.readu32,` +
-    `[${kBufFrom}]=buffer and buffer.fromstring,` +
-    `[${kBufCreate}]=buffer and buffer.create,` +
-    `[${kBtest}]=bit32 and bit32.btest,` +
-    `[${kExt}]=bit32 and bit32.extract,` +
-    `[${kLsh}]=bit32 and bit32.lshift,` +
-    `[${kRsh}]=bit32 and bit32.rshift,` +
-    `[${kArsh}]=bit32 and bit32.arshift,` +
-    `[${kBor}]=bit32 and bit32.bor,` +
-    `[${kBswap}]=bit32 and bit32.byteswap,` +
-    `[${kClz}]=bit32 and bit32.countlz,` +
-    `[${kCrz}]=bit32 and bit32.countrz,` +
-    `[${kLrot}]=bit32 and bit32.lrotate,` +
-    `[${kRrot}]=bit32 and bit32.rrotate,` +
-    `[${kRep}]=bit32 and bit32.replace,` +
-    `[${kBufLen}]=buffer and (buffer.len or buffer.length),` +
-    `z=[[${payloadBlob}]],` +
-    `u=function(${vSelf},...) ` +
-    `local ${vArgs}={n=select("#",...),...};` +
-    `local _bx=${vSelf}[${kBxor}];local ${vSb}=string.byte;local ${vSc}=string.char;local ${vMf}=math.floor;local ${vTc}=table.concat;local ${vTcr}=${vSelf}[${kCreate}];` +
-    `local function ${vXor}(x,y) if _bx then return _bx(x,y) end;local r,p=0,1;while x>0 or y>0 do local a,b=x%2,y%2;if a~=b then r=r+p end;x=(x-a)/2;y=(y-b)/2;p=p*2 end;return r end;` +
-    `local function ${vRor}(x,s) local p=2^s;local q=2^(8-s);return ((x%p)*q+${vMf}(x/p))%256 end;` +
-    `local function ${vMod}(x) return ((x%256)+256)%256 end;` +
-    `local function ${fnStr}(k,st,...) local t={...};local o={};for i=1,#t do o[i]=${vSc}(${vXor}(t[i],(k+(i-1)*st)%256)) end;return ${vTc}(o) end;` +
-    `local function ${fnStr2}(k,st,...) local t={...};local o={};for i=1,#t do o[i]=${vSc}(${vXor}(t[i],(k+(i-1)*st)%256)) end;return ${vTc}(o) end;` +
+  const luaBody =
+    `return (function(...) ` +
+    `local ${vArgs}={...};local ${vArgN}=select(${'"#"'},...);` +
+    `local ${vSb}=string.byte;local ${vSc}=string.char;local ${vMf}=math.floor;local ${vTc}=table.concat;` +
+    `local function ${fnStr}(k,st,...) local t={...};local o={};for i=1,#t do local v=(t[i]-k-(i-1)*st)%256;if v<0 then v=v+256 end;o[i]=${vSc}(v) end;return ${vTc}(o) end;` +
+    `local ${vOpq}=${opaqueSeed};` +
+    `if ((${vOpq}*${vOpq}+${vOpq})%2)~=0 then return nil end;` +
     keySyncLua +
-    `local ${vAlp}="${b85Alphabet}";` +
-    `local ${vS1}={${sbox1.join(",")}};local ${vS2}={${sbox2.join(",")}};` +
-    `local ${vK1}={${K1.join(",")}};local ${vK2}={${K2.join(",")}};local ${vK3}={${K3.join(",")}};` +
-    `local ${vMap}=nil;local ${vRaw}=nil;local ${vBuf}=nil;local ${vI1}=nil;local ${vI2}=nil;local ${vCs}=0;local ${vOut}=nil;` +
-    `local ${vOp}=${obfNum(opSeed)};local ${vSt}=${obfNum(ST_MAP)};` +
-    `while ${vSt}~=0 do ${dispatchLua} end end;` +
-    `end}`;
+    `local ${vAlp}="${b64Alphabet}";` +
+    `local ${vMap}={};for _i=1,64 do ${vMap}[${vSb}(${vAlp},_i)]=_i-1 end;${vAlp}=nil;` +
+    `local ${vParts}={[0]=""};` +
+    // Shuffled chunk table (1-based array reconstructed via table.concat)
+    (chunks.length > 0 ? `local _ch={${chunkAssigns}};for _i=1,${chunks.length} do ${vParts}[_i]=_ch[_i] end;_ch=nil;` : "") +
+    `local ${vRaw}=${vTc}(${vParts},"",1,${chunks.length});${vParts}=nil;` +
+    `local ${vRLen}=#${vRaw};local ${vOLen}=${origLen};` +
+    `local ${vBytes}={};local ${vBLen}=0;local _p=1;` +
+    `while _p<=${vRLen} and ${vBLen}<${vOLen} do ` +
+    `local _a=${vMap}[${vSb}(${vRaw},_p)] or 0;` +
+    `local _b=${vMap}[${vSb}(${vRaw},_p+1)] or 0;` +
+    `local _c=_p+2<=${vRLen} and (${vMap}[${vSb}(${vRaw},_p+2)] or 0) or nil;` +
+    `local _d=_p+3<=${vRLen} and (${vMap}[${vSb}(${vRaw},_p+3)] or 0) or nil;` +
+    `local _n=_a*262144+_b*4096+((_c or 0)*64)+(_d or 0);` +
+    `${vBLen}=${vBLen}+1;${vBytes}[${vBLen}]=${vMf}(_n/65536)%256;` +
+    `if _c~=nil and ${vBLen}<${vOLen} then ${vBLen}=${vBLen}+1;${vBytes}[${vBLen}]=${vMf}(_n/256)%256 end;` +
+    `if _d~=nil and ${vBLen}<${vOLen} then ${vBLen}=${vBLen}+1;${vBytes}[${vBLen}]=_n%256 end;` +
+    `_p=_p+4 end;` +
+    `${vRaw}=nil;${vMap}=nil;` +
+    `local ${vS1}={${sbox1.join(",")}};local ${vI1}={};for _i=1,256 do ${vI1}[${vS1}[_i]]=_i-1 end;${vS1}=nil;` +
+    `local ${vK1}={${key1.join(",")}};` +
+    round2Setup +
+    `local ${vOut}={};local ${vPg}=${prngSeed};local ${vP1}=${iv};local ${vCs}=0;` +
+    `for _i=1,${vOLen} do ` +
+    `local _b=${vBytes}[_i] or 0;` +
+    `${vCs}=(${vCs}+_b*(((_i-1)%251)+1))%1000000007;` +
+    round2Step +
+    `local _c1=${vI1}[_b];if _c1==nil then _c1=0 end;` +
+    `${vPg}=(${vPg}*48271)%2147483647;` +
+    `local _pk=${vPg}%256;` +
+    `local _n=_i-1;` +
+    `local _m1=(_c1-${vK1}[(_n%${keyLen})+1]-((_n*${saltB}+${saltA})%256)-_pk-${vP1})%256;` +
+    `if _m1<0 then _m1=_m1+256 end;` +
+    `${vP1}=_b;` +
+    `${vOut}[_i]=${vSc}(_m1)` +
+    `end;` +
+    `${vBytes}=nil;${vI1}=nil;${vK1}=nil;` +
+    `if ((${vCs}+${wmOffset})%1000000007)~=${expectedTag} then ` +
+    `${vOut}=nil;${reportLua}` +
+    `local ${vWarn}=warn or print;if ${vWarn} then pcall(${vWarn},${encStr("[SADO PROTECT v16] Payload integrity check failed.")}) end;` +
+    `return nil end;` +
+    `local ${vOutStr}=${vTc}(${vOut});${vOut}=nil;` +
+    `local _ge;pcall(function() if type(getgenv)==${encStr("function")} then _ge=getgenv() end end);` +
+    `local ${vLs}=(type(loadstring)==${encStr("function")} and loadstring)` +
+    ` or (type(_ge)==${encStr("table")} and type(_ge[${encStr("loadstring")}])==${encStr("function")} and _ge[${encStr("loadstring")}])` +
+    ` or (type(_G)==${encStr("table")} and type(_G[${encStr("loadstring")}])==${encStr("function")} and _G[${encStr("loadstring")}])` +
+    ` or (type(load)==${encStr("function")} and load);` +
+    `if type(${vLs})~=${encStr("function")} then ` +
+    `${vOutStr}=nil;local ${vWarn}=warn or print;if ${vWarn} then pcall(${vWarn},${encStr("[SADO PROTECT v16] Executor loadstring unavailable.")}) end;` +
+    `return nil end;` +
+    `local ${vFn},${vErr}=${vLs}(${vOutStr});${vOutStr}=nil;` +
+    `if type(${vFn})~=${encStr("function")} then ` +
+    `local ${vWarn}=warn or print;if ${vWarn} then pcall(${vWarn},${encStr("[SADO PROTECT v16] Load error: ")}..tostring(${vErr})) end;` +
+    `return nil end;` +
+    `local ${vUp}=unpack or (table and table.unpack);` +
+    `local ${vOk},${vRes};` +
+    `if ${vUp} and ${vArgN}>0 then ${vOk},${vRes}=pcall(${vFn},${vUp}(${vArgs},1,${vArgN})) else ${vOk},${vRes}=pcall(${vFn}) end;` +
+    `${vFn}=nil;` +
+    `if not ${vOk} then ` +
+    `local ${vWarn}=warn or print;if ${vWarn} then pcall(${vWarn},${encStr("[SADO PROTECT v16] Runtime error: ")}..tostring(${vRes})) end;` +
+    `return nil end;` +
+    `return ${vRes} ` +
+    `end)(...)`;
 
-  const header = isOuterLayer ? "" : `--[[ This Script Obfuscated By SADO PROTECT ]]\n`;
-  return `${header}return setmetatable(${mtHeader},{}):u(...);`;
+  const header = isOuterLayer ? "" : `--[[ SADO PROTECT v16 ]]\n`;
+  return `${header}${luaBody}`;
 };
 
 const buildProtectedVmLuaPayload = (sourceLuaText, safeKeyEsc, reportBaseUrl = "", uid = "", gid = "", obfuscationOptions = {}) => {
@@ -737,17 +526,18 @@ const buildProtectedVmLuaPayload = (sourceLuaText, safeKeyEsc, reportBaseUrl = "
   if (!enableObfuscation) {
     return ["do", `  script_key = "${safeKeyEsc}"`, `  if getgenv then getgenv().script_key = "${safeKeyEsc}" end`, sourceLuaText, "end"].join("\n");
   }
-  const layer1 = buildSadoProtectLayer(sourceLuaText, safeKeyEsc, reportBaseUrl, uid, gid, presetLevel, false, false);
+  const layer1 = buildSadoShieldLayer(sourceLuaText, safeKeyEsc, reportBaseUrl, uid, gid, presetLevel, false);
   if (presetLevel === "Low" || presetLevel === "Medium") return layer1;
-  return buildSadoProtectLayer(layer1, "", "", uid, gid, "Medium", false, true);
+  // Maximum: 2 nested layers with clean Safe-B64 encoding (no brittle metatable/buffer traps)
+  return buildSadoShieldLayer(layer1, "", "", uid, gid, "Medium", true);
 };
 
 const obfuscateStandaloneLuaScript = (sourceLuaText, preset = "Maximum") => {
   const cleanPreset = normalizeObfPreset(preset);
   const engineMap = {
-    Low: "SADO PROTECT Low (1-Layer • Metatable + Base85 + S-Box)",
-    Medium: "SADO PROTECT Medium (1-Layer • Dual S-Box + ARX/CBC + Decoy + Base85)",
-    Maximum: "SADO PROTECT Maximum (2-Layer Nested • Dual Base85 + 64B Keys + Anti-Tamper)"
+    Low: "SADO PROTECT v16 Low (1-Layer • Safe-B64 + S-Box + CBC)",
+    Medium: "SADO PROTECT v16 Medium (1-Layer • Dual S-Box + Dual-Key CBC + Shuffled Chunks)",
+    Maximum: "SADO PROTECT v16 Maximum (2-Layer Nested • Dual Safe-B64 + 64B Keys + Anti-Tamper)"
   };
   const layerMap = { Low: 1, Medium: 1, Maximum: 2 };
   return {
@@ -771,79 +561,6 @@ const ensureStorageDirectory = () => {
       fs.mkdirSync(DATA_DIR, { recursive: true });
     }
   } catch (_err) {}
-};
-
-// Built-payload cache: building the protected VM payload is CPU- and memory-
-// heavy for large scripts, and /loader/ used to rebuild it from scratch on
-// EVERY request. On small Render workers (512 MB) a large script could push
-// the worker over its memory limit mid-build, the request would 503 and the
-// kid's executor would report a dead loadstring. The cache keeps the last
-// built payload per (script content + key + user + guild + obf config) in
-// memory and on disk, so repeat runs and repeat visits serve instantly and
-// the build cost is paid at most once per change.
-const PROTECTED_PAYLOAD_MEM_CACHE = new Map();
-const trimProtectedPayloadMemCache = () => {
-  try {
-    while (PROTECTED_PAYLOAD_MEM_CACHE.size > 6) {
-      const oldestKey = PROTECTED_PAYLOAD_MEM_CACHE.keys().next().value;
-      PROTECTED_PAYLOAD_MEM_CACHE.delete(oldestKey);
-    }
-  } catch (_err) {}
-};
-const getProtectedPayloadCacheDir = () => {
-  try {
-    const dir = path.join(DATA_DIR, "sp_payload_cache");
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    return dir;
-  } catch (_err) {
-    return "";
-  }
-};
-const buildProtectedVmLuaPayloadCached = (bodyText, safeKeyEsc, baseUrl, uid, gid, options, cacheTag) => {
-  let memKey = "";
-  let diskKey = "";
-  try {
-    const tag = [
-      cacheTag || "",
-      crypto.createHash("sha256").update(String(bodyText || "")).digest("hex").slice(0, 24),
-      safeKeyEsc,
-      uid,
-      gid,
-      String(!options || options.enabled !== false),
-      String((options && options.preset) || "Maximum")
-    ].join("|");
-    diskKey = crypto.createHash("sha256").update(tag).digest("hex").slice(0, 32) + ".lua";
-    memKey = diskKey.replace(".lua", "");
-  } catch (_err) {}
-  if (memKey && PROTECTED_PAYLOAD_MEM_CACHE.has(memKey)) {
-    return PROTECTED_PAYLOAD_MEM_CACHE.get(memKey);
-  }
-  if (diskKey) {
-    try {
-      const dir = getProtectedPayloadCacheDir();
-      const filePath = dir ? path.join(dir, diskKey) : "";
-      if (filePath && fs.existsSync(filePath)) {
-        const cached = fs.readFileSync(filePath, "utf8");
-        if (cached && cached.includes("SADO PROTECT")) {
-          PROTECTED_PAYLOAD_MEM_CACHE.set(memKey, cached);
-          trimProtectedPayloadMemCache();
-          return cached;
-        }
-      }
-    } catch (_err) {}
-  }
-  const built = buildProtectedVmLuaPayload(bodyText, safeKeyEsc, baseUrl, uid, gid, options);
-  try {
-    if (memKey && built && built.length < 6 * 1024 * 1024) {
-      PROTECTED_PAYLOAD_MEM_CACHE.set(memKey, built);
-      trimProtectedPayloadMemCache();
-    }
-    if (diskKey && built && built.length < 8 * 1024 * 1024) {
-      const dir = getProtectedPayloadCacheDir();
-      if (dir) fs.writeFileSync(path.join(dir, diskKey), built, "utf8");
-    }
-  } catch (_err) {}
-  return built;
 };
 
 const createEmptyAccountWorkspace = (discordId = "", guildId = "") => {
@@ -1549,24 +1266,6 @@ const parseRequestCookies = (req) => {
 const DISCORD_SESSION_COOKIE = "arx_discord_user";
 
 const getSessionDiscordUserFromRequest = (req) => {
-  // Optional local-only testing override: when SADO_DEBUG_SESSION_JSON is set
-  // (never set on production), it is used as the dashboard session so the UI
-  // can be rendered and screenshotted without a real Discord sign-in.
-  if (process.env.SADO_DEBUG_SESSION_JSON) {
-    try {
-      const parsed = JSON.parse(process.env.SADO_DEBUG_SESSION_JSON);
-      const cleanUid = sanitizeSnowflakeId(parsed && parsed.userId);
-      if (parsed && typeof parsed === "object" && cleanUid) {
-        return {
-          userId: cleanUid,
-          username: sanitizeText(parsed.username, cleanUid),
-          displayName: sanitizeText(parsed.displayName || parsed.username, cleanUid),
-          avatarUrl: sanitizeText(parsed.avatarUrl, ""),
-          connectedAt: sanitizeText(parsed.connectedAt, new Date().toISOString())
-        };
-      }
-    } catch (_err) {}
-  }
   const cookies = parseRequestCookies(req);
   const raw = cookies[DISCORD_SESSION_COOKIE];
   if (!raw) return null;
@@ -4922,66 +4621,37 @@ const renderDashboardHtml = () => {
   <title>SADO PROTECT • License & Script Guard</title>
   <style>
     :root {
-      color-scheme: dark;
-      --bg: #05070f;
-      --surface: rgba(17, 24, 44, 0.72);
-      --surface-2: rgba(28, 38, 66, 0.65);
-      --border: rgba(125, 211, 252, 0.16);
-      --border-strong: rgba(125, 211, 252, 0.34);
-      --text: #eef4ff;
-      --muted: #8ea3c8;
-      --primary: #3b82f6;
-      --primary-2: #0ea5e9;
-      --success: #34d399;
-      --danger: #f87171;
-      --warning: #fbbf24;
-      --glow: rgba(56, 189, 248, 0.35);
-      --radius-lg: 20px;
-      --radius-md: 14px;
-      --radius-sm: 10px;
+      --bg: #040914;
+      --surface: #0b1326;
+      --surface-2: #111d3a;
+      --border: rgba(59, 130, 246, 0.25);
+      --text: #f8fafc;
+      --muted: #93b4d8;
+      --primary: #2563eb;
+      --primary-2: #1d4ed8;
+      --success: #10b981;
+      --danger: #ef4444;
+      --warning: #f59e0b;
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
-    html { scroll-behavior: smooth; }
     body {
       font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      background:
-        radial-gradient(1100px 520px at 85% -10%, rgba(56, 189, 248, 0.16), transparent 60%),
-        radial-gradient(900px 500px at -10% 30%, rgba(99, 102, 241, 0.14), transparent 55%),
-        radial-gradient(700px 420px at 60% 110%, rgba(14, 165, 233, 0.1), transparent 60%),
-        var(--bg);
-      background-attachment: fixed;
+      background: radial-gradient(circle at top right, rgba(37, 99, 235, 0.24), transparent 45%), radial-gradient(circle at bottom left, rgba(14, 165, 233, 0.2), transparent 50%), var(--bg);
       color: var(--text);
       min-height: 100vh;
       display: flex;
-      -webkit-font-smoothing: antialiased;
-    }
-    body::before {
-      content: "";
-      position: fixed;
-      inset: 0;
-      background-image:
-        linear-gradient(rgba(148, 197, 255, 0.035) 1px, transparent 1px),
-        linear-gradient(90deg, rgba(148, 197, 255, 0.035) 1px, transparent 1px);
-      background-size: 44px 44px;
-      mask-image: radial-gradient(circle at 50% 20%, #000 0%, transparent 78%);
-      -webkit-mask-image: radial-gradient(circle at 50% 20%, #000 0%, transparent 78%);
-      pointer-events: none;
-      z-index: 0;
     }
     .sidebar {
-      width: 264px;
-      background: linear-gradient(180deg, rgba(13, 20, 40, 0.92) 0%, rgba(6, 10, 22, 0.96) 100%);
-      border-right: 1px solid var(--border);
-      padding: 20px 14px;
+      width: 260px;
+      background: linear-gradient(180deg, rgba(8, 16, 36, 0.97) 0%, rgba(4, 9, 20, 0.99) 100%);
+      border-right: 1px solid rgba(59, 130, 246, 0.28);
+      padding: 18px 14px;
       display: flex;
       flex-direction: column;
-      gap: 20px;
+      gap: 18px;
       position: sticky;
       top: 0;
       height: 100vh;
-      backdrop-filter: blur(14px);
-      -webkit-backdrop-filter: blur(14px);
-      z-index: 2;
     }
     .sidebar-top-row {
       display: flex;
@@ -4990,12 +4660,12 @@ const renderDashboardHtml = () => {
       gap: 8px;
     }
     .corner-profile-btn {
-      width: 40px;
-      height: 40px;
+      width: 38px;
+      height: 38px;
       border-radius: 50%;
-      border: 1px solid var(--border-strong);
-      background: radial-gradient(circle at 30% 25%, rgba(56, 189, 248, 0.25), rgba(15, 28, 58, 0.95));
-      color: var(--text);
+      border: 1px solid rgba(59, 130, 246, 0.55);
+      background: rgba(15, 28, 58, 0.95);
+      color: #f8fafc;
       display: inline-flex;
       align-items: center;
       justify-content: center;
@@ -5005,113 +4675,90 @@ const renderDashboardHtml = () => {
       overflow: hidden;
       flex-shrink: 0;
       padding: 0;
-      transition: 0.18s ease;
-      box-shadow: 0 0 0 0 transparent;
     }
-    .corner-profile-btn:hover { border-color: var(--primary-2); box-shadow: 0 0 18px var(--glow); transform: translateY(-1px); }
-    .corner-profile-btn img { width: 100%; height: 100%; object-fit: cover; }
+    .corner-profile-btn img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+    }
     .account-popover {
       position: fixed;
-      top: 66px;
+      top: 64px;
       right: 18px;
-      width: 272px;
-      background: linear-gradient(165deg, rgba(17, 26, 50, 0.97), rgba(8, 13, 28, 0.97));
-      border: 1px solid var(--border-strong);
-      border-radius: var(--radius-lg);
-      padding: 16px;
-      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.6), 0 0 40px rgba(56, 189, 248, 0.08);
+      width: 265px;
+      background: #0c1730;
+      border: 1px solid rgba(59, 130, 246, 0.38);
+      border-radius: 14px;
+      padding: 14px;
+      box-shadow: 0 16px 36px rgba(0, 0, 0, 0.65);
       z-index: 9500;
       display: none;
-      backdrop-filter: blur(18px);
-      -webkit-backdrop-filter: blur(18px);
     }
-    .account-popover.open { display: block; animation: popFade 0.18s ease; }
-    @keyframes popFade { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: none; } }
+    .account-popover.open {
+      display: block;
+    }
     .brand-box {
       display: flex;
       align-items: center;
       gap: 12px;
-      padding: 10px 11px;
-      border-radius: var(--radius-lg);
-      background: linear-gradient(150deg, rgba(56, 189, 248, 0.16), rgba(99, 102, 241, 0.1));
-      border: 1px solid var(--border-strong);
+      padding: 8px 10px;
+      border-radius: 14px;
+      background: rgba(37, 99, 235, 0.18);
+      border: 1px solid rgba(59, 130, 246, 0.38);
       flex: 1;
-      box-shadow: inset 0 1px 0 rgba(186, 230, 253, 0.12);
     }
     .brand-icon {
-      width: 42px;
-      height: 42px;
-      border-radius: 13px;
-      background: linear-gradient(135deg, #22d3ee 0%, #3b82f6 55%, #6366f1 100%);
+      width: 38px;
+      height: 38px;
+      border-radius: 11px;
+      background: linear-gradient(135deg, #2563eb, #0284c7);
       display: grid;
       place-items: center;
       font-weight: 800;
       font-size: 15px;
       flex-shrink: 0;
-      box-shadow: 0 8px 22px rgba(34, 211, 238, 0.35), inset 0 1px 1px rgba(255, 255, 255, 0.35);
-      color: #fff;
     }
-    .brand-title {
-      font-weight: 800;
-      font-size: 14.5px;
-      letter-spacing: 0.04em;
-      background: linear-gradient(90deg, #f8fafc, #a5d8ff);
-      -webkit-background-clip: text;
-      background-clip: text;
-      color: transparent;
-    }
-    .brand-sub { font-size: 11px; color: var(--muted); letter-spacing: 0.02em; }
-    .nav-list { display: flex; flex-direction: column; gap: 5px; }
+    .brand-title { font-weight: 700; font-size: 14px; }
+    .brand-sub { font-size: 11px; color: var(--muted); }
+    .nav-list { display: flex; flex-direction: column; gap: 6px; }
     .nav-btn {
       width: 100%;
       text-align: left;
       background: transparent;
       border: 1px solid transparent;
       color: var(--muted);
-      padding: 11px 13px;
-      border-radius: var(--radius-md);
+      padding: 10px 12px;
+      border-radius: 11px;
       font-size: 13.5px;
-      font-weight: 600;
+      font-weight: 500;
       cursor: pointer;
       display: flex;
       align-items: center;
       gap: 10px;
-      transition: 0.16s ease;
-      position: relative;
+      transition: 0.15s ease;
     }
-    .nav-btn:hover { background: rgba(56, 189, 248, 0.08); color: var(--text); transform: translateX(2px); }
+    .nav-btn:hover { background: rgba(37, 99, 235, 0.14); color: var(--text); }
     .nav-btn.active {
-      background: linear-gradient(90deg, rgba(56, 189, 248, 0.22), rgba(99, 102, 241, 0.12));
-      border-color: var(--border-strong);
+      background: linear-gradient(90deg, rgba(37, 99, 235, 0.32), rgba(2, 132, 199, 0.16));
+      border-color: rgba(59, 130, 246, 0.5);
       color: #fff;
-      box-shadow: inset 0 1px 0 rgba(186, 230, 253, 0.14), 0 6px 18px rgba(14, 165, 233, 0.12);
     }
-    .nav-btn.active::before {
-      content: "";
-      position: absolute;
-      left: 0;
-      top: 22%;
-      height: 56%;
-      width: 3px;
-      border-radius: 4px;
-      background: linear-gradient(180deg, #22d3ee, #3b82f6);
-      box-shadow: 0 0 12px var(--glow);
+    .main-area {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
     }
-    .main-area { flex: 1; display: flex; flex-direction: column; min-width: 0; position: relative; z-index: 1; }
     .topbar {
       display: flex;
       flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
       gap: 12px;
-      padding: 14px 24px;
+      padding: 14px 22px;
       border-bottom: 1px solid var(--border);
-      background: rgba(6, 11, 24, 0.72);
-      backdrop-filter: blur(14px);
-      -webkit-backdrop-filter: blur(14px);
-      position: sticky;
-      top: 0;
-      z-index: 10;
+      background: rgba(7, 14, 32, 0.85);
+      backdrop-filter: blur(10px);
     }
     .topbar-left { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
     .topbar-right { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
@@ -5119,168 +4766,116 @@ const renderDashboardHtml = () => {
       display: inline-flex;
       align-items: center;
       gap: 6px;
-      padding: 6px 12px;
+      padding: 6px 11px;
       border-radius: 999px;
       font-size: 12px;
       font-weight: 600;
       background: var(--surface-2);
       border: 1px solid var(--border);
-      color: var(--text);
     }
-    .pill-ok {
-      background: linear-gradient(120deg, rgba(52, 211, 153, 0.16), rgba(16, 185, 129, 0.1));
-      border-color: rgba(52, 211, 153, 0.4);
-      color: #6ee7b7;
-      box-shadow: 0 0 16px rgba(52, 211, 153, 0.12);
-    }
+    .pill-ok { background: rgba(16, 185, 129, 0.15); border-color: rgba(16, 185, 129, 0.35); color: #6ee7b7; }
     .btn {
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      gap: 7px;
-      padding: 10px 16px;
-      border-radius: var(--radius-sm);
+      gap: 6px;
+      padding: 9px 14px;
+      border-radius: 10px;
       border: 1px solid transparent;
       font-size: 13px;
-      font-weight: 650;
+      font-weight: 600;
       cursor: pointer;
       text-decoration: none;
-      transition: 0.16s ease;
-      letter-spacing: 0.01em;
+      transition: 0.15s ease;
     }
-    .btn-sm { padding: 7px 12px; font-size: 12px; border-radius: 9px; }
-    .btn-primary {
-      background: linear-gradient(135deg, #3b82f6 0%, #0ea5e9 100%);
-      color: #fff;
-      box-shadow: 0 8px 20px rgba(59, 130, 246, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.25);
-    }
-    .btn-primary:hover { background: linear-gradient(135deg, #2563eb 0%, #0284c7 100%); transform: translateY(-1px); box-shadow: 0 10px 26px rgba(56, 189, 248, 0.45); }
-    .btn-success {
-      background: linear-gradient(135deg, #10b981, #34d399);
-      color: #04130d;
-      box-shadow: 0 8px 20px rgba(16, 185, 129, 0.3), inset 0 1px 0 rgba(255, 255, 255, 0.3);
-    }
-    .btn-success:hover { transform: translateY(-1px); box-shadow: 0 10px 24px rgba(52, 211, 153, 0.4); }
-    .btn-danger {
-      background: rgba(248, 113, 113, 0.12);
-      color: #fca5a5;
-      border-color: rgba(248, 113, 113, 0.35);
-    }
-    .btn-danger:hover { background: rgba(248, 113, 113, 0.22); border-color: rgba(248, 113, 113, 0.6); }
-    .btn-ghost {
-      background: var(--surface-2);
-      color: var(--text);
-      border-color: var(--border);
-    }
-    .btn-ghost:hover { border-color: var(--border-strong); background: rgba(56, 189, 248, 0.1); transform: translateY(-1px); }
-    .content { padding: 24px; display: flex; flex-direction: column; gap: 18px; max-width: 1300px; width: 100%; margin: 0 auto; }
-    .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 14px; }
+    .btn-sm { padding: 6px 11px; font-size: 12px; border-radius: 8px; }
+    .btn-primary { background: var(--primary); color: #fff; }
+    .btn-primary:hover { background: var(--primary-2); }
+    .btn-success { background: var(--success); color: #04130d; }
+    .btn-danger { background: rgba(239, 68, 68, 0.16); color: #fca5a5; border-color: rgba(239, 68, 68, 0.35); }
+    .btn-ghost { background: var(--surface-2); color: var(--text); border-color: var(--border); }
+    .content { padding: 22px; display: flex; flex-direction: column; gap: 18px; max-width: 1280px; width: 100%; margin: 0 auto; }
+    .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 14px; }
     .card {
       background: var(--surface);
       border: 1px solid var(--border);
-      border-radius: var(--radius-lg);
-      padding: 20px;
+      border-radius: 16px;
+      padding: 18px;
       display: flex;
       flex-direction: column;
       gap: 12px;
-      box-shadow: 0 18px 40px rgba(2, 6, 18, 0.45), inset 0 1px 0 rgba(186, 230, 253, 0.07);
-      backdrop-filter: blur(12px);
-      -webkit-backdrop-filter: blur(12px);
-      transition: border-color 0.18s ease, box-shadow 0.18s ease;
     }
-    .card:hover { border-color: var(--border-strong); box-shadow: 0 20px 48px rgba(2, 6, 18, 0.55), 0 0 30px rgba(56, 189, 248, 0.07); }
-    .card-title { font-size: 15px; font-weight: 750; letter-spacing: 0.01em; }
-    .stat-label { font-size: 12px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: 0.08em; }
-    .stat-value {
-      font-size: 26px;
-      font-weight: 800;
-      background: linear-gradient(90deg, #f8fafc, #7dd3fc);
-      -webkit-background-clip: text;
-      background-clip: text;
-      color: transparent;
-    }
-    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(330px, 1fr)); gap: 16px; }
+    .card-title { font-size: 15px; font-weight: 700; }
+    .stat-label { font-size: 12px; color: var(--muted); }
+    .stat-value { font-size: 24px; font-weight: 800; }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; }
     .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px; }
     .field-group { display: flex; flex-direction: column; gap: 6px; }
-    label { font-size: 12px; color: var(--muted); font-weight: 650; letter-spacing: 0.02em; }
+    label { font-size: 12px; color: var(--muted); font-weight: 600; }
     input, select, textarea {
       width: 100%;
-      background: rgba(5, 9, 20, 0.7);
+      background: var(--bg);
       border: 1px solid var(--border);
       color: var(--text);
-      border-radius: var(--radius-sm);
-      padding: 10px 12px;
+      border-radius: 10px;
+      padding: 9px 11px;
       font-size: 13px;
       font-family: inherit;
-      transition: 0.16s ease;
-      outline: none;
-    }
-    input:focus, select:focus, textarea:focus {
-      border-color: rgba(56, 189, 248, 0.55);
-      box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.14);
-      background: rgba(7, 12, 26, 0.85);
     }
     textarea { min-height: 92px; resize: vertical; }
     table { width: 100%; border-collapse: collapse; font-size: 13px; }
-    th, td { text-align: left; padding: 11px 10px; border-bottom: 1px solid rgba(125, 211, 252, 0.09); }
-    th { color: var(--muted); font-size: 11.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.07em; }
-    tbody tr { transition: background 0.14s ease; }
-    tbody tr:hover { background: rgba(56, 189, 248, 0.05); }
+    th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-size: 12px; font-weight: 600; }
     .tab-pane { display: none; flex-direction: column; gap: 16px; }
-    .tab-pane.active { display: flex; animation: paneIn 0.22s ease; }
-    @keyframes paneIn { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+    .tab-pane.active { display: flex; }
     .design-btn-row {
       display: flex;
       flex-wrap: wrap;
       align-items: center;
       gap: 8px;
-      padding: 11px;
-      border-radius: var(--radius-md);
+      padding: 10px;
+      border-radius: 12px;
       background: var(--surface-2);
       border: 1px solid var(--border);
     }
     .preview-box {
-      background: linear-gradient(160deg, rgba(13, 26, 52, 0.85), rgba(7, 13, 30, 0.9));
-      border-left: 4px solid #22d3ee;
-      border-radius: var(--radius-md);
-      padding: 15px;
+      background: #0d1833;
+      border-left: 4px solid #3b82f6;
+      border-radius: 10px;
+      padding: 14px;
       display: flex;
       flex-direction: column;
       gap: 10px;
-      box-shadow: inset 0 1px 0 rgba(186, 230, 253, 0.08);
     }
     .preview-btns { display: flex; flex-wrap: wrap; gap: 8px; }
     .preview-btn-item {
       display: inline-flex;
       align-items: center;
       gap: 6px;
-      padding: 7px 13px;
-      border-radius: 9px;
+      padding: 6px 12px;
+      border-radius: 8px;
       font-size: 12px;
-      font-weight: 650;
+      font-weight: 600;
       color: #ffffff;
       border: 1px solid rgba(255, 255, 255, 0.14);
-      background: rgba(56, 189, 248, 0.14);
     }
     .toast {
       position: fixed;
-      bottom: 22px;
-      right: 22px;
-      background: linear-gradient(150deg, rgba(17, 28, 56, 0.97), rgba(9, 15, 32, 0.97));
+      bottom: 20px;
+      right: 20px;
+      background: #0f1d3d;
       color: #fff;
-      border: 1px solid var(--border-strong);
-      padding: 12px 18px;
-      border-radius: var(--radius-md);
+      border: 1px solid rgba(59, 130, 246, 0.55);
+      padding: 11px 16px;
+      border-radius: 12px;
       font-size: 13px;
       font-weight: 600;
-      box-shadow: 0 16px 36px rgba(0, 0, 0, 0.6), 0 0 30px rgba(56, 189, 248, 0.12);
+      box-shadow: 0 12px 28px rgba(0, 0, 0, 0.55);
       opacity: 0;
       transform: translateY(10px);
       transition: 0.2s ease;
       z-index: 9999;
       pointer-events: none;
-      backdrop-filter: blur(10px);
-      -webkit-backdrop-filter: blur(10px);
     }
     .toast.show { opacity: 1; transform: translateY(0); }
     @media (max-width: 820px) {
@@ -5288,7 +4883,7 @@ const renderDashboardHtml = () => {
       .sidebar { width: 100%; height: auto; position: static; }
     }
 
-    /* ====== SADO PROTECT Opening / Splash Screen ====== */
+    /* ====== SADO PROTECT Blue Opening / Splash Screen ====== */
     #sadoSplashScreen {
       position: fixed;
       inset: 0;
@@ -5298,10 +4893,10 @@ const renderDashboardHtml = () => {
       justify-content: center;
       overflow: hidden;
       background:
-        radial-gradient(circle at 18% 22%, rgba(34, 211, 238, 0.26) 0%, transparent 45%),
-        radial-gradient(circle at 82% 78%, rgba(99, 102, 241, 0.34) 0%, transparent 48%),
-        radial-gradient(circle at 50% 50%, rgba(30, 64, 175, 0.24) 0%, transparent 65%),
-        #04060e;
+        radial-gradient(circle at 20% 25%, rgba(14, 165, 233, 0.34) 0%, transparent 45%),
+        radial-gradient(circle at 80% 75%, rgba(37, 99, 235, 0.42) 0%, transparent 48%),
+        radial-gradient(circle at 50% 50%, rgba(30, 64, 175, 0.28) 0%, transparent 65%),
+        #020617;
       transition: opacity 0.6s cubic-bezier(.4,0,.2,1), transform 0.6s cubic-bezier(.4,0,.2,1), visibility 0.6s;
     }
     #sadoSplashScreen.splash-hide {
@@ -5314,8 +4909,8 @@ const renderDashboardHtml = () => {
       position: absolute;
       inset: -40%;
       background-image:
-        linear-gradient(rgba(125, 211, 252, 0.08) 1px, transparent 1px),
-        linear-gradient(90deg, rgba(125, 211, 252, 0.08) 1px, transparent 1px);
+        linear-gradient(rgba(56, 189, 248, 0.08) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(56, 189, 248, 0.08) 1px, transparent 1px);
       background-size: 46px 46px;
       transform: perspective(600px) rotateX(55deg);
       transform-origin: center 70%;
@@ -5323,7 +4918,10 @@ const renderDashboardHtml = () => {
       mask-image: radial-gradient(circle at 50% 50%, #000 15%, transparent 72%);
       -webkit-mask-image: radial-gradient(circle at 50% 50%, #000 15%, transparent 72%);
     }
-    @keyframes splashGridMove { from { background-position: 0 0; } to { background-position: 0 46px; } }
+    @keyframes splashGridMove {
+      from { background-position: 0 0; }
+      to { background-position: 0 46px; }
+    }
     .splash-orb {
       position: absolute;
       border-radius: 50%;
@@ -5332,8 +4930,17 @@ const renderDashboardHtml = () => {
       pointer-events: none;
       animation: splashOrbFloat 7s ease-in-out infinite alternate;
     }
-    .splash-orb-1 { width: 340px; height: 340px; background: #22d3ee; top: -80px; left: -60px; }
-    .splash-orb-2 { width: 400px; height: 400px; background: #6366f1; bottom: -110px; right: -80px; animation-delay: -3s; }
+    .splash-orb-1 {
+      width: 340px; height: 340px;
+      background: #0ea5e9;
+      top: -80px; left: -60px;
+    }
+    .splash-orb-2 {
+      width: 400px; height: 400px;
+      background: #2563eb;
+      bottom: -110px; right: -80px;
+      animation-delay: -3s;
+    }
     @keyframes splashOrbFloat {
       from { transform: translate(0, 0) scale(1); }
       to { transform: translate(28px, 20px) scale(1.08); }
@@ -5341,15 +4948,15 @@ const renderDashboardHtml = () => {
     .splash-card {
       position: relative;
       z-index: 2;
-      width: min(470px, 92vw);
-      padding: 40px 36px 32px;
-      border-radius: 28px;
-      background: linear-gradient(160deg, rgba(13, 23, 50, 0.82) 0%, rgba(5, 10, 24, 0.9) 100%);
-      border: 1px solid rgba(125, 211, 252, 0.3);
+      width: min(460px, 92vw);
+      padding: 38px 34px 30px;
+      border-radius: 26px;
+      background: linear-gradient(160deg, rgba(11, 24, 52, 0.82) 0%, rgba(4, 11, 28, 0.9) 100%);
+      border: 1px solid rgba(56, 189, 248, 0.34);
       box-shadow:
         0 30px 90px rgba(2, 6, 23, 0.85),
-        0 0 60px rgba(56, 189, 248, 0.2),
-        inset 0 1px 0 rgba(186, 230, 253, 0.22);
+        0 0 60px rgba(37, 99, 235, 0.28),
+        inset 0 1px 0 rgba(186, 230, 253, 0.25);
       backdrop-filter: blur(18px);
       -webkit-backdrop-filter: blur(18px);
       display: flex;
@@ -5367,36 +4974,50 @@ const renderDashboardHtml = () => {
       justify-content: center;
       margin-bottom: 2px;
     }
-    .splash-ring { position: absolute; inset: 0; border-radius: 50%; border: 2px solid transparent; }
+    .splash-ring {
+      position: absolute;
+      inset: 0;
+      border-radius: 50%;
+      border: 2px solid transparent;
+    }
     .splash-ring-outer {
-      border-top-color: #22d3ee;
+      border-top-color: #38bdf8;
       border-right-color: rgba(59, 130, 246, 0.45);
       animation: splashSpin 3.4s linear infinite;
-      box-shadow: 0 0 24px rgba(34, 211, 238, 0.35);
+      box-shadow: 0 0 24px rgba(56, 189, 248, 0.35);
     }
     .splash-ring-inner {
       inset: 12px;
-      border-bottom-color: #a5b4fc;
-      border-left-color: rgba(34, 211, 238, 0.6);
+      border-bottom-color: #60a5fa;
+      border-left-color: rgba(14, 165, 233, 0.6);
       animation: splashSpinReverse 2.4s linear infinite;
     }
-    @keyframes splashSpin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
-    @keyframes splashSpinReverse { from { transform: rotate(360deg); } to { transform: rotate(0deg); } }
+    @keyframes splashSpin {
+      from { transform: rotate(0deg); }
+      to { transform: rotate(360deg); }
+    }
+    @keyframes splashSpinReverse {
+      from { transform: rotate(360deg); }
+      to { transform: rotate(0deg); }
+    }
     .splash-shield {
       width: 72px;
       height: 72px;
       border-radius: 22px;
-      background: linear-gradient(145deg, #22d3ee 0%, #3b82f6 52%, #6366f1 100%);
+      background: linear-gradient(145deg, #0ea5e9 0%, #2563eb 52%, #1d4ed8 100%);
       display: flex;
       align-items: center;
       justify-content: center;
       box-shadow:
-        0 14px 36px rgba(59, 130, 246, 0.55),
-        0 0 28px rgba(34, 211, 238, 0.45),
+        0 14px 36px rgba(37, 99, 235, 0.6),
+        0 0 28px rgba(56, 189, 248, 0.5),
         inset 0 1px 1px rgba(255, 255, 255, 0.45);
       animation: splashPulse 2.2s ease-in-out infinite;
     }
-    @keyframes splashPulse { 0%, 100% { transform: scale(1); } 50% { transform: scale(1.06); } }
+    @keyframes splashPulse {
+      0%, 100% { transform: scale(1); }
+      50% { transform: scale(1.06); }
+    }
     .splash-badge {
       display: inline-flex;
       align-items: center;
@@ -5407,35 +5028,54 @@ const renderDashboardHtml = () => {
       font-weight: 700;
       letter-spacing: 0.08em;
       text-transform: uppercase;
-      color: #a5f3fc;
-      background: rgba(34, 211, 238, 0.12);
-      border: 1px solid rgba(34, 211, 238, 0.3);
+      color: #7dd3fc;
+      background: rgba(14, 165, 233, 0.14);
+      border: 1px solid rgba(56, 189, 248, 0.34);
     }
     .splash-badge-dot {
       width: 7px;
       height: 7px;
       border-radius: 50%;
-      background: #22d3ee;
-      box-shadow: 0 0 10px #22d3ee;
+      background: #38bdf8;
+      box-shadow: 0 0 10px #38bdf8;
     }
     .splash-title {
-      font-size: 30px;
+      font-size: 29px;
       font-weight: 800;
       letter-spacing: 0.06em;
-      background: linear-gradient(90deg, #f8fafc 0%, #a5f3fc 48%, #a5b4fc 100%);
+      background: linear-gradient(90deg, #f8fafc 0%, #bae6fd 48%, #60a5fa 100%);
       -webkit-background-clip: text;
       background-clip: text;
       color: transparent;
       line-height: 1.1;
     }
-    .splash-subtitle { font-size: 13px; color: var(--muted); max-width: 340px; line-height: 1.5; margin-top: -6px; }
-    .splash-progress-wrap { width: 100%; display: flex; flex-direction: column; gap: 8px; margin-top: 6px; }
-    .splash-progress-meta { display: flex; align-items: center; justify-content: space-between; font-size: 12px; color: #a5d8ff; font-weight: 600; }
+    .splash-subtitle {
+      font-size: 13px;
+      color: #93b4d8;
+      max-width: 340px;
+      line-height: 1.5;
+      margin-top: -6px;
+    }
+    .splash-progress-wrap {
+      width: 100%;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      margin-top: 6px;
+    }
+    .splash-progress-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      color: #bae6fd;
+      font-weight: 600;
+    }
     .splash-progress-track {
       width: 100%;
       height: 9px;
       border-radius: 999px;
-      background: rgba(8, 13, 30, 0.9);
+      background: rgba(15, 23, 42, 0.9);
       border: 1px solid rgba(59, 130, 246, 0.3);
       overflow: hidden;
       position: relative;
@@ -5444,24 +5084,30 @@ const renderDashboardHtml = () => {
       height: 100%;
       width: 0%;
       border-radius: 999px;
-      background: linear-gradient(90deg, #6366f1 0%, #3b82f6 45%, #22d3ee 100%);
-      box-shadow: 0 0 18px rgba(34, 211, 238, 0.75);
+      background: linear-gradient(90deg, #1d4ed8 0%, #2563eb 45%, #38bdf8 100%);
+      box-shadow: 0 0 18px rgba(56, 189, 248, 0.75);
       transition: width 0.25s ease;
     }
-    .splash-chips { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; margin-top: 2px; }
+    .splash-chips {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 6px;
+      margin-top: 2px;
+    }
     .splash-chip {
       font-size: 10.5px;
       font-weight: 600;
-      color: #a5d8ff;
+      color: #93c5fd;
       padding: 4px 10px;
       border-radius: 999px;
-      background: rgba(30, 64, 175, 0.26);
+      background: rgba(30, 64, 175, 0.28);
       border: 1px solid rgba(96, 165, 250, 0.25);
     }
     .splash-skip-btn {
       margin-top: 4px;
-      background: rgba(56, 189, 248, 0.12);
-      border: 1px solid rgba(125, 211, 252, 0.32);
+      background: rgba(59, 130, 246, 0.14);
+      border: 1px solid rgba(96, 165, 250, 0.35);
       color: #dbeafe;
       font-size: 12px;
       font-weight: 600;
@@ -5470,50 +5116,73 @@ const renderDashboardHtml = () => {
       cursor: pointer;
       transition: all 0.2s ease;
     }
-    .splash-skip-btn:hover { background: rgba(59, 130, 246, 0.4); border-color: #22d3ee; color: #fff; }
-    /* ====== VM v6 Protection Matrix and Strength Meter ====== */
-    .obf-matrix { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+    .splash-skip-btn:hover {
+      background: rgba(37, 99, 235, 0.42);
+      border-color: #38bdf8;
+      color: #fff;
+    }
+    /* ====== VM v6 Protection Matrix & Strength Meter ====== */
+    .obf-matrix {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 8px;
+    }
     @media (max-width: 720px) { .obf-matrix { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
     .obf-feature-chip {
       padding: 9px 11px;
-      border-radius: var(--radius-sm);
-      background: linear-gradient(160deg, rgba(34, 211, 238, 0.09), rgba(99, 102, 241, 0.07));
-      border: 1px solid rgba(125, 211, 252, 0.22);
+      border-radius: 10px;
+      background: linear-gradient(160deg, rgba(14, 165, 233, 0.1), rgba(37, 99, 235, 0.08));
+      border: 1px solid rgba(56, 189, 248, 0.26);
       display: flex;
       flex-direction: column;
       gap: 2px;
-      transition: 0.16s ease;
     }
-    .obf-feature-chip:hover { border-color: var(--border-strong); transform: translateY(-1px); }
-    .obf-feature-chip strong { font-size: 12px; color: #cffafe; }
-    .obf-feature-chip span { font-size: 11px; color: var(--muted); }
+    .obf-feature-chip strong {
+      font-size: 12px;
+      color: #e0f2fe;
+    }
+    .obf-feature-chip span {
+      font-size: 11px;
+      color: #93b4d8;
+    }
     .obf-strength-bar-wrap {
       padding: 11px 13px;
-      border-radius: var(--radius-md);
-      background: rgba(15, 29, 58, 0.6);
-      border: 1px solid rgba(125, 211, 252, 0.24);
+      border-radius: 12px;
+      background: rgba(15, 29, 58, 0.72);
+      border: 1px solid rgba(56, 189, 248, 0.28);
       display: flex;
       flex-direction: column;
       gap: 6px;
     }
-    .obf-strength-track { width: 100%; height: 7px; border-radius: 999px; background: rgba(4, 8, 20, 0.85); overflow: hidden; }
+    .obf-strength-track {
+      width: 100%;
+      height: 7px;
+      border-radius: 999px;
+      background: rgba(2, 6, 23, 0.8);
+      overflow: hidden;
+    }
     .obf-strength-fill {
       height: 100%;
       border-radius: 999px;
-      background: linear-gradient(90deg, #6366f1, #22d3ee);
+      background: linear-gradient(90deg, #2563eb, #38bdf8);
       transition: width 0.25s ease, background 0.25s ease;
     }
-    .obf-stats-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 2px; }
+    .obf-stats-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 2px;
+    }
     .obf-stat-pill {
-      padding: 5px 11px;
+      padding: 5px 10px;
       border-radius: 999px;
       font-size: 11.5px;
       font-weight: 600;
-      color: #a5d8ff;
-      background: rgba(34, 211, 238, 0.1);
-      border: 1px solid rgba(125, 211, 252, 0.26);
+      color: #bae6fd;
+      background: rgba(14, 165, 233, 0.12);
+      border: 1px solid rgba(56, 189, 248, 0.28);
     }
-</style>
+  </style>
 </head>
 <body>
   <div id="sadoSplashScreen" role="dialog" aria-label="SADO PROTECT Loading Screen">
@@ -5819,15 +5488,15 @@ const renderDashboardHtml = () => {
             <div class="field-group" id="scriptObfPresetRow">
               <label for="scriptObfPresetSelect">Obfuscation Level</label>
               <select id="scriptObfPresetSelect">
-                <option value="Low">Low (1-Layer SADO PROTECT • Base85 Fast)</option>
+                <option value="Low">Low (1-Layer SADO PROTECT v16 • Safe-B64 Fast)</option>
                 <option value="Medium">Medium (1-Layer SADO PROTECT • Dual S-Box + Decoy)</option>
-                <option value="Maximum" selected>Maximum (2-Layer SADO PROTECT • Nested Base85)</option>
+                <option value="Maximum" selected>Maximum (2-Layer SADO PROTECT v16 • Nested Safe-B64)</option>
               </select>
             </div>
           </div>
           <div id="scriptObfStrengthBox" class="obf-strength-bar-wrap">
             <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;">
-              <strong id="scriptObfStrengthTitle" style="color:#7dd3fc;">🛡️ SADO PROTECT Maximum — 2-Layer Nested Base85</strong>
+              <strong id="scriptObfStrengthTitle" style="color:#7dd3fc;">🛡️ SADO PROTECT v16 Maximum — 2-Layer Nested Safe-B64</strong>
               <span id="scriptObfStrengthScore" style="color:#38bdf8;font-weight:700;">100%</span>
             </div>
             <div class="obf-strength-track">
@@ -5881,9 +5550,9 @@ const renderDashboardHtml = () => {
               <div class="field-group" id="editScriptObfPresetRow">
                 <label for="editScriptObfPresetSelect">Obfuscation Level</label>
                 <select id="editScriptObfPresetSelect">
-                  <option value="Low">Low (1-Layer SADO PROTECT • Base85 Fast)</option>
+                  <option value="Low">Low (1-Layer SADO PROTECT v16 • Safe-B64 Fast)</option>
                   <option value="Medium">Medium (1-Layer SADO PROTECT • Dual S-Box + Decoy)</option>
-                  <option value="Maximum" selected>Maximum (2-Layer SADO PROTECT • Nested Base85)</option>
+                  <option value="Maximum" selected>Maximum (2-Layer SADO PROTECT v16 • Nested Safe-B64)</option>
                 </select>
               </div>
             </div>
@@ -5924,9 +5593,9 @@ const renderDashboardHtml = () => {
             <div class="field-group">
               <label for="obfPresetSelect">Protection Preset</label>
               <select id="obfPresetSelect">
-                <option value="Low">Low (1-Layer SADO PROTECT • Base85 Fast)</option>
+                <option value="Low">Low (1-Layer SADO PROTECT v16 • Safe-B64 Fast)</option>
                 <option value="Medium">Medium (1-Layer SADO PROTECT • Dual S-Box + Decoy)</option>
-                <option value="Maximum" selected>Maximum (2-Layer SADO PROTECT • Nested Base85)</option>
+                <option value="Maximum" selected>Maximum (2-Layer SADO PROTECT v16 • Nested Safe-B64)</option>
               </select>
             </div>
             <div class="field-group">
@@ -7371,9 +7040,9 @@ const renderDashboardHtml = () => {
         return;
       }
       const meta = {
-        Low: { p: "40%", w: "40%", t: "SADO PROTECT Low — 1-Layer Base85 Shield", d: "Dual S-Box • Per-String Unique Salts • Fast Startup", c: "linear-gradient(90deg,#0369a1,#38bdf8)" },
-        Medium: { p: "75%", w: "75%", t: "SADO PROTECT Medium — Dual S-Box + Decoy", d: "2-Pass ARX/CBC • Shuffled Chunks • iscclosure & debug.info Guard", c: "linear-gradient(90deg,#1d4ed8,#38bdf8)" },
-        Maximum: { p: "100%", w: "100%", t: "🛡️ SADO PROTECT Maximum — 2-Layer Nested Base85", d: "2 Nested Metatable Layers • Shuffled Base85 • bit32/buffer Fast Path • 64-Byte Keys • Dual S-Box • ARX/CBC • Decoy Padding • Integrity Check", c: "linear-gradient(90deg,#0284c7,#2563eb,#38bdf8)" }
+        Low: { p: "40%", w: "40%", t: "SADO PROTECT v16 Low — 1-Layer Safe-B64 Shield", d: "Shuffled Safe-B64 • S-Box • CBC + LCG PRNG • Fast Startup", c: "linear-gradient(90deg,#0369a1,#38bdf8)" },
+        Medium: { p: "75%", w: "75%", t: "SADO PROTECT v16 Medium — Dual S-Box + Shuffled Chunks", d: "2-Round Cipher • Dual 32B Keys • Integrity Check • Luau-Safe", c: "linear-gradient(90deg,#1d4ed8,#38bdf8)" },
+        Maximum: { p: "100%", w: "100%", t: "🛡️ SADO PROTECT v16 Maximum — 2-Layer Nested Safe-B64", d: "2 Nested Metatable Layers • Shuffled Base85 • bit32/buffer Fast Path • 64-Byte Keys • Dual S-Box • ARX/CBC • Decoy Padding • Integrity Check", c: "linear-gradient(90deg,#0284c7,#2563eb,#38bdf8)" }
       };
       const m = meta[sel.value] || meta.Maximum;
       title.textContent = m.t;
@@ -7712,16 +7381,8 @@ const createHttpServer = () => {
           '  end',
           '  return false,tostring(res)',
           'end',
-          'local _slp=(type(task)=="table" and type(task.wait)=="function" and task.wait) or (type(wait)=="function" and wait) or function(_d) local _t0=os.clock() while os.clock()-_t0<(_d or 0) do end end',
-          'local _ok,_body=false,nil',
-          'local _last=""',
-          'for _att=1,3 do',
-          '  _ok,_body=_fetch(_url)',
-          '  if _ok and type(_body)=="string" and #_body>0 then break end',
-          '  _last=tostring(_body)',
-          '  if _att<3 then pcall(_slp,0.5) end',
-          'end',
-          'if not _ok or type(_body)~="string" or #_body==0 then _log("Failed to fetch script (3 tries, site may be waking up): ".._last) return end',
+          'local _ok,_body=_fetch(_url)',
+          'if not _ok or type(_body)~="string" or #_body==0 then _log("Failed to fetch script: "..tostring(_body)) return end',
           'if _body:sub(1,3)==string.char(239,187,191) then _body=_body:sub(4) end',
           'local _head=_body:sub(1,40):lower()',
           'if _head:find("<!doctype",1,true) or _head:find("<html",1,true) then _log("Server returned HTML instead of script (is Render waking up or blocking?).") return end',
@@ -8159,7 +7820,7 @@ const createHttpServer = () => {
               : `print("${sanitizeText(targetScript.name, "SADO Script").replace(/"/g, '\\"')} Loaded")`;
         }
 
-        const protectedPayload = buildProtectedVmLuaPayloadCached(
+        const protectedPayload = buildProtectedVmLuaPayload(
           bodyText,
           safeKeyEsc,
           baseUrl,
@@ -8168,8 +7829,7 @@ const createHttpServer = () => {
           {
             enabled: targetScript.obfuscationEnabled !== false,
             preset: normalizeObfPreset(targetScript.obfuscationPreset)
-          },
-          targetScript.id
+          }
         );
 
         console.log(`[loader-serve] script="${sanitizeText(targetScript.name, targetScript.id)}" obf=${targetScript.obfuscationEnabled !== false} preset=${normalizeObfPreset(targetScript.obfuscationPreset)} bytes=${Buffer.byteLength(protectedPayload, "utf8")} freeMode=${activeFreeModeForLoader}`);
@@ -8262,7 +7922,7 @@ const createHttpServer = () => {
         }
         sendJsonResponse(res, 200, {
           ok: true,
-          version: "v15-sado-protect",
+          version: "v16-sado-protect",
           stateSchemaVersion: STATE_SCHEMA_VERSION,
           status: BOT_RUNTIME.gatewayReady ? "online" : BOT_RUNTIME.connected ? "connecting" : "reconnecting",
           botConnected: BOT_RUNTIME.connected,
